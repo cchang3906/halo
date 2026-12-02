@@ -1,16 +1,19 @@
+import filecmp
 import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
 from collections import Counter
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 RANK = {'passed': 0, 'skipped': 1, 'failed': 2, 'error': 3}
 CONFIG_NAMES = ('pyproject.toml', 'pytest.ini', 'tox.ini', 'setup.cfg', 'noxfile.py')
+RESERVED = ('main.py', 'main.sh', 'replay_suite.py', '.session', '.grade')
 PATHS = ('import os, sys; '
          'sys.path[1:1] = [p.replace("{tree}", os.getcwd()) for p in os.environ.get("REPLAY_PRE", "").split(os.pathsep) if p]; '
          'sys.path += [p for p in os.environ.get("REPLAY_POST", "").split(os.pathsep) if p]; ')
@@ -20,6 +23,90 @@ def is_test_file(rel):
     name = rel.name
     in_test_dir = 'tests' in rel.parts[:-1] or 'test' in rel.parts[:-1]
     return name.endswith('.py') and (name.startswith('test_') or name.endswith('_test.py') or name == 'conftest.py' or in_test_dir)
+
+
+def writable_test(name):
+    rel = PurePosixPath(name)
+    return (is_test_file(rel) and not rel.is_absolute() and not PureWindowsPath(name).drive
+            and '\\' not in name and '\0' not in name and '..' not in rel.parts
+            and '.git' not in rel.parts and rel.parts[0] not in RESERVED)
+
+
+def restore_workspace(base, work, task_id):
+    if not base.is_dir() or base == work or base in work.parents or work in base.parents:
+        raise ValueError('workspace restoration requires a separate, existing base checkout')
+    changed = []
+
+    def kind(info):
+        if info is None:
+            return None
+        return stat.S_IFLNK if getattr(info, 'st_reparse_tag', 0) else stat.S_IFMT(info.st_mode)
+
+    def remove(path, info):
+        if info is not None:
+            if stat.S_ISDIR(info.st_mode) and kind(info) == stat.S_IFLNK:
+                path.rmdir()
+            elif stat.S_ISDIR(info.st_mode):
+                shutil.rmtree(path)
+            else:
+                path.unlink()
+
+    def visit(relative, originals):
+        directory = work / relative
+        current = {p.name: p.lstat() for p in directory.iterdir()}
+        names = originals.keys() | current.keys()
+        if relative == Path():
+            names.add('.session')
+        for name in sorted(names):
+            rel = relative / name
+            src, dst = base / rel, work / rel
+            old, new = originals.get(name), current.get(name)
+            before, after = kind(old), kind(new)
+            if rel == Path('main.sh'):
+                remove(dst, new)
+                continue
+            if rel == Path('.session'):
+                marker = task_id.encode()
+                if after == stat.S_IFREG and new.st_nlink == 1 and new.st_size == len(marker) and dst.read_bytes() == marker:
+                    continue
+                remove(dst, new)
+                dst.write_bytes(marker)
+                changed.append(rel.as_posix())
+                continue
+            if before == stat.S_IFDIR or (before is None and after == stat.S_IFDIR):
+                if after != stat.S_IFDIR:
+                    remove(dst, new)
+                    dst.mkdir()
+                    changed.append(rel.as_posix())
+                mode = stat.S_IMODE(old.st_mode if old else new.st_mode)
+                live_mode = stat.S_IMODE(dst.stat().st_mode)
+                if live_mode & 0o700 != 0o700:
+                    dst.chmod(live_mode | 0o700)
+                visit(rel, {p.name: p.lstat() for p in src.iterdir()} if old else {})
+                if old is None and not any(dst.iterdir()):
+                    dst.rmdir()
+                    changed.append(rel.as_posix())
+                else:
+                    if old and after == stat.S_IFDIR and mode != live_mode:
+                        changed.append(rel.as_posix())
+                    if stat.S_IMODE(dst.stat().st_mode) != mode:
+                        dst.chmod(mode)
+                continue
+            if (before in (None, stat.S_IFREG) and writable_test(rel.as_posix())
+                and (after is None or (after == stat.S_IFREG and new.st_nlink == 1))):
+                continue
+            if before == after == stat.S_IFLNK and os.readlink(src) == os.readlink(dst):
+                continue
+            if (before == after == stat.S_IFREG and new.st_nlink == 1 and old.st_mode == new.st_mode
+                and old.st_mtime_ns == new.st_mtime_ns and filecmp.cmp(src, dst, shallow=False)):
+                continue
+            remove(dst, new)
+            if old:
+                shutil.copy2(src, dst, follow_symlinks=False)
+            changed.append(rel.as_posix())
+
+    visit(Path(), {p.name: p.lstat() for p in base.iterdir()})
+    return changed
 
 
 def files(root):
@@ -101,5 +188,13 @@ def main(base_src, patch_src, python, out, package, pytest_args, timeout=None):
 
 
 if __name__ == '__main__':
+    if sys.argv[1:2] == ['--restore-workspace']:
+        if sys.argv[0] != '-' or not sys.flags.isolated:
+            sys.exit('Workspace restoration runs only through the isolated sandbox input.')
+        base = Path(sys.argv[2]).resolve(strict=True)
+        restored = [p for p in restore_workspace(base, Path.cwd(), sys.argv[3])
+                    if not p.startswith('.') or (base / p.split('/')[0]).exists()]
+        sys.stdout.write(json.dumps(restored[:8] + ([f'({len(restored) - 8} more)'] if len(restored) > 8 else [])) + '\n')
+        sys.exit(0)
     case = Path(sys.argv[1])
     main(case / 'B', case / 'P', sys.argv[2], Path(sys.argv[3]), sys.argv[4], sys.argv[5:])

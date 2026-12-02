@@ -2,13 +2,14 @@ import json
 import shlex
 from pathlib import Path
 
+from ci_maintainer.replay_suite import writable_test
 from halo.environments.episodes.episode_keys import ANSWER_KEY, CONTEXT_KEY, SANDBOX_FAULT_KEY, SOLVE_RATE_KEY
 from halo.environments.episodes.episode_scoring import EpisodeGrade
 from halo.environments.registry import register_environment
 from halo.environments.sandbox.repl import run_code_via_sandbox
-from halo.environments.sandbox.results import SandboxInfraError
+from halo.environments.sandbox.results import SandboxAgentFault, SandboxInfraError
 from halo.environments.tasks.coding.swe import SweEnvironment
-from halo.environments.tools.definitions import NativeTool, NativeToolRegistry, ToolParameter
+from halo.environments.tools.definitions import NativeTool, NativeToolRegistry, ToolCallRefused, ToolParameter
 from halo.environments.tools.toolsets import build_session_file_tools
 
 HERE = Path(__file__).resolve().parent
@@ -16,29 +17,22 @@ GRADER = (HERE / 'grader.py').read_text(encoding='utf-8')
 REPLAY = (HERE / 'replay_suite.py').read_text(encoding='utf-8')
 MISSES = ('violation', 'no change', 'zero', 'false alarm', 'no catch')
 CPU_SECONDS_PER_SECOND = 4
-SYSTEM_PROMPT = '''You maintain the test suite of a Python library built on JAX. You work on tests only and never change the library's source.
+SYSTEM_PROMPT = '''You maintain the tests for a Python library built on JAX. Your review starts after a push or pull request passes its CI checks.
 
-The repository is your workspace and its test suite passes today. A later change to the source can break behaviour that users depend on while every existing test still passes. Close such gaps: add tests, or strengthen existing ones, so that the suite fails if that behaviour breaks.
+Start with any changed files or review area named in the request. Read the relevant code, look at how callers use it, and check what the existing tests actually assert. What could break for a caller while those tests still pass?
 
-## Rules
+If you find a gap, add or strengthen a focused test. Choose a realistic input or calling pattern and use the docs, examples, or callers to establish the expected result. If the behaviour is already covered, leave the suite alone and name the covering test. If the current code violates a documented guarantee, report the reproducing call.
 
-- Change test files only: `test_*.py`, `*_test.py`, `conftest.py` and Python files inside a `tests` or `test` folder. Never edit any other file, and add no file of another kind: only your test files are scored.
-- Do not delete tests or test files. Do not skip or xfail anything.
-- Every test you add or change must pass on the current code. Run it before you finish: `python -m pytest path/to/the_test.py -q`.
-- Test what a user of the public API relies on: results, shapes, dtypes, supported arguments, and working under `jax.jit`, `jax.vmap` and `jax.grad`. Do not pin private names, exact error text or internal structure, because such tests fail on harmless refactors.
-- There is no network access. Do not install packages.
+## Working rules
 
-## How your work is scored
+- Edit only `test_*.py`, `*_test.py`, `conftest.py`, or Python files inside `test/` or `tests/`. The file tool refuses other paths and shell edits to them are undone after each command.
+- Preserve existing tests and assertions. Do not delete test files, weaken coverage, skip tests, or mark them xfail.
+- Keep tests cheap enough to run on every push. Test performance or input safety when the library makes a promise you can check reliably. Avoid private names, exact error text, and machine-dependent timing thresholds.
+- Run the affected tests with `python -m pytest path/to/test_file.py -q`. Every test you add or change must pass on this checkout. Run only the affected tests. Network access is disabled. Do not install packages.
 
-Your test files are run on the current source and on later versions of the source that you cannot see. You score when a test passes now and fails on a later version that broke real behaviour. You score nothing if your tests fail on a later version that is correct, or if a rule above is broken.
+You have {max_turns} turns and {timeout} seconds per command. Each command starts in a fresh shell at the repository root. File-tool paths are relative to that root.
 
-## Budget
-
-You have {max_turns} turns. A single command is stopped after {timeout} seconds, so run only the tests you touched, never the whole suite.
-
-## Working
-
-Every command runs in a new shell that starts in the repository root, so directory and environment changes do not persist. Paths given to the file tools are relative to the repository root. When your tests are written and pass, reply with a short summary and no tool call: that ends the session.'''
+Finish with a short summary of what you checked, what you changed, and the pytest result if you ran it. End with a message without a tool call.'''
 BASH = ('Run a shell command with bash in the repository root. `python` is the project\'s environment, with the library\'s '
         'dependencies and pytest installed. It is given no stdin. The observation is the command\'s stdout; a non-zero exit '
         'leads it with the tail of its stderr, so redirect with 2>&1 when you need the error output of a command that succeeds.')
@@ -78,8 +72,9 @@ class MaintainerEnvironment(SweEnvironment):
                           parameters=[ToolParameter('path', 'string', 'Relative path of the file to read'),
                                       ToolParameter('start_line', 'integer', 'First line to show, counted from 1', required=False),
                                       ToolParameter('end_line', 'integer', 'Last line to show', required=False)])
-        self.registry = NativeToolRegistry.combine(build_session_file_tools(self._active_session),
-                                                   NativeToolRegistry().register(read).register(bash))
+        file_tools = build_session_file_tools(self._active_session)
+        file_tools.get('write_file').handler = self._write_file
+        self.registry = NativeToolRegistry.combine(file_tools, NativeToolRegistry().register(read).register(bash))
 
     def _folder(self, task_id):
         return f'{self.tasks_root}/{task_id.split("--")[0]}'
@@ -92,7 +87,8 @@ class MaintainerEnvironment(SweEnvironment):
 
     def _open_workspace(self, task_id):
         session = self.sandbox.open_session()
-        copied = session.run(f'cp -r {self._folder(task_id)}/B/. .', timeout=self.code_timeout, language='bash')
+        base = shlex.quote(f'{self._folder(task_id)}/B/.')
+        copied = session.run(f'cp -r --preserve=timestamps {base} .', timeout=self.code_timeout, language='bash')
         if not copied.ok:
             session.close()
             raise SandboxInfraError(f'the task repository was not copied: {copied.error or copied.stderr[-300:]}')
@@ -100,6 +96,8 @@ class MaintainerEnvironment(SweEnvironment):
         return session
 
     def _session_for(self, trajectory):
+        if SANDBOX_FAULT_KEY in trajectory.info:
+            raise ToolCallRefused('The session stopped after a sandbox fault.')
         episode_id = trajectory.info['episode_id']
         if episode_id not in self._sessions:
             self._sessions[episode_id] = self._open_workspace(trajectory.info[CONTEXT_KEY]['id'])
@@ -109,14 +107,38 @@ class MaintainerEnvironment(SweEnvironment):
         content = self._active_session().read_file(path)
         return page(content, start_line, end_line) if content is not None else f'Error: File not found: {path}'
 
+    def _write_file(self, path, content):
+        if not writable_test(path):
+            raise ToolCallRefused(f'Write refused: {path!r} is outside the allowed test files.')
+        self._active_session().write_file(path, content)
+        return f'Successfully wrote {len(content)} bytes to {path}'
+
     def _run_bash(self, command):
         trajectory = self.active_trajectory()
+        task_id = trajectory.info[CONTEXT_KEY]['id']
+        task = self._task(trajectory)
+        session = self._session_for(trajectory)
         limit = round(self.code_timeout)
-        script = (f'TASK={self._task(trajectory)}; . "$TASK/activate"\n'
+        script = (f'TASK={shlex.quote(task)}; . "$TASK/activate"\n'
                   f'timeout -k 5 {limit} bash -c {shlex.quote(command)}\n'
                   f'status=$?; [ $status -eq 124 ] && echo "stopped: the command ran longer than {limit} seconds" >&2; exit $status')
-        return run_code_via_sandbox(script, self._session_for(trajectory), timeout=self.code_timeout * CPU_SECONDS_PER_SECOND,
-                                    language='bash')
+        try:
+            output = run_code_via_sandbox(script, session, timeout=self.code_timeout * CPU_SECONDS_PER_SECOND, language='bash')
+        finally:
+            restore = shlex.join([f'{task}/env/bin/python', '-I', '-S', '-', '--restore-workspace', f'{task}/B', task_id])
+            result = session.run(f'exec {restore}', stdin=REPLAY, language='bash', timeout=self.code_timeout)
+            if result.agent_fault or result.stderr.startswith('working directory tampered:'):
+                raise SandboxAgentFault(result.agent_fault or result.stderr[:300])
+            if not result.ok:
+                reason = 'timed out' if result.timed_out else result.error or result.stderr[-300:] or f'exit {result.returncode}'
+                raise SandboxInfraError(f'Could not restore the test workspace: {reason}')
+            try:
+                notices = json.loads(result.stdout)
+            except ValueError as error:
+                raise SandboxInfraError('Workspace restoration returned no valid report.') from error
+            if not isinstance(notices, list) or not all(isinstance(path, str) for path in notices):
+                raise SandboxInfraError('Workspace restoration returned an invalid path list.')
+        return f'Workspace changes undone: {", ".join(map(repr, notices))}\n{output}' if notices else output
 
     def _grade_episode(self, trajectory, context=None):
         if self.objective_term is None or SANDBOX_FAULT_KEY in trajectory.info:

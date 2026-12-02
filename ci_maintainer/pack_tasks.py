@@ -8,10 +8,10 @@ from pathlib import Path
 import mine_breaks as mb
 import replay_suite as rs
 
-RESERVED = ('main.py', 'main.sh', 'replay_suite.py', '.session', '.grade')
+RESERVED = rs.RESERVED
 PROMPT = 'You are in the repository of `{package}`.'
-RECENT = '\n\nFiles changed by the most recent commit, where gaps are most likely:\n{files}'
-AREA = '\n\nStrengthen regression coverage for the public behavior implemented in `{file}`.'
+RECENT = '\n\nFiles changed in the most recent commit\n{files}'
+AREA = '\n\nReview the tests for the public behaviour implemented in `{file}`.'
 ACTIVATE = 'export PATH="$TASK/env/bin:$PATH" JAX_PLATFORMS=cpu PYTHONDONTWRITEBYTECODE=1 PAGER=cat TQDM_DISABLE=1 PYTHONPATH="$PWD/{source_dir}"{extra}\n'
 CONTROLS = 3
 
