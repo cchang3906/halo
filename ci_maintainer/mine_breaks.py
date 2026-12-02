@@ -279,6 +279,24 @@ def suite(ctx, key=None, text=None):
         return rs.outcomes(xml)
 
 
+def patched(lines, diff):
+    result, at = [], 0
+    for hunk in re.split(r'^@@ ', diff, flags=re.M)[1:]:
+        header, *body = hunk.splitlines(keepends=True)
+        start, count = re.match(r'-(\d+)(?:,(\d+))?', header).groups()
+        start = int(start) - (count != '0')
+        result += lines[at:start]
+        at = start
+        for line in body:
+            if line[0] != '+':
+                if lines[at] != line[1:]:
+                    raise ValueError('the diff does not match the file')
+                at += 1
+            if line[0] != '-':
+                result.append(line[1:])
+    return result + lines[at:]
+
+
 def record(ctx, name, row):
     with ctx.lock:
         with open(ctx.out / name, 'a', encoding='utf-8') as f:

@@ -76,24 +76,6 @@ def summary(out):
     print('usable now:', kinds['task ready'], 'cases with hidden tests,', total['with_confirmed'], 'checkouts with a confirmed break')
 
 
-def patched(lines, diff):
-    result, at = [], 0
-    for hunk in re.split(r'^@@ ', diff, flags=re.M)[1:]:
-        header, *body = hunk.splitlines(keepends=True)
-        start, count = re.match(r'-(\d+)(?:,(\d+))?', header).groups()
-        start = int(start) - (count != '0')
-        result += lines[at:start]
-        at = start
-        for line in body:
-            if line[0] != '+':
-                if lines[at] != line[1:]:
-                    raise ValueError('the diff does not match the file')
-                at += 1
-            if line[0] != '-':
-                result.append(line[1:])
-    return result + lines[at:]
-
-
 def verdict(ctx, seen, callers, row):
     def base(caller):
         if caller['id'] not in seen:
@@ -102,7 +84,7 @@ def verdict(ctx, seen, callers, row):
         return seen[caller['id']]
 
     try:
-        text = patched((ctx.package_dir / row['function'][0]).read_text(encoding='utf-8').splitlines(keepends=True), row['diff'])
+        text = mb.patched((ctx.package_dir / row['function'][0]).read_text(encoding='utf-8').splitlines(keepends=True), row['diff'])
     except (ValueError, IndexError, FileNotFoundError):
         return 'the diff does not apply'
     users = [base(c) for c in ([row['target'], row['sibling']] if row['kind'] == 'break' else [callers[i] for i in row['detail']])]

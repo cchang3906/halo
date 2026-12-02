@@ -14,6 +14,7 @@ LARGE = 3000
 WITHHELD = 12
 SUITE_SECONDS = 3600
 NOT_PACKAGES = ('tests', 'test', 'docs', 'doc', 'examples', 'benchmarks', 'scripts', 'tools')
+TEST_EXTRAS = 'test,tests,testing,dev'
 ENV = {'JAX_PLATFORMS': 'cpu', 'MPLBACKEND': 'Agg', 'PYTEST_ADDOPTS': '-o addopts='}
 
 
@@ -48,11 +49,11 @@ def package_of(tree, repo):
     return next((f for f in found if f[0] == want), found[0])
 
 
-def install(python, tree, source_dir):
+def install(python, tree, source_dir, *how):
     spots = {tree, tree / source_dir}
     before = {p for spot in spots for p in spot.iterdir()}
     try:
-        sh('uv', 'pip', 'install', '--python', python, '--no-deps', tree, env=dict(os.environ, SETUPTOOLS_SCM_PRETEND_VERSION='0.0.0'))
+        sh('uv', 'pip', 'install', '--python', python, *(how or ('--no-deps', tree)), env=dict(os.environ, SETUPTOOLS_SCM_PRETEND_VERSION='0.0.0'))
     except RuntimeError as error:
         return str(error)[-300:]
     finally:
@@ -61,9 +62,16 @@ def install(python, tree, source_dir):
                 shutil.rmtree(p)
 
 
-def build(case, out, cutoff, extra):
+def declared(tree):
+    found = [p for p in (tree / 'pyproject.toml', tree / 'setup.py') if p.exists()]
+    if not found:
+        raise RuntimeError('the repository has no pyproject.toml and no setup.py')
+    return found[0]
+
+
+def build(case, out, cutoff, version, source_dir, extra):
     env = out / 'env'
-    sh('uv', 'venv', '--python', case.get('python') or '3.12', env)
+    sh('uv', 'venv', '--python', version, env)
     python = env / 'bin' / 'python'
     mode = 'pins'
     try:
@@ -78,9 +86,12 @@ def build(case, out, cutoff, extra):
             sh('uv', 'pip', 'install', '--python', python, 'pytest', *extra)
     except RuntimeError:
         mode = 'cutoff'
-        projects = [x for role in ('B', 'P') for x in ('-r', out / role / 'pyproject.toml')]
-        sh('uv', 'pip', 'install', '--python', python, '--exclude-newer', cutoff, *projects, 'pytest', *extra)
-    (out / 'lock.txt').write_text(sh('uv', 'pip', 'freeze', '--python', python), encoding='utf-8')
+        projects = [x for role in ('B', 'P') for x in ('-r', declared(out / role))]
+        sh('uv', 'pip', 'install', '--python', python, '--exclude-newer', cutoff, *projects, 'pytest', 'setuptools', *extra)
+        if install(python, out / 'B', source_dir, '--exclude-newer', cutoff, f'{out / "B"}[{TEST_EXTRAS}]'):
+            mode = 'cutoff without test extras'
+    frozen = sh('uv', 'pip', 'freeze', '--python', python).splitlines()
+    (out / 'lock.txt').write_text(''.join(line + '\n' for line in frozen if ' @ file:' not in line), encoding='utf-8')
     return str(python), mode
 
 
@@ -153,7 +164,8 @@ def convert(case, out, extra):
     changed, cutoff = fetch(case, out)
     case = dict(case, broken=located(out / 'B', case['broken']), preserved=located(out / 'B', case['preserved']))
     package, source_dir = package_of(out / 'B', case['repo'])
-    python, mode = build(case, out, cutoff, extra)
+    version = case.get('python') or f'3.{int(cutoff[:4]) - (cutoff[5:7] < "10") - 2012}'
+    python, mode = build(case, out, cutoff, version, source_dir, extra)
     not_installed = [install(python, out / role, source_dir) for role in ('P', 'B')][1]
     os.environ.update(ENV)
     if source_dir:
@@ -161,7 +173,7 @@ def convert(case, out, extra):
     args, count = scope(case, python, out / 'B', (Path(source_dir) / package).as_posix())
     whole = count <= LARGE and len(args) == 1
     args = ['-q', '-p', 'no:cacheprovider', '--continue-on-collection-errors', *args]
-    status = dict(package=package, python=case.get('python') or '3.12', environment=mode, not_installed=not_installed, collected=count, whole=whole, suite=args)
+    status = dict(package=package, python=version, environment=mode, not_installed=not_installed, collected=count, whole=whole, suite=args)
     summary, base = rs.main(out / 'B', out / 'P', python, out / 'replay-1', package, args, SUITE_SECONDS)
     catching = sorted(summary['passed_at_base_not_at_patch'])
     status.update(base=dict(summary['base_counts']), patched=dict(summary['patched_counts']), catching=len(catching),

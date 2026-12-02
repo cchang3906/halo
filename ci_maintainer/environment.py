@@ -57,15 +57,18 @@ class MaintainerEnvironment(SweEnvironment):
                           parameters=[ToolParameter('command', 'string', 'Shell command to run in the repository')])
         self.registry = NativeToolRegistry.combine(build_session_file_tools(self._active_session), NativeToolRegistry().register(bash))
 
+    def _folder(self, task_id):
+        return f'{self.tasks_root}/{task_id.split("--")[0]}'
+
     def _task(self, trajectory):
-        return f'{self.tasks_root}/{trajectory.info[CONTEXT_KEY]["id"]}'
+        return self._folder(trajectory.info[CONTEXT_KEY]['id'])
 
     def _active_session(self):
         return self._session_for(self.active_trajectory())
 
     def _open_workspace(self, task_id):
         session = self.sandbox.open_session()
-        copied = session.run(f'cp -r {self.tasks_root}/{task_id}/B/. .', timeout=self.code_timeout, language='bash')
+        copied = session.run(f'cp -r {self._folder(task_id)}/B/. .', timeout=self.code_timeout, language='bash')
         if not copied.ok:
             session.close()
             raise SandboxInfraError(f'the task repository was not copied: {copied.error or copied.stderr[-300:]}')
@@ -103,7 +106,7 @@ class MaintainerEnvironment(SweEnvironment):
         return EpisodeGrade(report.get('reward', 0.0))
 
     def _grade(self, session, task_id, futures, info):
-        spec = dict(task_dir=f'{self.tasks_root}/{task_id}', futures=futures, run_timeout=self.run_timeout)
+        spec = dict(task_dir=self._folder(task_id), futures=futures, run_timeout=self.run_timeout)
         report = self._run_grader(session, dict(spec, snapshot=True), self.code_timeout)
         if 'verdict' not in report:
             info['tests'] = report['files']
