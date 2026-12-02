@@ -84,6 +84,16 @@ def build(case, out, cutoff, extra):
     return str(python), mode
 
 
+def rebuild(folder, env, version):
+    spec = json.loads((folder / 'task.json').read_text(encoding='utf-8'))
+    sh('uv', 'venv', '--python', version, env)
+    python = env / 'bin' / 'python'
+    sh('uv', 'pip', 'install', '--python', python, '--no-deps', '-r', folder / 'lock.txt')
+    problem = install(python, folder / 'B', spec.get('source_dir', '')) if spec.get('install') else None
+    if problem:
+        raise RuntimeError(problem)
+
+
 def located(tree, label):
     path, rest = label.split('::', 1) if '::' in label else (label, None)
     found = [p.as_posix() for p in rs.files(tree) if p.name == path]

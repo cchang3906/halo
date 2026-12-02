@@ -244,6 +244,13 @@ def rewritten(ctx, key, reply):
     return lines[:start] + new + lines[end:], None
 
 
+def planted(ctx, tmp, rel, text):
+    root = Path(tmp) / 'src'
+    shutil.copytree(ctx.package_dir, root / ctx.spec['package'], symlinks=True, ignore=shutil.ignore_patterns('__pycache__'))
+    (root / ctx.spec['package'] / rel).write_text(''.join(text), encoding='utf-8')
+    return f'{root}{os.pathsep}{ctx.source_root}'
+
+
 def propose(ctx, key, prompt, accept):
     messages = [dict(role='user', content=prompt)]
     for attempt in range(1, TRIES + 1):
@@ -251,10 +258,7 @@ def propose(ctx, key, prompt, accept):
         text, problem = rewritten(ctx, key, reply)
         if text:
             with tempfile.TemporaryDirectory(dir=ctx.work) as tmp:
-                root = Path(tmp) / 'src'
-                shutil.copytree(ctx.package_dir, root / ctx.spec['package'], symlinks=True, ignore=shutil.ignore_patterns('__pycache__'))
-                (root / ctx.spec['package'] / key[0]).write_text(''.join(text), encoding='utf-8')
-                problem, detail = accept(root)
+                problem, detail = accept(planted(ctx, tmp, key[0], text))
             if not problem:
                 return dict(text=text, tries=attempt, detail=detail)
         messages += [dict(role='assistant', content=reply), dict(role='user', content=f'That did not work: {problem}. Try a different change.')]
@@ -340,6 +344,21 @@ def rows(path):
     return [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()] if path.exists() else []
 
 
+def reason_kind(row):
+    return re.sub(r'[\d(].*', '', row['reason']).strip()
+
+
+def bound(ctx):
+    ctx.task, ctx.out = ctx.task.resolve(), ctx.out.resolve()
+    ctx.spec = json.loads((ctx.task / 'task.json').read_text(encoding='utf-8'))
+    ctx.python = str(ctx.env.resolve() / 'bin' / 'python')
+    ctx.source_root = (ctx.task / 'B' / ctx.spec.get('source_dir', '')).resolve()
+    ctx.package_dir = ctx.source_root / ctx.spec['package']
+    ctx.work = ctx.out / 'work'
+    ctx.work.mkdir(parents=True, exist_ok=True)
+    return ctx
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('task', type=Path)
@@ -359,15 +378,8 @@ def main():
     parser.add_argument('--caller-timeout', type=int, default=60)
     parser.add_argument('--suite-timeout', type=int, default=1800)
     split = sys.argv.index('--') if '--' in sys.argv else len(sys.argv)
-    ctx = parser.parse_args(sys.argv[1:split])
+    ctx = bound(parser.parse_args(sys.argv[1:split]))
     ctx.pytest_args = sys.argv[split + 1:]
-    ctx.task, ctx.out = ctx.task.resolve(), ctx.out.resolve()
-    ctx.spec = json.loads((ctx.task / 'task.json').read_text(encoding='utf-8'))
-    ctx.python = str(ctx.env.resolve() / 'bin' / 'python')
-    ctx.source_root = (ctx.task / 'B' / ctx.spec.get('source_dir', '')).resolve()
-    ctx.package_dir = ctx.source_root / ctx.spec['package']
-    ctx.work = ctx.out / 'work'
-    ctx.work.mkdir(parents=True, exist_ok=True)
     ctx.lock, ctx.tokens, ctx.functions = threading.Lock(), collections.Counter(), {}
     fast = concurrent.futures.ThreadPoolExecutor(ctx.jobs * 2)
     ctx.slow = concurrent.futures.ThreadPoolExecutor(ctx.jobs)
@@ -417,7 +429,7 @@ def main():
         accepted_breaks=len(breaks), accepted_harmless=len(accepted) - len(breaks),
         functions_with_a_break=len({tuple(r['function']) for r in breaks}), modules_with_a_break=len({r['function'][0] for r in breaks}),
         callers_with_a_break=len({r['target']['id'] for r in breaks}),
-        rejected=collections.Counter(re.sub(r'[\d(].*', '', r['reason']).strip() for r in rejected), tokens=ctx.tokens,
+        rejected=collections.Counter(map(reason_kind, rejected)), tokens=ctx.tokens,
     )
     (ctx.out / 'report.json').write_text(json.dumps(report, indent=1), encoding='utf-8')
     print(json.dumps(report, indent=1))
