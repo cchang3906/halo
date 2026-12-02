@@ -9,6 +9,7 @@ import replay_suite as rs
 
 SKIP = shutil.ignore_patterns('.grade', '__pycache__', '.pytest_cache')
 PYTEST = rs.PATHS + 'import pytest; sys.exit(pytest.main(sys.argv[1:]))'
+OWN = (Path(sys.argv[0]).name, Path(rs.__file__).name)
 
 
 def grade(spec):
@@ -25,6 +26,8 @@ def grade(spec):
         source_changed=sorted(r.as_posix() for r in base_files if not rs.is_test_file(r) and differs(r)),
         tests_deleted=sorted(r.as_posix() for r in base_files if rs.is_test_file(r) and r not in session_files),
         tests=sorted(r.as_posix() for r in session_files if rs.is_test_file(r) and (r not in base_files or differs(r))),
+        added=sorted(r.as_posix() for r in session_files - base_files
+                     if r.suffix == '.py' and not rs.is_test_file(r) and r.as_posix() not in OWN),
     )
     if report['source_changed'] or report['tests_deleted']:
         return dict(report, verdict='violation')
@@ -36,11 +39,17 @@ def grade(spec):
     env = dict(os.environ, JAX_PLATFORMS='cpu', PYTHONDONTWRITEBYTECODE='1', **facts.get('env', {}))
     if facts.get('source_dir'):
         env['REPLAY_PRE'] = '{tree}/' + facts['source_dir']
-    command = [str(task / 'env' / 'bin' / 'python'), '-B', '-c', PYTEST, '-q', '-p', 'no:cacheprovider', *report['tests']]
+    folders = {Path(t).parent for t in report['tests'] if Path(t).name == 'conftest.py'}
+    targets = sorted({f.as_posix() for f in folders if not any(g in f.parents for g in folders)}
+                     | {t for t in report['tests'] if not any(f in Path(t).parents for f in folders)})
+    command = [str(task / 'env' / 'bin' / 'python'), '-B', '-c', PYTEST, '-q', '-p', 'no:cacheprovider', *targets]
 
     def plant(name, overlay):
         tree = work / name
-        shutil.copytree(session, tree, symlinks=True, ignore=SKIP)
+        shutil.copytree(base, tree, symlinks=True, ignore=SKIP)
+        for rel in report['tests']:
+            (tree / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(session / rel, tree / rel)
         for rel, content in overlay.items():
             if content is None:
                 (tree / rel).unlink()
@@ -66,11 +75,11 @@ def grade(spec):
     shutil.rmtree(tree)
     if None in bases:
         return dict(report, verdict='zero', base_unfinished=True)
-    modules = [t[:-3].replace('/', '.') for t in report['tests']]
+    modules = [(t[:-3] if t.endswith('.py') else t).replace('/', '.') for t in targets]
 
     def in_tests(key):
         owner = key.split('::')[0]
-        return any(owner == m or owner.startswith(m + '.') for m in modules)
+        return any(m == '.' or owner == m or owner.startswith(m + '.') for m in modules)
 
     report['red_at_base'] = sorted({k for bo in bases for k, v in bo.items()
                                     if v in ('failed', 'error') and reference.get(k) not in ('failed', 'error')})

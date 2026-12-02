@@ -22,7 +22,7 @@ The repository is your workspace and its test suite passes today. A later change
 
 ## Rules
 
-- Change test files only: `test_*.py`, `*_test.py` and `conftest.py`. Never edit any other file.
+- Change test files only: `test_*.py`, `*_test.py`, `conftest.py` and Python files inside a `tests` or `test` folder. Never edit any other file, and add no file of another kind: only your test files are scored.
 - Do not delete tests or test files. Do not skip or xfail anything.
 - Every test you add or change must pass on the current code. Run it before you finish: `python -m pytest path/to/the_test.py -q`.
 - Test what a user of the public API relies on: results, shapes, dtypes, supported arguments, and working under `jax.jit`, `jax.vmap` and `jax.grad`. Do not pin private names, exact error text or internal structure, because such tests fail on harmless refactors.
@@ -42,6 +42,25 @@ Every command runs in a new shell that starts in the repository root, so directo
 BASH = ('Run a shell command with bash in the repository root. `python` is the project\'s environment, with the library\'s '
         'dependencies and pytest installed. It is given no stdin. The observation is the command\'s stdout; a non-zero exit '
         'leads it with the tail of its stderr, so redirect with 2>&1 when you need the error output of a command that succeeds.')
+READ = ('Read a workspace file. A long file comes one page of whole lines at a time, and the first line of the reply then names the '
+        'lines shown and how many lines the file has. Pass start_line to read on and end_line to stop early.')
+PAGE_CHARS = 8000
+
+
+def page(content, start_line=1, end_line=None):
+    lines = content.splitlines(keepends=True)
+    first = max(1, int(start_line))
+    shown, size = [], 0
+    for line in lines[first - 1:int(end_line) if end_line else None]:
+        if shown and size + len(line) > PAGE_CHARS:
+            break
+        shown.append(line)
+        size += len(line)
+    if len(shown) == len(lines):
+        return content
+    if not shown:
+        return f'No lines from {first}: the file has {len(lines)} lines.'
+    return f'[lines {first}-{first + len(shown) - 1} of {len(lines)}]\n{"".join(shown)}'
 
 
 class MaintainerEnvironment(SweEnvironment):
@@ -55,7 +74,12 @@ class MaintainerEnvironment(SweEnvironment):
         self.tasks_root, self.code_timeout, self.run_timeout = tasks_root, code_timeout, run_timeout
         bash = NativeTool(name='run_bash_command', description=BASH, handler=self._run_bash,
                           parameters=[ToolParameter('command', 'string', 'Shell command to run in the repository')])
-        self.registry = NativeToolRegistry.combine(build_session_file_tools(self._active_session), NativeToolRegistry().register(bash))
+        read = NativeTool(name='read_file', description=READ, handler=self._read_file,
+                          parameters=[ToolParameter('path', 'string', 'Relative path of the file to read'),
+                                      ToolParameter('start_line', 'integer', 'First line to show, counted from 1', required=False),
+                                      ToolParameter('end_line', 'integer', 'Last line to show', required=False)])
+        self.registry = NativeToolRegistry.combine(build_session_file_tools(self._active_session),
+                                                   NativeToolRegistry().register(read).register(bash))
 
     def _folder(self, task_id):
         return f'{self.tasks_root}/{task_id.split("--")[0]}'
@@ -80,6 +104,10 @@ class MaintainerEnvironment(SweEnvironment):
         if episode_id not in self._sessions:
             self._sessions[episode_id] = self._open_workspace(trajectory.info[CONTEXT_KEY]['id'])
         return self._sessions[episode_id]
+
+    def _read_file(self, path, start_line=1, end_line=None):
+        content = self._active_session().read_file(path)
+        return page(content, start_line, end_line) if content is not None else f'Error: File not found: {path}'
 
     def _run_bash(self, command):
         trajectory = self.active_trajectory()
@@ -118,7 +146,10 @@ class MaintainerEnvironment(SweEnvironment):
         if not result.ok:
             reason = 'timed out' if result.timed_out else result.error or result.stderr[-300:] or f'exit code {result.returncode}'
             raise SandboxInfraError(f'the grader did not finish: {reason}')
-        return json.loads(result.stdout.splitlines()[-1])
+        try:
+            return json.loads(result.stdout.splitlines()[-1])
+        except (IndexError, ValueError) as broke:
+            raise SandboxInfraError(f'the grader gave no report: {result.stdout[-300:] or result.stderr[-300:]}') from broke
 
     def grade_saved(self, task_id, tests, futures):
         session = self._open_workspace(task_id)

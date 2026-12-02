@@ -90,7 +90,7 @@ def build(case, out, cutoff, version, source_dir, extra):
         sh('uv', 'pip', 'install', '--python', python, '--exclude-newer', cutoff, *projects, 'pytest', 'setuptools', *extra)
         if install(python, out / 'B', source_dir, '--exclude-newer', cutoff, f'{out / "B"}[{TEST_EXTRAS}]'):
             mode = 'cutoff without test extras'
-    frozen = sh('uv', 'pip', 'freeze', '--python', python).splitlines()
+    frozen = sh('uv', 'pip', 'freeze', '--color', 'never', '--python', python).splitlines()
     (out / 'lock.txt').write_text(''.join(line + '\n' for line in frozen if ' @ file:' not in line), encoding='utf-8')
     return str(python), mode
 
