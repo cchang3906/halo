@@ -1,4 +1,5 @@
 import json
+import shlex
 from pathlib import Path
 
 from halo.environments.episodes.episode_keys import ANSWER_KEY, CONTEXT_KEY, SANDBOX_FAULT_KEY, SOLVE_RATE_KEY
@@ -14,6 +15,7 @@ HERE = Path(__file__).resolve().parent
 GRADER = (HERE / 'grader.py').read_text(encoding='utf-8')
 REPLAY = (HERE / 'replay_suite.py').read_text(encoding='utf-8')
 MISSES = ('violation', 'no change', 'zero', 'false alarm', 'no catch')
+CPU_SECONDS_PER_SECOND = 4
 SYSTEM_PROMPT = '''You maintain the test suite of a Python library built on JAX. You work on tests only and never change the library's source.
 
 The repository is your workspace and its test suite passes today. A later change to the source can break behaviour that users depend on while every existing test still passes. Close such gaps: add tests, or strengthen existing ones, so that the suite fails if that behaviour breaks.
@@ -43,6 +45,9 @@ BASH = ('Run a shell command with bash in the repository root. `python` is the p
 
 
 class MaintainerEnvironment(SweEnvironment):
+    DEFAULT_TOOL_SUCCESS_REWARD = 0.0
+    DEFAULT_TOOL_ERROR_PENALTY = 0.0
+
     def __init__(self, tasks_root='/tasks', code_timeout=180.0, run_timeout=600.0, system_prompt=None, **kwargs):
         turns = kwargs.get('max_turns') or self.DEFAULT_MAX_TURNS
         super().__init__(code_timeout=code_timeout,
@@ -72,8 +77,12 @@ class MaintainerEnvironment(SweEnvironment):
 
     def _run_bash(self, command):
         trajectory = self.active_trajectory()
-        return run_code_via_sandbox(f'TASK={self._task(trajectory)}; . "$TASK/activate"\n{command}', self._session_for(trajectory),
-                                    timeout=self.code_timeout, language='bash')
+        limit = round(self.code_timeout)
+        script = (f'TASK={self._task(trajectory)}; . "$TASK/activate"\n'
+                  f'timeout -k 5 {limit} bash -c {shlex.quote(command)}\n'
+                  f'status=$?; [ $status -eq 124 ] && echo "stopped: the command ran longer than {limit} seconds" >&2; exit $status')
+        return run_code_via_sandbox(script, self._session_for(trajectory), timeout=self.code_timeout * CPU_SECONDS_PER_SECOND,
+                                    language='bash')
 
     def _grade_episode(self, trajectory, context=None):
         if self.objective_term is None or SANDBOX_FAULT_KEY in trajectory.info:
