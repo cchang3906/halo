@@ -1,0 +1,46 @@
+model_name_or_path: google/gemma-4-26B-A4B-it
+moe_balancing: none
+chat_template: jinja-templates/gemma4/gemma4-reasoning-effort.jinja
+force_chat_template: true
+attn_implementation: sdpa
+
+dataset:
+- /tasks/sessions.jsonl
+conversation_field: messages
+tools_field: tools
+test_size: 0.05
+
+expert_parallel_size: 1
+max_length: 32768
+
+use_peft: true
+lora_r: 64
+lora_alpha: 128
+lora_target_modules:
+- q_proj
+- k_proj
+- v_proj
+- o_proj
+
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 8
+num_train_epochs: 3.0
+learning_rate: 1.0e-04
+lr_scheduler_type: cosine
+warmup_steps: 4
+
+save_steps: 50
+eval_strategy: steps
+eval_steps: 25
+save_total_limit: 2
+output_dir: checkpoints/sft-gemma4-26b-a4b-ci-maintainer-lora
+
+logging_steps: 1
+logging_first_step: true
+report_to: none
+remove_unused_columns: false
+dataloader_num_workers: 2
+
+assistant_message_template: "<|turn>model\n"
+pad_token: <pad>
