@@ -17,7 +17,7 @@ CONTROLS = 3
 
 
 def overlay(base, future):
-    base_files, future_files = set(rs.files(base)), set(rs.files(future))
+    base_files, future_files = ({r for r in rs.files(tree) if '__pycache__' not in r.parts} for tree in (base, future))
     changed = [r for r in future_files if not rs.is_test_file(r) and (r not in base_files or rs.sha(future / r) != rs.sha(base / r))]
     gone = [r for r in base_files - future_files if not rs.is_test_file(r)]
     return {**{r.as_posix(): (future / r).read_text(encoding='utf-8') for r in changed}, **{r.as_posix(): None for r in gone}}

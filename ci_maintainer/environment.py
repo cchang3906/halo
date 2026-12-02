@@ -49,9 +49,9 @@ PAGE_CHARS = 8000
 
 def page(content, start_line=1, end_line=None):
     lines = content.splitlines(keepends=True)
-    first = max(1, int(start_line))
+    first, last = max(1, int(start_line)), int(end_line or 0)
     shown, size = [], 0
-    for line in lines[first - 1:int(end_line) if end_line else None]:
+    for line in lines[first - 1:last if last > 0 else None]:
         if shown and size + len(line) > PAGE_CHARS:
             break
         shown.append(line)

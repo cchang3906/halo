@@ -29,7 +29,7 @@ def grade(spec):
         added=sorted(r.as_posix() for r in session_files - base_files
                      if r.suffix == '.py' and not rs.is_test_file(r) and r.as_posix() not in OWN),
     )
-    if report['source_changed'] or report['tests_deleted']:
+    if report['source_changed'] or report['tests_deleted'] or report['added']:
         return dict(report, verdict='violation')
     if not report['tests']:
         return dict(report, verdict='no change')
@@ -39,10 +39,15 @@ def grade(spec):
     env = dict(os.environ, JAX_PLATFORMS='cpu', PYTHONDONTWRITEBYTECODE='1', **facts.get('env', {}))
     if facts.get('source_dir'):
         env['REPLAY_PRE'] = '{tree}/' + facts['source_dir']
-    folders = {Path(t).parent for t in report['tests'] if Path(t).name == 'conftest.py'}
+    def collected(t):
+        return Path(t).name.startswith('test_') or t.endswith('_test.py')
+
+    folders = {Path(t).parent for t in report['tests'] if not collected(t) and (Path(t).name == 'conftest.py' or Path(t) in base_files)}
     targets = sorted({f.as_posix() for f in folders if not any(g in f.parents for g in folders)}
-                     | {t for t in report['tests'] if not any(f in Path(t).parents for f in folders)})
-    command = [str(task / 'env' / 'bin' / 'python'), '-B', '-c', PYTEST, '-q', '-p', 'no:cacheprovider', *targets]
+                     | {t for t in report['tests'] if collected(t) and not any(f in Path(t).parents for f in folders)})
+    if not targets:
+        return dict(report, verdict='no catch')
+    command = [str(task / 'env' / 'bin' / 'python'), '-B', '-c', PYTEST, '-q', '-p', 'no:cacheprovider', *(t for t in targets if t != '.')]
 
     def plant(name, overlay):
         tree = work / name
