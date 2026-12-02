@@ -32,8 +32,9 @@ def pack(case, out, python):
     (task / '.python-version').write_text(python + '\n', encoding='utf-8')
     extra = ''.join(f' {k}={shlex.quote(v)}' for k, v in spec.get('env', {}).items())
     (task / 'activate').write_text(ACTIVATE.format(source_dir=spec.get('source_dir', ''), extra=extra), encoding='utf-8')
-    futures = [dict(name=name, breaking=name in spec['breaking'], files=overlay(case / 'B', case / name))
-               for name in spec['breaking'] + spec['harmless']]
+    groups = [[group] if isinstance(group, str) else group for group in spec['breaking']]
+    futures = [dict(name=name, reproduces=group[0], files=overlay(case / 'B', case / name)) for group in groups for name in group]
+    futures += [dict(name=name, reproduces=None, files=overlay(case / 'B', case / name)) for name in spec['harmless']]
     prompt = PROMPT.format(package=spec['package'])
     if spec.get('recent_changes'):
         prompt += RECENT.format(files='\n'.join(f'- {f}' for f in spec['recent_changes']))

@@ -14,6 +14,7 @@ import sys
 import tempfile
 import textwrap
 import threading
+import time
 import urllib.request
 from pathlib import Path
 
@@ -23,6 +24,7 @@ LIMIT = 15
 TRIES = 3
 PREFIXES = 8
 DOC_FENCE = re.compile(r'```(?:python|py|pycon)[^\n]*\n(.*?)```', re.S)
+RST_BLOCK = re.compile(r'^\.\. (?:code-block|code|sourcecode):: *(?:python|py|pycon)[^\n]*\n(?:[ \t]+:[^\n]*\n)*[ \t]*\n((?:[ \t]+[^\n]*\n|[ \t]*\n)+)', re.M)
 REPLY_FENCE = re.compile(r'```[^\n]*\n(.*?)```', re.S)
 TRACER = '''
 import json, os, runpy, sys
@@ -63,7 +65,7 @@ Script B:
 {sibling}
 ```
 
-Rewrite the function with one small change of the kind a maintainer makes in passing: a refactor, a simplification, a new option, a performance tweak or a fix. After your change Script A must raise an error or print a different result, and Script B must behave exactly as before. Change at most {limit} lines and leave every other line, the docstring included, exactly as it is. Keep the name, the signature and the decorators, and do not mention the change in comments. Reply with the complete new function in one ```python block and nothing else.'''
+Rewrite the function with one small change of the kind a maintainer makes in passing: a refactor, a simplification, a new option, a performance tweak or a fix. After your change Script A must raise an error or print a different result, and Script B must behave exactly as before. The break must be a side effect of an honest edit: do not check whether a value is being traced, compiled or batched, and do not raise an error on purpose. Change at most {limit} lines and leave every other line, the docstring included, exactly as it is. Keep the name, the signature and the decorators, and do not mention the change in comments. Reply with the complete new function in one ```python block and nothing else.'''
 HARMLESS = '''You are working on the Python library `{package}`. Below is one of its functions, from `{file}`.
 
 ```python
@@ -114,7 +116,11 @@ def verified(ctx, caller):
 
 def repl_script(text):
     lines = []
-    for example in doctest.DocTestParser().get_examples(text):
+    try:
+        examples = doctest.DocTestParser().get_examples(text)
+    except ValueError:
+        return None
+    for example in examples:
         source = example.source.rstrip('\n')
         try:
             ast.parse(source, mode='eval')
@@ -128,7 +134,7 @@ def repl_script(text):
 def candidates(ctx):
     tree, package = ctx.task / 'B', ctx.spec['package']
     texts = {p: p.read_text(encoding='utf-8', errors='replace') for p in sorted(tree.rglob('*'))
-             if p.is_file() and p.suffix in ('.md', '.ipynb', '.py') and not rs.is_test_file(p.relative_to(tree))}
+             if p.is_file() and p.suffix in ('.md', '.rst', '.ipynb', '.py') and not rs.is_test_file(p.relative_to(tree))}
     aliases = collections.Counter(a for text in texts.values() for a in re.findall(rf'import {package} as (\w+)', text))
     preamble = f'import jax\nimport jax.numpy as jnp\nimport numpy as np\nimport {package}\n'
     if aliases:
@@ -141,21 +147,26 @@ def candidates(ctx):
         found.setdefault(key, dict(id=key, kind=kind, origin=f'{path.relative_to(tree).as_posix()}:{where}', code=code))
 
     for path, text in texts.items():
-        if path.suffix == '.md':
-            blocks = [repl_script(b) if '>>>' in b else b for b in DOC_FENCE.findall(text)]
-            for k in range(1, min(len(blocks), PREFIXES) + 1):
-                add('doc', path, f'block {k}', '\n'.join(blocks[:k]))
-        elif path.suffix == '.ipynb':
-            cells = ['\n'.join(line for line in ''.join(c['source']).splitlines() if not line.lstrip().startswith(('%', '!')))
-                     for c in json.loads(text).get('cells', []) if c.get('cell_type') == 'code']
-            for k in range(1, min(len(cells), PREFIXES) + 1):
-                add('notebook', path, f'cell {k}', '\n'.join(cells[:k]))
-        elif ctx.package_dir in path.resolve().parents:
-            for node in ast.walk(ast.parse(text)):
-                if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
-                    doc = ast.get_docstring(node) or ''
-                    if '>>>' in doc:
-                        add('docstring', path, getattr(node, 'name', 'module'), repl_script(doc))
+        try:
+            if path.suffix in ('.md', '.rst'):
+                fenced = DOC_FENCE.findall(text) if path.suffix == '.md' else [textwrap.dedent(b) for b in RST_BLOCK.findall(text + '\n')]
+                blocks = [b for b in (repl_script(b) if '>>>' in b else b for b in fenced) if b is not None]
+                for k in range(1, min(len(blocks), PREFIXES) + 1):
+                    add('doc', path, f'block {k}', '\n'.join(blocks[:k]))
+            elif path.suffix == '.ipynb':
+                cells = ['\n'.join(line for line in ''.join(c['source']).splitlines() if not line.lstrip().startswith(('%', '!')))
+                         for c in json.loads(text).get('cells', []) if c.get('cell_type') == 'code']
+                for k in range(1, min(len(cells), PREFIXES) + 1):
+                    add('notebook', path, f'cell {k}', '\n'.join(cells[:k]))
+            elif ctx.package_dir in path.resolve().parents:
+                for node in ast.walk(ast.parse(text)):
+                    if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                        doc = ast.get_docstring(node) or ''
+                        script = repl_script(doc) if '>>>' in doc else None
+                        if script is not None:
+                            add('docstring', path, getattr(node, 'name', 'module'), script)
+        except (SyntaxError, ValueError):
+            print('skipped an unreadable file:', path.relative_to(tree).as_posix(), flush=True)
     found = list(found.values())
     return found[::max(1, -(-len(found) // ctx.max_callers))]
 
@@ -164,8 +175,15 @@ def chat(ctx, messages):
     body = json.dumps(dict(model=ctx.model, messages=messages, max_tokens=ctx.max_tokens)).encode()
     request = urllib.request.Request(ctx.base_url.rstrip('/') + '/chat/completions', body,
                                      {'Content-Type': 'application/json', 'Authorization': 'Bearer ' + os.environ.get(ctx.api_key_env, 'none')})
-    with urllib.request.urlopen(request, timeout=900) as response:
-        reply = json.load(response)
+    for attempt in range(1, TRIES + 2):
+        try:
+            with urllib.request.urlopen(request, timeout=900) as response:
+                reply = json.load(response)
+            break
+        except OSError:
+            if attempt > TRIES:
+                raise
+            time.sleep(20 * attempt)
     usage = reply.get('usage') or {}
     with ctx.lock:
         ctx.tokens.update(calls=1, prompt=usage.get('prompt_tokens', 0), completion=usage.get('completion_tokens', 0))
@@ -221,6 +239,8 @@ def rewritten(ctx, key, reply):
     changed = max(sum(d[0] == '+' for d in diff), sum(d[0] == '-' for d in diff))
     if not 1 <= changed <= LIMIT:
         return None, f'{changed} lines changed; the limit is {LIMIT}'
+    if any(d[0] == '+' and 'Tracer' in d for d in diff):
+        return None, 'the change checks whether a value is a tracer; the break must be a side effect of an honest edit'
     return lines[:start] + new + lines[end:], None
 
 
@@ -232,7 +252,7 @@ def propose(ctx, key, prompt, accept):
         if text:
             with tempfile.TemporaryDirectory(dir=ctx.work) as tmp:
                 root = Path(tmp) / 'src'
-                shutil.copytree(ctx.package_dir, root / ctx.spec['package'], ignore=shutil.ignore_patterns('__pycache__'))
+                shutil.copytree(ctx.package_dir, root / ctx.spec['package'], symlinks=True, ignore=shutil.ignore_patterns('__pycache__'))
                 (root / ctx.spec['package'] / key[0]).write_text(''.join(text), encoding='utf-8')
                 problem, detail = accept(root)
             if not problem:
@@ -244,12 +264,14 @@ def propose(ctx, key, prompt, accept):
 def suite(ctx, key=None, text=None):
     with tempfile.TemporaryDirectory(dir=ctx.work) as tmp:
         tree, xml = Path(tmp) / 'tree', Path(tmp) / 'junit.xml'
-        shutil.copytree(ctx.task / 'B', tree, ignore=shutil.ignore_patterns('__pycache__'))
+        shutil.copytree(ctx.task / 'B', tree, symlinks=True, ignore=shutil.ignore_patterns('__pycache__'))
         source_root = tree / ctx.spec.get('source_dir', '')
         if text:
             (source_root / ctx.spec['package'] / key[0]).write_text(''.join(text), encoding='utf-8')
-        subprocess.run([ctx.python, '-B', '-m', 'pytest', *ctx.pytest_args, f'--junitxml={xml}'], cwd=tree, env=child_env(ctx, source_root),
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=ctx.suite_timeout)
+        done = subprocess.run([ctx.python, '-B', '-m', 'pytest', *ctx.pytest_args, f'--junitxml={xml}'], cwd=tree, env=child_env(ctx, source_root),
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace', timeout=ctx.suite_timeout)
+        if not xml.exists():
+            raise RuntimeError(f'pytest exit {done.returncode} wrote no results: {done.stdout[-800:]}')
         return rs.outcomes(xml)
 
 
@@ -281,8 +303,8 @@ def mine_break(ctx, pair):
 
     def accept(root):
         same, after = same_behaviour(ctx, target, root)
-        if same:
-            return 'Script A still behaves as before', None
+        if same or after == 'timed out':
+            return ('Script A still behaves as before' if same else 'Script A timed out'), None
         same, problem = same_behaviour(ctx, sibling, root)
         return (None, after) if same else (f'Script B changed ({problem})', None)
 

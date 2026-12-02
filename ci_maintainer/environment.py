@@ -63,16 +63,19 @@ class MaintainerEnvironment(SweEnvironment):
     def _active_session(self):
         return self._session_for(self.active_trajectory())
 
+    def _open_workspace(self, task_id):
+        session = self.sandbox.open_session()
+        copied = session.run(f'cp -r {self.tasks_root}/{task_id}/B/. .', timeout=self.code_timeout, language='bash')
+        if not copied.ok:
+            session.close()
+            raise SandboxInfraError(f'the task repository was not copied: {copied.error or copied.stderr[-300:]}')
+        session.write_file('.session', task_id)
+        return session
+
     def _session_for(self, trajectory):
         episode_id = trajectory.info['episode_id']
         if episode_id not in self._sessions:
-            session = self.sandbox.open_session()
-            copied = session.run(f'cp -r {self._task(trajectory)}/B/. .', timeout=self.code_timeout, language='bash')
-            if not copied.ok:
-                session.close()
-                raise SandboxInfraError(f'the task repository was not copied: {copied.error or copied.stderr[-300:]}')
-            session.write_file('.session', trajectory.info[CONTEXT_KEY]['id'])
-            self._sessions[episode_id] = session
+            self._sessions[episode_id] = self._open_workspace(trajectory.info[CONTEXT_KEY]['id'])
         return self._sessions[episode_id]
 
     def _run_bash(self, command):
@@ -91,16 +94,37 @@ class MaintainerEnvironment(SweEnvironment):
         if session is None:
             trajectory.info['verdict'] = 'no change'
             return EpisodeGrade(0.0)
-        futures = json.loads(trajectory.info[CONTEXT_KEY][ANSWER_KEY])
-        spec = dict(task_dir=self._task(trajectory), futures=futures, run_timeout=self.run_timeout)
-        result = session.run(GRADER, stdin=json.dumps(spec), timeout=self.run_timeout * (len(futures) + 2) + 60, language='python',
-                             files={'replay_suite.py': REPLAY})
-        if not result.ok:
-            return self._invalid_grade(trajectory, f'the grader did not finish: {result.error or result.stderr[-300:] or "timed out"}')
-        report = json.loads(result.stdout.splitlines()[-1])
+        row = trajectory.info[CONTEXT_KEY]
+        try:
+            report = self._grade(session, row['id'], json.loads(row[ANSWER_KEY]), trajectory.info)
+        except SandboxInfraError as broke:
+            return self._invalid_grade(trajectory, str(broke))
         trajectory.info.update(verdict=report['verdict'], grade=report)
-        caught = [bool(tests) for tests in report.get('catches', {}).values()]
-        return EpisodeGrade(sum(caught) / len(caught) if report['verdict'] == 'catch' else 0.0)
+        return EpisodeGrade(report.get('reward', 0.0))
+
+    def _grade(self, session, task_id, futures, info):
+        spec = dict(task_dir=f'{self.tasks_root}/{task_id}', futures=futures, run_timeout=self.run_timeout)
+        report = self._run_grader(session, dict(spec, snapshot=True), self.code_timeout)
+        if 'verdict' not in report:
+            info['tests'] = report['files']
+            report = self._run_grader(session, spec, self.run_timeout * 2 * (len(futures) + 2) + 60)
+        return report
+
+    def _run_grader(self, session, spec, timeout):
+        result = session.run(GRADER, stdin=json.dumps(spec), timeout=timeout, language='python', files={'replay_suite.py': REPLAY})
+        if not result.ok:
+            reason = 'timed out' if result.timed_out else result.error or result.stderr[-300:] or f'exit code {result.returncode}'
+            raise SandboxInfraError(f'the grader did not finish: {reason}')
+        return json.loads(result.stdout.splitlines()[-1])
+
+    def grade_saved(self, task_id, tests, futures):
+        session = self._open_workspace(task_id)
+        try:
+            for path, content in tests.items():
+                session.write_file(path, content)
+            return self._grade(session, task_id, futures, {})
+        finally:
+            session.close()
 
     def rollout_metrics(self, trajectory):
         metrics = super().rollout_metrics(trajectory)

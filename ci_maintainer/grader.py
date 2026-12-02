@@ -30,6 +30,8 @@ def grade(spec):
         return dict(report, verdict='violation')
     if not report['tests']:
         return dict(report, verdict='no change')
+    if spec.get('snapshot'):
+        return dict(report, files={t: (session / t).read_text(encoding='utf-8') for t in report['tests']})
 
     env = dict(os.environ, JAX_PLATFORMS='cpu', PYTHONDONTWRITEBYTECODE='1', **facts.get('env', {}))
     if facts.get('source_dir'):
@@ -48,13 +50,16 @@ def grade(spec):
         return tree
 
     def run(tree, label):
-        xml = work / f'{label}.xml'
-        try:
-            subprocess.run([*command, f'--junitxml={xml}'], cwd=tree, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                           timeout=spec['run_timeout'])
-        except subprocess.TimeoutExpired:
-            return None
-        return rs.outcomes(xml) if xml.exists() else None
+        for attempt in (1, 2):
+            xml = work / f'{label}-try{attempt}.xml'
+            try:
+                subprocess.run([*command, f'--junitxml={xml}'], cwd=tree, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=spec['run_timeout'])
+            except subprocess.TimeoutExpired:
+                continue
+            if xml.exists():
+                return rs.outcomes(xml)
+        return None
 
     tree = plant('base', {})
     bases = [run(tree, 'base-1'), run(tree, 'base-2')]
@@ -74,18 +79,26 @@ def grade(spec):
     if report['red_at_base'] or report['new_skips'] or report['base_tests_missing']:
         return dict(report, verdict='zero')
 
-    passed = [k for k, v in bases[0].items() if v == 'passed']
+    passed = [k for k, v in bases[0].items() if v == 'passed' and bases[1].get(k) == 'passed']
     report.update(catches={}, false_alarms={}, unfinished=[])
+    breaks = {}
     for future in spec['futures']:
         tree = plant(future['name'], future['files'])
         after = run(tree, future['name'])
         shutil.rmtree(tree)
         if after is None:
             report['unfinished'].append(future['name'])
-        lost = sorted(k for k in passed if after is not None and after.get(k) != 'passed')
-        report['catches' if future['breaking'] else 'false_alarms'][future['name']] = lost
-    report['verdict'] = ('false alarm' if any(report['false_alarms'].values())
-                         else 'catch' if any(report['catches'].values()) else 'no catch')
+        elif future['reproduces']:
+            report['catches'][future['name']] = sorted(k for k in passed if after.get(k) in ('failed', 'error'))
+        else:
+            report['false_alarms'][future['name']] = sorted(k for k in passed if after.get(k) != 'passed')
+        if future['reproduces']:
+            breaks.setdefault(future['reproduces'], []).append(bool(report['catches'].get(future['name'])))
+    report['caught'] = {name: all(hits) for name, hits in breaks.items()}
+    stalled = [f['name'] for f in spec['futures'] if not f['reproduces'] and f['name'] in report['unfinished']]
+    report['verdict'] = ('false alarm' if stalled or any(report['false_alarms'].values())
+                         else 'catch' if any(report['caught'].values()) else 'no catch')
+    report['reward'] = sum(report['caught'].values()) / len(report['caught']) if report['verdict'] == 'catch' else 0.0
     return report
 
 

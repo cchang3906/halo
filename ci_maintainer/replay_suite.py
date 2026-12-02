@@ -41,22 +41,25 @@ def outcomes(xml):
     return result
 
 
-def main(base_src, patch_src, python, out, package, pytest_args):
-    env = dict(os.environ, JAX_PLATFORMS='cpu', PYTHONDONTWRITEBYTECODE='1')
-
+def main(base_src, patch_src, python, out, package, pytest_args, timeout=None):
     def run(tree, label):
+        paths = [p.replace('{tree}', str(tree)) for p in os.environ.get('REPLAY_PRE', '').split(os.pathsep) if p] + [str(tree)]
+        env = dict(os.environ, JAX_PLATFORMS='cpu', PYTHONDONTWRITEBYTECODE='1', PYTHONPATH=os.pathsep.join(paths))
         where = subprocess.run([python, '-B', '-c', PATHS + f'import {package}; print({package}.__file__)'],
                                cwd=tree, env=env, capture_output=True, text=True)
         xml = out / f'{label}.xml'
         start = time.monotonic()
         with open(out / f'{label}.log', 'w', encoding='utf-8') as log:
             code = subprocess.run([python, '-B', '-c', PATHS + 'import pytest; sys.exit(pytest.main(sys.argv[1:]))', *pytest_args, f'--junitxml={xml}'],
-                                  cwd=tree, env=env, stdout=log, stderr=subprocess.STDOUT).returncode
+                                  cwd=tree, env=env, stdout=log, stderr=subprocess.STDOUT, timeout=timeout).returncode
+        if not xml.exists():
+            tail = (out / f'{label}.log').read_text(encoding='utf-8', errors='replace')[-800:]
+            raise RuntimeError(f'pytest exit {code} at {label} wrote no results: {where.stderr.strip()[-300:]} | {tail}')
         return dict(package_file=where.stdout.strip(), exit_code=code, seconds=round(time.monotonic() - start, 1)), outcomes(xml)
 
     base, patched = out / 'base', out / 'patched'
-    shutil.copytree(base_src, base)
-    shutil.copytree(patch_src, patched)
+    shutil.copytree(base_src, base, symlinks=True)
+    shutil.copytree(patch_src, patched, symlinks=True)
     for rel in files(patched):
         if is_test_file(rel):
             (patched / rel).unlink()
