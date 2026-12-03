@@ -1,4 +1,5 @@
 import json
+import os
 import sys
 
 import pytest
@@ -16,6 +17,8 @@ def episode(tmp_path):
     (task / "env/bin").mkdir(parents=True)
     (task / "env/bin/python").symlink_to(sys.executable)
     (task / "activate").touch()
+    for folder in (tmp_path, *tmp_path.parents[:2]):
+        folder.chmod(0o755)
     env = MaintainerEnvironment(tasks_root=str(tasks), code_timeout=2, sandbox_backend="local")
     try:
         ids, _ = env.reset(["Add a test."], [{"id": "mini--solver", "answer": "[]"}])
@@ -92,3 +95,21 @@ def test_unverified_restore_closes_the_episode(episode, broken_reply):
     )
     assert trajectory.done and trajectory.info.get(SANDBOX_FAULT_KEY) == "infra"
     assert "session stopped" in next_reply.lower()
+
+
+@pytest.mark.skipif(os.geteuid() != 0, reason="commands leave root only when the environment runs as root")
+def test_under_root_commands_and_restore_run_as_an_unprivileged_user(episode, tmp_path):
+    step, _, trajectory = episode
+    answers = tmp_path / "answers.jsonl"
+    answers.write_text("hidden break\n")
+    answers.chmod(0o600)
+    _, reply, test, source = step(
+        ("write_file", {"path": "lib/solver_test.py", "content": "first test\n"}),
+        ("run_bash_command", {"command":
+            f"id -u; cat '{answers}' 2>&1; echo second >> lib/solver_test.py; echo changed > lib/solver.py"}),
+        ("read_file", {"path": "lib/solver_test.py"}),
+        ("read_file", {"path": "lib/solver.py"}),
+    )
+    assert "65534" in reply and "hidden break" not in reply and "lib/solver.py" in reply
+    assert (test, source) == ("first test\nsecond\n", "original\n")
+    assert SANDBOX_FAULT_KEY not in trajectory.info

@@ -1,4 +1,5 @@
 import json
+import os
 import shlex
 from pathlib import Path
 
@@ -6,8 +7,10 @@ from ci_maintainer.replay_suite import writable_test
 from halo.environments.episodes.episode_keys import ANSWER_KEY, CONTEXT_KEY, SANDBOX_FAULT_KEY, SOLVE_RATE_KEY
 from halo.environments.episodes.episode_scoring import EpisodeGrade
 from halo.environments.registry import register_environment
+from halo.environments.sandbox.local import LocalSubprocessSandbox
 from halo.environments.sandbox.repl import run_code_via_sandbox
 from halo.environments.sandbox.results import SandboxAgentFault, SandboxInfraError
+from halo.environments.sandbox.workspace import Owner
 from halo.environments.tasks.coding.swe import SweEnvironment
 from halo.environments.tools.definitions import NativeTool, NativeToolRegistry, ToolCallRefused, ToolParameter
 from halo.environments.tools.toolsets import build_session_file_tools
@@ -17,11 +20,11 @@ GRADER = (HERE / 'grader.py').read_text(encoding='utf-8')
 REPLAY = (HERE / 'replay_suite.py').read_text(encoding='utf-8')
 MISSES = ('violation', 'no change', 'zero', 'false alarm', 'no catch')
 CPU_SECONDS_PER_SECOND = 4
-SYSTEM_PROMPT = '''You maintain the tests for a Python library built on JAX. Your review starts after a push or pull request passes its CI checks.
+SYSTEM_PROMPT = '''You maintain the tests for a Python repository. Your review starts after a push or pull request passes its CI checks.
 
 Start with any changed files or review area named in the request. Read the relevant code, look at how callers use it, and check what the existing tests actually assert. What could break for a caller while those tests still pass?
 
-If you find a gap, add or strengthen a focused test. Choose a realistic input or calling pattern and use the docs, examples, or callers to establish the expected result. If the behaviour is already covered, leave the suite alone and name the covering test. If the current code violates a documented guarantee, report the reproducing call.
+Make the smallest worthwhile improvement. You may add or strengthen a test, speed up an existing test while preserving what it checks, or do both. If the tests already cover the relevant behaviour at a reasonable cost, leave the suite alone and briefly explain why.
 
 ## Working rules
 
@@ -39,6 +42,7 @@ BASH = ('Run a shell command with bash in the repository root. `python` is the p
 READ = ('Read a workspace file. A long file comes one page of whole lines at a time, and the first line of the reply then names the '
         'lines shown and how many lines the file has. Pass start_line to read on and end_line to stop early.')
 PAGE_CHARS = 8000
+NOBODY = Owner(65534, 65534)
 
 
 def page(content, start_line=1, end_line=None):
@@ -57,6 +61,13 @@ def page(content, start_line=1, end_line=None):
     return f'[lines {first}-{first + len(shown) - 1} of {len(lines)}]\n{"".join(shown)}'
 
 
+class UnprivilegedSandbox(LocalSubprocessSandbox):
+    program_owner = NOBODY
+
+    def _wrap_command(self, argv, workdir):
+        return ['setpriv', f'--reuid={NOBODY.uid}', f'--regid={NOBODY.gid}', '--clear-groups', '--no-new-privs', *argv]
+
+
 class MaintainerEnvironment(SweEnvironment):
     DEFAULT_TOOL_SUCCESS_REWARD = 0.0
     DEFAULT_TOOL_ERROR_PENALTY = 0.0
@@ -66,6 +77,8 @@ class MaintainerEnvironment(SweEnvironment):
         super().__init__(code_timeout=code_timeout,
                          system_prompt=system_prompt or SYSTEM_PROMPT.format(max_turns=turns, timeout=round(code_timeout)), **kwargs)
         self.tasks_root, self.code_timeout, self.run_timeout = tasks_root, code_timeout, run_timeout
+        if os.geteuid() == 0 and type(self.sandbox) is LocalSubprocessSandbox:
+            self.sandbox = UnprivilegedSandbox(**kwargs.get('sandbox_options') or {})
         bash = NativeTool(name='run_bash_command', description=BASH, handler=self._run_bash,
                           parameters=[ToolParameter('command', 'string', 'Shell command to run in the repository')])
         read = NativeTool(name='read_file', description=READ, handler=self._read_file,
