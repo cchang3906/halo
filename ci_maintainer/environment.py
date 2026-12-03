@@ -6,7 +6,9 @@ import os
 import pwd
 import shlex
 import signal
+import tempfile
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 from ci_maintainer.grader import GUARD_BUDGET
@@ -104,9 +106,10 @@ def lease_uid():
 
 
 class MaintainerSession(LocalSession):
-    def __init__(self, workspace, executor, lease):
+    def __init__(self, workspace, executor, lease, resources):
         super().__init__(workspace, executor)
         self.lease = lease
+        self.resources = resources
 
     def stop_processes(self):
         uid = self.workspace.owner.uid
@@ -125,7 +128,7 @@ class MaintainerSession(LocalSession):
             if not os.path.lexists(self.workdir):
                 self.lease.truncate(0)
         finally:
-            self.lease.close()
+            self.resources.close()
 
 
 def page(content, start_line=1, end_line=None):
@@ -147,22 +150,25 @@ def page(content, start_line=1, end_line=None):
 class UnprivilegedSandbox(LocalSubprocessSandbox):
     def open_session(self):
         executor = copy.copy(self)
-        executor.program_owner, lease = lease_uid()
-        try:
+        with ExitStack() as resources:
+            executor.program_owner, lease = lease_uid()
+            resources.enter_context(lease)
+            config = resources.enter_context(tempfile.NamedTemporaryFile(mode='w', prefix='halo-ci-git-'))
+            config.write('[include]\npath = /etc/gitconfig\n[user]\nname = CI Maintainer\nemail = ci@example.invalid\n')
+            config.flush()
+            os.fchmod(config.fileno(), 0o444)
+            executor.git_config = config.name
             workspace = executor._new_workspace()
             lease.seek(0)
             lease.truncate()
             lease.write(os.fsencode(workspace.path))
             lease.flush()
-            return MaintainerSession(workspace, executor, lease)
-        except BaseException:
-            lease.close()
-            raise
+            return MaintainerSession(workspace, executor, lease, resources.pop_all())
 
     def _wrap_command(self, argv, workdir):
         uid = self.program_owner.uid
         return ['setpriv', f'--reuid={uid}', f'--regid={uid}', '--clear-groups', '--no-new-privs',
-                'env', f'LOGNAME=ci-{uid}', f'USER=ci-{uid}', *argv]
+                'env', f'LOGNAME=ci-{uid}', f'USER=ci-{uid}', f'GIT_CONFIG_SYSTEM={self.git_config}', *argv]
 
 
 class MaintainerEnvironment(SweEnvironment):
@@ -207,7 +213,8 @@ class MaintainerEnvironment(SweEnvironment):
         session = self.sandbox.open_session()
         base = shlex.quote(f'{self._folder(task_id)}/B/.')
         try:
-            copied = session.run(f'cp -r --preserve=timestamps {base} .', timeout=self.code_timeout, language='bash')
+            copy_entries = f'find {base} -mindepth 1 -maxdepth 1 -exec cp -r --preserve=mode,timestamps -t . -- {{}} +'
+            copied = session.run(copy_entries, timeout=self.code_timeout, language='bash')
             if not copied.ok:
                 raise SandboxInfraError(f'the task repository was not copied: {copied.error or copied.stderr[-300:]}')
             session.write_file('.session', task_id)

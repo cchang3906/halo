@@ -131,7 +131,7 @@ def restore_workspace(base, work, task_id):
                     dst.rmdir()
                     changed.append(rel.as_posix())
                 else:
-                    if old and after == stat.S_IFDIR and mode != live_mode:
+                    if old and after == stat.S_IFDIR and live_mode not in (mode, mode | 0o700):
                         changed.append(rel.as_posix())
                     if stat.S_IMODE(dst.stat().st_mode) != mode:
                         dst.chmod(mode)
@@ -141,8 +141,10 @@ def restore_workspace(base, work, task_id):
                 continue
             if before == after == stat.S_IFLNK and os.readlink(src) == os.readlink(dst):
                 continue
-            if (before == after == stat.S_IFREG and new.st_nlink == 1 and old.st_mode == new.st_mode
+            if (before == after == stat.S_IFREG and new.st_nlink == 1 and new.st_mode in (old.st_mode, old.st_mode | 0o600)
                 and old.st_mtime_ns == new.st_mtime_ns and filecmp.cmp(src, dst, shallow=False)):
+                if new.st_mode != old.st_mode:
+                    dst.chmod(stat.S_IMODE(old.st_mode))
                 continue
             remove(dst, new)
             if old:

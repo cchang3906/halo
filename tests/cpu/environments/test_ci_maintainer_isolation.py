@@ -46,9 +46,15 @@ def test_concurrent_sessions_are_private_and_have_working_tools(environment):
         uid, has_passwd, user, other_readable = json.loads(result.stdout)
         assert uid == uid_a and not has_passwd and user and not other_readable
         a.write_file("test_identity.py", "import getpass\n\ndef test_user():\n    assert getpass.getuser()\n")
-        command = f"git init -q && git status --short && {shlex.quote(sys.executable)} -m pytest -p no:cacheprovider -q test_identity.py"
+        command = ("set -e\ngit init -q\ngit status --short\ngit commit --allow-empty -qm first\n"
+                   "git log -1 --format='%an <%ae> | %cn <%ce>'\n"
+                   "git config user.name Fixture\ngit config user.email fixture@example.invalid\n"
+                   "git commit --allow-empty -qm second\ngit log -1 --format='%an <%ae> | %cn <%ce>'\n"
+                   f"{shlex.quote(sys.executable)} -m pytest -p no:cacheprovider -q test_identity.py")
         result = a.run(command, language="bash", timeout=15)
         assert result.ok and "1 passed" in result.stdout, (result.stdout, result.stderr)
+        assert "CI Maintainer <ci@example.invalid> | CI Maintainer <ci@example.invalid>" in result.stdout
+        assert "Fixture <fixture@example.invalid> | Fixture <fixture@example.invalid>" in result.stdout
     finally:
         a.close()
         b.close()

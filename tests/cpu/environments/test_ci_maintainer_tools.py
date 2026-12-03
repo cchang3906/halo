@@ -60,6 +60,32 @@ def test_registered_tools_refuse_source_and_preserve_a_mixed_shell_edit(episode)
     assert SANDBOX_FAULT_KEY not in trajectory.info
 
 
+def test_shell_reports_only_real_changes_under_a_restrictive_umask(episode):
+    step, task, _ = episode
+    base = task / "B"
+    (base / "lib").chmod(0o775)
+    (base / "lib/solver.py").chmod(0o664)
+    review = base / ".ci"
+    review.mkdir()
+    (review / "test-timings.txt").write_text("2 seconds")
+    (review / "test-timings.txt").chmod(0o444)
+    review.chmod(0o555)
+    mask = os.umask(0o077)
+    try:
+        first, second, edited, restored = step(
+            ("run_bash_command", {"command": "stat -c %a . lib lib/solver.py"}),
+            ("run_bash_command", {"command": "cat .ci/test-timings.txt"}),
+            ("run_bash_command", {"command": "chmod o-x lib && echo changed > .ci/test-timings.txt"}),
+            ("run_bash_command", {"command": "stat -c %a lib && cat .ci/test-timings.txt"}),
+        )
+    finally:
+        os.umask(mask)
+    assert first.strip().splitlines() == ["700", "775", "664"]
+    assert second.strip() == "2 seconds"
+    assert edited.splitlines()[0] == "Workspace changes undone: '.ci/test-timings.txt', 'lib'"
+    assert restored.strip().splitlines() == ["775", "2 seconds"]
+
+
 def test_edit_changes_only_the_unique_fragment_of_a_paged_file(episode):
     step, task, _ = episode
     path = "lib/solver_test.py"
