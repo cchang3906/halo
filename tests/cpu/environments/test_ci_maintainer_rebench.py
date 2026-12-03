@@ -1,5 +1,6 @@
 import importlib
 import json
+import os
 import shlex
 import shutil
 import subprocess
@@ -159,6 +160,16 @@ def test_patch_case_withholds_entire_pr(tmp_path, history, convert):
     packed = tmp_path / "packed"
     task, = packer.pack(out, packed)
     assert json.loads(task["answer"])[0]["files"] == {"example/__init__.py": SOURCE}
+    checkout = packed / "tasks" / case["id"] / "B"
+    diff, timings = [checkout / rel for rel in packer.cc.REVIEW_FILES]
+    assert diff.read_text() == row["patch"]
+    assert timings.read_text().splitlines()[0] == f"Visible suite: {status['suite_seconds']:.1f} seconds"
+    assert len(timings.read_text().splitlines()) == 21
+    assert "tests.test_existing::test_positive" in timings.read_text()
+    assert not diff.stat().st_mode & 0o222 and not timings.stat().st_mode & 0o222
+    assert all(rel.as_posix() in task["prompt"] for rel in packer.cc.REVIEW_FILES)
+    assert "example/__init__.py" not in task["prompt"]
+    assert json.loads((checkout.parent / "task.json").read_text())["suite_seconds"] == status["suite_seconds"]
     exported = [json.dumps(task).encode(), *(p.read_bytes() for p in packed.rglob("*") if p.is_file())]
     assert all(x.encode() not in blob for blob in exported for x in (SECRET, row["problem_statement"], row["hints_text"]))
     assert all(SECRET.encode() not in p.read_bytes() for p in out.rglob("*") if p.is_file())
@@ -275,10 +286,11 @@ def test_any_pr_test_may_reproduce_the_break(tmp_path, history, convert):
     assert status["status"] == "task ready", status
 
 
-def visible_test_at_base(tmp_path, row, body):
+def visible_test_at_base(tmp_path, row, body, extra_checks=()):
     origin = tmp_path / "origin"
     git(origin, "checkout", "-q", "--detach", row["base_commit"])
-    put(origin, "tests/test_visible.py", f"from example import value\n\n\ndef test_visible():\n    assert {body}\n")
+    put(origin, "tests/test_visible.py", f"from example import value\n\n\ndef test_visible():\n    assert {body}\n"
+        + "".join(f"\n\ndef test_extra_{i}():\n    assert {check}\n" for i, check in enumerate(extra_checks)))
     git(origin, "add", "tests/test_visible.py")
     git(origin, "commit", "-qm", "visible test")
     row["base_commit"] = git(origin, "rev-parse", "HEAD").strip()
@@ -286,11 +298,14 @@ def visible_test_at_base(tmp_path, row, body):
     return case
 
 
-def test_visible_failure_on_both_revisions_is_kept(tmp_path, history, convert):
+@pytest.mark.parametrize(("failed", "expected"), [(24, "task ready"), (25, "task ready"), (26, "visible suite exceeds red share limit")])
+def test_visible_red_share_after_withholding(tmp_path, history, convert, failed, expected):
     row, _ = history
-    out, status, _ = convert(visible_test_at_base(tmp_path, row, "value(1) == 2"))
-    assert status["status"] == "task ready", status
-    assert status["visible_not_passed"] == 1
+    extra_checks = [False] * (failed - 1) + [True] * (80 - failed)
+    out, status, _ = convert(visible_test_at_base(tmp_path, row, "value(1) == 2", extra_checks))
+    assert status["status"] == expected, status
+    assert (status["visible_not_passed"], status["collected"], status["green"]) == (failed, 100, False)
+    assert (out / "task.json").exists() == (expected == "task ready")
 
 
 def test_visible_outcome_that_differs_between_revisions_is_not_packable(tmp_path, history, convert):
@@ -364,6 +379,9 @@ def test_cut_patch_keeps_fixed_metadata_on_both_revisions(tmp_path, history, con
     assert json.loads((out / "task.json").read_text())["recent_changes"] == ["example/__init__.py", "example/version.py"]
     put(out / "P", "generated.py", "extra = 1\n")
     task, = packer.pack(out, tmp_path / "packed")
+    prompt_diff = (out / "B/.ci/last-commit.diff").read_text()
+    assert "README.md" not in prompt_diff and "example/_version.py" not in prompt_diff
+    assert "example/version.py" in prompt_diff and "example/__init__.py" in prompt_diff
     assert json.loads(task["answer"])[0]["files"] == {
         "example/__init__.py": SOURCE,
         "example/version.py": '__version__ = "0.1"; mode = "old"\n',
@@ -428,15 +446,26 @@ def test_packer_skips_reserved_root_and_keeps_valid_case(tmp_path, history, conv
     assert sorted(p.name for p in (packed / "tasks").iterdir()) == [case["id"]]
 
 
-def test_validate_runs_real_grader_without_exporting_pr_tests(tmp_path, history, convert):
+@pytest.mark.parametrize(("covered", "redundant"), [(False, False), (True, False), (True, True)])
+def test_validate_runs_real_grader_without_exporting_pr_tests(tmp_path, history, convert, covered, redundant):
     row, fixed = history
     origin = tmp_path / "origin"
     row["test_patch"] = git(origin, "diff", row["base_commit"], fixed, "--", "tests/test_public.py")
-    case, = write_cases(tmp_path, [row])
+    if redundant:
+        row["test_patch"] = row["test_patch"].replace("value(-3) == 3", "value(3) == 3")
+    if covered:
+        case = visible_test_at_base(tmp_path, row, "value(-3) == 3")
+    else:
+        case, = write_cases(tmp_path, [row])
     out, status, packer = convert(case)
     assert status["status"] == "task ready", status
     packed = tmp_path / "packed"
     task, = packer.pack(out, packed)
+    future, = json.loads(task["answer"])
+    assert bool(future.get("caught_by_suite")) == covered
+    if covered:
+        assert future["suite_catches"] == ["tests.test_visible::test_visible"]
+    assert "covered" not in task["prompt"].lower() and "test_visible" not in task["prompt"]
     (packed / "tasks.jsonl").write_text(json.dumps(task) + "\n", encoding="utf-8")
     python = packed / "tasks" / case["id"] / "env/bin/python"
     python.parent.mkdir(parents=True)
@@ -448,6 +477,7 @@ def test_validate_runs_real_grader_without_exporting_pr_tests(tmp_path, history,
                              str(packed), str(accepted)], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     assert accepted.read_text().splitlines() == [case["id"]], result.stderr
+    assert ("both scored zero main" in result.stderr) == covered
     assert all(SECRET.encode() not in p.read_bytes() for p in packed.rglob("*") if p.is_file() and not p.is_symlink())
 
 
@@ -468,11 +498,14 @@ def test_portable_archive_contains_only_accepted_store(tmp_path, history, conver
 
     monkeypatch.syspath_prepend(str(TOOLS))
     batch = importlib.import_module("rebench_batch")
+    for manifest in batch.MANIFESTS[1:]:
+        batch.write_rows(packed / manifest, [])
     archive = batch.write_archive(packed, [name], tmp_path)
     assert archive == packed / "tasks.tar.gz" and archive.stat().st_mode & 0o777 == 0o600
     restored = tmp_path / "restored"
     with tarfile.open(archive) as tar:
         assert tar.getmember("tasks.jsonl").mode == 0o600
+        assert all(tar.getmember(f).mode == 0o600 for f in batch.MANIFESTS)
         assert {member.name.split("/")[2] for member in tar if member.name.startswith(f"tasks/{name}/")} == {
             "B", ".python-version", "activate", "base-outcomes.json", "lock.txt", "task.json",
         }
@@ -482,3 +515,98 @@ def test_portable_archive_contains_only_accepted_store(tmp_path, history, conver
     assert (restored / "validated-ids.txt").read_text().splitlines() == [name]
     assert (restored / "tasks" / name / "B/example/__init__.py").read_text() == FIXED
     assert (packed / "tasks" / name / "env/bin/python").exists()
+
+
+def test_batch_splits_repos_and_keeps_a_status_for_failures(tmp_path, history, monkeypatch, capsys):
+    row, fixed = history
+    monkeypatch.syspath_prepend(str(TOOLS))
+    batch = importlib.import_module("rebench_batch")
+    repo = tmp_path / "origin"
+    row["test_patch"] = git(repo, "diff", row["base_commit"], fixed, "--", "tests/test_public.py")
+    first = row["repo"]
+    second = next(f"fixture/repo{i}" for i in range(20) if batch.rc.held_out(f"fixture/repo{i}") != batch.rc.held_out(first))
+    assert batch.rc.held_out(first.upper()) == batch.rc.held_out(first)
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
+    monkeypatch.setenv("GIT_CONFIG_KEY_1", f"url.{repo.as_uri()}.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_1", f"https://github.com/{second}")
+    fakebin = tmp_path / "bin"
+    put(fakebin, "uv", f"#!{sys.executable}\nfrom pathlib import Path\nimport sys\nif sys.argv[1] == 'venv':\n"
+        "    bindir = Path(sys.argv[-1]) / 'bin'\n    bindir.mkdir(parents=True)\n"
+        f"    (bindir / 'python').symlink_to({sys.executable!r})\n"
+        f"    (bindir / 'pytest').symlink_to({str(Path(sys.executable).with_name('pytest'))!r})\n")
+    (fakebin / "uv").chmod(0o755)
+    monkeypatch.setenv("PATH", str(fakebin) + os.pathsep + os.environ["PATH"])
+    source = tmp_path / "rows.jsonl"
+    out = tmp_path / "store"
+    failed = dict(row, instance_id="failed-fetch", base_commit="f" * 40)
+    source.write_text("".join(json.dumps(r) + "\n" for r in (row, dict(row, repo=second, instance_id="second-case"), failed)))
+    timeouts = []
+    trace = batch.guards.executed_functions
+    def timed_trace(*args, **kwargs):
+        timeouts.append(kwargs["timeout"])
+        return trace(*args, **kwargs)
+    monkeypatch.setattr(batch.guards, "executed_functions", timed_trace)
+    monkeypatch.setattr(sys, "argv", ["rebench_batch.py", "batch", str(source), str(out), "--seed", "0", "--jobs", "2",
+                                     "--case-timeout", "600", "--run-timeout", "30"])
+    batch.main()
+    stdout, stderr = capsys.readouterr()
+    assert json.loads(stdout)["accepted"] == 2, stderr
+    assert len(timeouts) == 2 and all(30 < t < 600 for t in timeouts)
+    labels, statuses = (batch.read_jsonl(out / name) for name in ("labels.jsonl", "statuses.jsonl"))
+    assert {s["id"] for s in statuses} == {row["instance_id"], "second-case", "failed-fetch"}
+    assert [s["id"] for s in statuses if not s["accepted"]] == ["failed-fetch"]
+    assert {r["held_out"] for r in labels} == {True, False}
+    assert all(r["kind"] == "strengthen" and r["green"] and r["collected"] == 20 and r["visible_not_passed"] == 0
+               and r["suite_seconds"] > 0 for r in labels)
+    for split, name in ((False, "train-tasks.jsonl"), (True, "held-out-tasks.jsonl")):
+        assert [r["id"] for r in batch.read_jsonl(out / name)] == [r["id"] for r in labels if r["held_out"] == split]
+        assert (out / name).stat().st_mode & 0o777 == 0o600
+    assert all(SECRET not in (out / name).read_text() for name in batch.MANIFESTS)
+
+
+def test_task_kind_uses_visible_calls_and_fails_on_missing_trace(tmp_path, history, convert, monkeypatch):
+    row, _ = history
+    case, = write_cases(tmp_path, [row])
+    out, status, packer = convert(case)
+    exported = tmp_path / "store"
+    task, = packer.pack(out, exported)
+    batch = importlib.import_module("rebench_batch")
+    folder = exported / "tasks" / case["id"]
+    def label():
+        return batch.task_label(case, task, folder, status, tmp_path, batch.time.monotonic() + 5)
+    monkeypatch.setattr(batch.guards, "executed_functions", lambda *args, **kw: set())
+    assert label()["kind"] == "coverage"
+    monkeypatch.setattr(batch.guards, "executed_functions", lambda *args, **kw: None)
+    with pytest.raises(RuntimeError, match="trace did not complete"):
+        label()
+    task["answer"] = json.dumps([dict(json.loads(task["answer"])[0], caught_by_suite=True)])
+    assert label()["kind"] == "covered"
+
+
+def test_review_files_survive_restore_comment_and_harmless_overlay(tmp_path, history, convert, monkeypatch):
+    row, _ = history
+    case, = write_cases(tmp_path, [row])
+    out, _, packer = convert(case)
+    spec = json.loads((out / "task.json").read_text())
+    spec["harmless"] = ["H"]
+    (out / "task.json").write_text(json.dumps(spec))
+    shutil.copytree(out / "B", out / "H", ignore=shutil.ignore_patterns(".ci"))
+    task, = packer.pack(out, tmp_path / "store")
+    futures = json.loads(task["answer"])
+    assert futures[1]["files"] == {}
+    base = out / "B"
+    checkout = tmp_path / "session"
+    shutil.copytree(base, checkout)
+    for path in packer.cc.REVIEW_FILES:
+        assert not packer.rs.writable_test(path.as_posix())
+        (checkout / path).unlink()
+        put(checkout, path, "changed")
+    restored = packer.rs.restore_workspace(base, checkout, case["id"])
+    assert all(path.as_posix() in restored and (checkout / path).read_bytes() == (base / path).read_bytes()
+               for path in packer.cc.REVIEW_FILES)
+    put(checkout, "test_review.py", "from pathlib import Path\n\ndef test_review():\n" +
+        "".join(f"    assert Path({p.as_posix()!r}).read_bytes() == {(base / p).read_bytes()!r}\n" for p in packer.cc.REVIEW_FILES))
+    (out / "env").symlink_to(sys.prefix, target_is_directory=True)
+    monkeypatch.chdir(checkout)
+    report = importlib.import_module("grader").grade({"task_dir": str(out), "futures": futures, "run_timeout": 5})
+    assert report["verdict"] == "no catch" and report["comment_failures"] == [] and report["false_alarms"] == {"H": []}

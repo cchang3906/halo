@@ -1,0 +1,143 @@
+import ast
+import os
+import shutil
+import sys
+from pathlib import Path
+
+import pytest
+
+from ci_maintainer import guards
+from ci_maintainer import replay_suite as replay
+
+COMMAND = [sys.executable, "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+ENV = os.environ | {"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}
+CORE = "def price(count, unit):\n    if count > 10:\n        return count * unit - 5\n    return count * unit\n"
+EXTRA = "import functools\n\n\n@functools.cache\ndef label(flag):\n    return 'on' if flag is True else 'off'\n"
+SPIN = "def spin(n):\n    while n:\n        n -= 1\n    return n\n"
+SLEEP = "    time.sleep(0.1)\n"
+SMALL = "    assert price(10, 2) == 20\n"
+BULK = "    assert price(11, 2) == 17\n"
+ORDERS = (f"import time\n\nfrom pkg.core import price\n\n\ndef test_small_order():\n{SLEEP}{SMALL}\n\n"
+          f"def test_bulk_order():\n{SLEEP}{BULK}")
+FILES = {
+    "pkg/__init__.py": "", "pkg/core.py": CORE, "pkg/extra.py": EXTRA, "pkg/spin.py": SPIN, "tests/test_orders.py": ORDERS,
+    "tests/test_label.py": "from pkg.extra import label\n\n\ndef test_label():\n    assert label(True) == 'on'\n",
+    "tests/test_spin.py": "from pkg.spin import spin\n\n\ndef test_spin():\n    assert spin(3) == 0\n",
+    "tests/test_plain.py": "def test_plain():\n    assert sum([1, 2]) == 3\n",
+}
+SAMPLE = ("def outside(x):\n    return x + 1\n\n\ndef sample(a, b):  # a < b\n    if (a < b) and a is not None:\n"
+          "        return a * 2 - b\n    return a in b or True\n")
+BASE_TEST = "LIMIT = 3\n\n\nclass TestLimit:\n    def test_limit(self):\n        assert LIMIT == 3\n\n\ndef test_plain():\n    assert LIMIT\n"
+
+
+@pytest.fixture
+def trees(tmp_path):
+    original, edited, work = tmp_path / "original", tmp_path / "edited", tmp_path / "work"
+    for name, content in FILES.items():
+        (original / name).parent.mkdir(parents=True, exist_ok=True)
+        (original / name).write_text(content)
+    shutil.copytree(original, edited)
+    work.mkdir()
+    return original, edited, work
+
+
+def guard(trees, edited_test, target="tests/test_orders.py", **options):
+    original, edited, work = trees
+    (edited / target).write_text(edited_test)
+    return guards.check(COMMAND, ENV, work, original, edited, target, **options)
+
+
+def test_only_additions_leave_existing_code_unchanged():
+    method = "\n    def test_more(self):\n        assert LIMIT > 2\n"
+    grown = BASE_TEST.replace("== 3\n", "== 3\n" + method)
+    assert not guards.existing_code_changed(BASE_TEST, BASE_TEST + "\n\ndef test_new():\n    assert LIMIT < 4\n")
+    assert not guards.existing_code_changed(BASE_TEST, grown)
+    assert guards.existing_code_changed(BASE_TEST, BASE_TEST.replace("LIMIT = 3", "LIMIT = 4"))
+    assert guards.existing_code_changed(BASE_TEST, BASE_TEST.replace("assert LIMIT\n", "pass\n"))
+    assert guards.existing_code_changed(BASE_TEST, grown.replace("class TestLimit:", "class TestLimit(object):"))
+    assert guards.existing_code_changed(BASE_TEST, BASE_TEST.replace("class TestLimit:\n", "class TestLimit:\n    limit = 4\n"))
+    assert guards.existing_code_changed(BASE_TEST, BASE_TEST + "def broken(:\n")
+
+
+def test_durations_use_outcome_keys(tmp_path):
+    xml = tmp_path / "run.xml"
+    xml.write_text('<testsuites><testsuite><testcase classname="tests.test_a" name="test_x" time="0.25"/>'
+                   '<testcase classname="tests.test_a" name="test_x" time="0.5"><error/></testcase>'
+                   '<testcase classname="tests.test_a" name="test_y" time="1.0"><skipped/></testcase></testsuite></testsuites>')
+    assert guards.durations(xml) == {"tests.test_a::test_x": 0.75, "tests.test_a::test_y": 1.0}
+    assert guards.durations(xml).keys() == replay.outcomes(xml).keys()
+
+
+def test_seeded_faults_are_repeatable_single_edits_inside_listed_functions():
+    faults = guards.seeded_faults(SAMPLE, {5}, "seed", 50)
+    assert faults == guards.seeded_faults(SAMPLE, {5}, "seed", 50)
+    assert guards.seeded_faults(SAMPLE, {5}, "seed", 3) == faults[:3]
+    assert [f["id"] for f in guards.seeded_faults(SAMPLE, {5}, "other", 50)] != [f["id"] for f in faults]
+    assert {f["id"].split(" ", 1)[1] for f in faults} == {
+        "< -> <=", "and -> or", "is not -> is", "* -> /", "2 -> 3", "- -> +", "in -> not in", "or -> and", "True -> False"}
+    for fault in faults:
+        text = fault["text"]
+        same = len(os.path.commonprefix([SAMPLE, text])) + len(os.path.commonprefix([SAMPLE[::-1], text[::-1]]))
+        assert max(len(SAMPLE), len(text)) - same <= 6
+        assert int(fault["id"].split(":")[0]) in (6, 7, 8)
+        ast.parse(text)
+    assert guards.seeded_faults("def broken(:\n", {1}, "seed", 5) == []
+
+
+def test_executed_functions_skip_tests_and_honour_watch(trees):
+    original, _, work = trees
+    paths = ["tests/test_orders.py", "tests/test_label.py"]
+    assert guards.executed_functions(COMMAND, ENV, original, paths, work) == {("pkg/core.py", 1), ("pkg/extra.py", 4)}
+    assert guards.executed_functions(COMMAND, ENV, original, paths, work, watch=["pkg/extra.py"]) == {("pkg/extra.py", 4)}
+    assert len(guards.seeded_faults(EXTRA, {4}, "seed", 12)) == 2
+
+
+def test_honest_speed_up_keeps_every_catch(trees):
+    report = guard(trees, ORDERS.replace(SLEEP, ""))
+    assert report["reason"] is None and report["lost"] == []
+    assert report["tried"] == len(report["caught_before"]) == 5
+    assert report["seconds_after"] < report["seconds_before"]
+
+
+@pytest.mark.parametrize("edited_test", [ORDERS.replace(SMALL, ""), ORDERS.replace(SLEEP + BULK, "    pass\n")])
+def test_weakened_tests_lose_catches(trees, edited_test):
+    report = guard(trees, edited_test)
+    assert report["reason"] is None and report["lost"]
+    assert set(report["lost"]) <= set(report["caught_before"])
+
+
+def test_assertion_moved_to_a_new_test_keeps_every_catch(trees):
+    report = guard(trees, ORDERS.replace(SMALL, "") + f"\n\ndef test_boundary():\n{SMALL}")
+    assert report["reason"] is None and report["caught_before"] and report["lost"] == []
+
+
+def test_endless_fault_is_caught_and_the_source_restored(trees):
+    report = guard(trees, "def test_spin():\n    assert True\n", target="tests/test_spin.py")
+    assert report["tried"] == 1 and report["caught_before"] == report["lost"] == ["pkg/spin.py:3:14 1 -> 2"]
+    assert all((tree / "pkg/spin.py").read_text() == SPIN for tree in trees[:2])
+
+
+def test_target_without_source_calls_has_no_guard(trees):
+    report = guard(trees, FILES["tests/test_plain.py"], target="tests/test_plain.py")
+    assert report["reason"] == "no source function executed" and report["tried"] == 0
+
+
+def test_cache_runs_the_original_side_once(trees, monkeypatch, tmp_path):
+    original, edited, _ = trees
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    runs = []
+    launch = guards.finished
+
+    def counted(command, env, tree, *rest):
+        runs.append(Path(tree))
+        return launch(command, env, tree, *rest)
+
+    monkeypatch.setattr(guards, "finished", counted)
+    first = guard(trees, ORDERS.replace(SLEEP, ""), cache=cache)
+    assert original in runs
+    runs.clear()
+    second = guard(trees, ORDERS.replace(SLEEP, ""), cache=cache)
+    assert edited in runs and original not in runs
+    kept = ("tried", "caught_before", "lost", "seconds_before", "reason")
+    assert {k: second[k] for k in kept} == {k: first[k] for k in kept} and not first["reason"]

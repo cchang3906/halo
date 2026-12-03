@@ -13,7 +13,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 
 RANK = {'passed': 0, 'skipped': 1, 'failed': 2, 'error': 3}
 CONFIG_NAMES = ('pyproject.toml', 'pytest.ini', 'tox.ini', 'setup.cfg', 'noxfile.py')
-RESERVED = ('main.py', 'main.sh', 'replay_suite.py', '.session', '.grade')
+RESERVED = ('main.py', 'main.sh', 'replay_suite.py', 'guards.py', '.session', '.grade')
 PATHS = ('import os, sys; '
          'sys.path[1:1] = [p.replace("{tree}", os.getcwd()) for p in os.environ.get("REPLAY_PRE", "").split(os.pathsep) if p]; '
          'sys.path += [p for p in os.environ.get("REPLAY_POST", "").split(os.pathsep) if p]; ')
@@ -130,7 +130,7 @@ def outcomes(xml):
 
 def pytest_launch(python, tree, env):
     bindir = Path(shutil.which(os.fspath(python), path=env.get('PATH')) or python).absolute().parent
-    root = str(tree.absolute())
+    root = str(tree.absolute()) if tree is not None else '.'
     pre = [p.replace('{tree}', root) for p in env.get('REPLAY_PRE', '').split(os.pathsep) if p]
     post = [p for p in env.get('REPLAY_POST', '').split(os.pathsep) if p]
     return bindir / 'pytest', dict(env, TZ='UTC', PATH=os.pathsep.join((str(bindir), env.get('PATH', os.defpath))),

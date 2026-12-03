@@ -1,0 +1,256 @@
+import ast
+import bisect
+import hashlib
+import json
+import os
+import random
+import re
+import subprocess
+import time
+import xml.etree.ElementTree as ET
+from pathlib import Path, PurePosixPath
+
+if __package__:
+    from . import replay_suite as rs
+else:
+    import replay_suite as rs
+
+BAD = ('failed', 'error')
+OVER_BUDGET = 'over the time budget'
+FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
+SWAPS = {ast.Lt: (b'<', b'<='), ast.LtE: (b'<=', b'<'), ast.Gt: (b'>', b'>='), ast.GtE: (b'>=', b'>'),
+         ast.Eq: (b'==', b'!='), ast.NotEq: (b'!=', b'=='), ast.Is: (b'is', b'is not'), ast.IsNot: (b'is not', b'is'),
+         ast.In: (b'in', b'not in'), ast.NotIn: (b'not in', b'in'), ast.Add: (b'+', b'-'), ast.Sub: (b'-', b'+'),
+         ast.Mult: (b'*', b'/'), ast.Div: (b'/', b'*'), ast.And: (b'and', b'or'), ast.Or: (b'or', b'and')}
+PLUGIN_NAME = 'ci_guard_calls'
+PLUGIN = '''import inspect
+import json
+import os
+import sys
+import threading
+
+seen = set()
+
+
+def record(frame, event, arg):
+    seen.add(frame.f_code)
+
+
+sys.settrace(record)
+threading.settrace(record)
+
+
+def pytest_unconfigure(config):
+    sys.settrace(None)
+    found = set()
+    for code in list(seen):
+        path = os.path.realpath(code.co_filename)
+        if code.co_flags & inspect.CO_OPTIMIZED and path.startswith(ROOT + os.sep) and path.endswith('.py'):
+            found.add((path[len(ROOT) + 1:].replace(os.sep, '/'), code.co_firstlineno))
+    with open(OUT, 'w') as out:
+        json.dump(sorted(found), out)
+'''
+
+
+def existing_code_changed(base_source, edited_source):
+    try:
+        edited = ast.parse(edited_source).body
+    except (SyntaxError, ValueError):
+        return True
+    kept = {ast.dump(node) for node in edited}
+
+    def only_gained_methods(node):
+        old = {ast.dump(child) for child in node.body}
+        return any(isinstance(other, ast.ClassDef) and ast.dump(node) == ast.dump(ast.ClassDef(**dict(
+            ast.iter_fields(other), body=[s for s in other.body if not isinstance(s, FUNCTIONS) or ast.dump(s) in old])))
+            for other in edited)
+
+    return not all(ast.dump(node) in kept or (isinstance(node, ast.ClassDef) and only_gained_methods(node))
+                   for node in ast.parse(base_source).body)
+
+
+def durations(xml_path):
+    result = {}
+    for el in ET.parse(xml_path).getroot().iter('testcase'):
+        key = f"{el.get('classname')}::{el.get('name')}"
+        result[key] = result.get(key, 0.0) + float(el.get('time', 0))
+    return result
+
+
+def finished(command, env, tree, args, timeout):
+    try:
+        subprocess.run([*command, *args], cwd=tree, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return False
+    return True
+
+
+def measure(command, env, tree, paths, xml, timeout):
+    xml.unlink(missing_ok=True)
+    start = time.monotonic()
+    if not finished(command, env, tree, [*paths, f'--junitxml={xml}'], timeout) or not xml.exists():
+        return None
+    return rs.outcomes(xml), durations(xml), time.monotonic() - start
+
+
+def executed_functions(command, env, tree, paths, work, watch=None, timeout=None):
+    work = Path(work).absolute()
+    out = work / f'{PLUGIN_NAME}.json'
+    out.unlink(missing_ok=True)
+    header = f'ROOT, OUT = {os.path.realpath(tree)!r}, {str(out)!r}\n'
+    (work / f'{PLUGIN_NAME}.py').write_text(header + PLUGIN, encoding='utf-8')
+    env = dict(env, PYTHONPATH=os.pathsep.join(p for p in (env.get('PYTHONPATH'), str(work)) if p))
+    if not finished(command, env, tree, ['-p', PLUGIN_NAME, *paths], timeout) or not out.exists():
+        return None
+    return {(rel, line) for rel, line in json.loads(out.read_text(encoding='utf-8'))
+            if not rs.is_test_file(PurePosixPath(rel)) and (watch is None or rel in watch)}
+
+
+def owned(function):
+    stack = list(function.body)
+    while stack:
+        node = stack.pop()
+        if not isinstance(node, (*FUNCTIONS, ast.Lambda)):
+            yield node
+            stack.extend(ast.iter_child_nodes(node))
+
+
+def seeded_faults(source, first_lines, seed, limit):
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return []
+    data = source.encode()
+    starts = [0]
+    for line in data.splitlines(keepends=True):
+        starts.append(starts[-1] + len(line))
+
+    def offset(line, col):
+        return starts[line - 1] + col
+
+    def swap(op, left, right):
+        a, b = offset(left.end_lineno, left.end_col_offset), offset(right.lineno, right.col_offset)
+        gap = re.sub(rb'#[^\r\n]*', lambda m: b' ' * len(m[0]), data[a:b])
+        found = re.fullmatch(rb'[\s()\\]*(.*?)[\s()\\]*', gap, re.S)
+        old, new = SWAPS[type(op)]
+        return [(a + found.start(1), a + found.end(1), new)] if b' '.join(found[1].split()) == old else []
+
+    edits = []
+    for function in ast.walk(tree):
+        if not isinstance(function, FUNCTIONS) or min(n.lineno for n in [*function.decorator_list, function]) not in first_lines:
+            continue
+        for node in owned(function):
+            if isinstance(node, ast.Compare):
+                operands = [node.left, *node.comparators]
+                for index, op in enumerate(node.ops):
+                    edits += swap(op, operands[index], operands[index + 1])
+            elif isinstance(node, ast.BinOp) and type(node.op) in SWAPS:
+                edits += swap(node.op, node.left, node.right)
+            elif isinstance(node, ast.BoolOp):
+                for index in range(1, len(node.values)):
+                    edits += swap(node.op, node.values[index - 1], node.values[index])
+            elif isinstance(node, ast.Constant) and type(node.value) in (bool, int):
+                new = not node.value if type(node.value) is bool else node.value + 1
+                edits.append((offset(node.lineno, node.col_offset), offset(node.end_lineno, node.end_col_offset),
+                              str(new).encode()))
+    faults = []
+    for a, b, new in edits:
+        line = bisect.bisect_right(starts, a)
+        faults.append({'id': f'{line}:{a - starts[line - 1] + 1} {data[a:b].decode()} -> {new.decode()}',
+                       'text': (data[:a] + new + data[b:]).decode()})
+    random.Random(seed).shuffle(faults)
+    return faults[:limit]
+
+
+def fingerprint(tree, rels):
+    return hashlib.sha256(''.join(f'{rel.as_posix()} {rs.sha(tree / rel)}\n' for rel in rels).encode()).hexdigest()
+
+
+def check(command, env, work, original, edited, target, limit=12, enough=5, budget=600, cache=None):
+    work, original, edited = Path(work).absolute(), Path(original), Path(edited)
+    env = dict(env, PYTHONDONTWRITEBYTECODE='1')
+    paths = [target] if target != '.' else []
+    deadline = time.monotonic() + budget
+
+    def over():
+        return time.monotonic() >= deadline
+
+    def clean(tree, label):
+        runs = []
+        for attempt in (1, 2):
+            run = not over() and measure(command, env, tree, paths, work / f'{label}-{attempt}.xml', deadline - time.monotonic())
+            if not run:
+                return None
+            runs.append(run)
+        passed = {k for k, v in runs[0][0].items() if v == 'passed' and runs[1][0].get(k) == 'passed'}
+        return passed, min(sum(r[1].values()) for r in runs), max(10, 3 * min(r[2] for r in runs) + 5)
+
+    def caught(tree, fault, passed, timeout):
+        path = tree / fault['file']
+        data = path.read_bytes()
+        try:
+            path.write_bytes(fault['text'].encode())
+            after = measure(command, env, tree, paths, work / 'fault.xml', timeout)
+        finally:
+            path.write_bytes(data)
+        return after is None or any(after[0].get(k, 'error') in BAD for k in passed)
+
+    tests = [rel for rel in rs.files(original) if rs.is_test_file(rel)]
+    seed = fingerprint(original, [rel for rel in tests if rel == Path(target) or Path(target) in rel.parents])
+
+    def before():
+        side = {'sources': {}, 'tried': 0, 'caught': [], 'seconds': None, 'reason': None}
+        base = clean(original, 'original')
+        if not base or not base[0]:
+            side['reason'] = OVER_BUDGET if over() else 'original tests did not pass'
+            return side
+        passed, side['seconds'], timeout = base
+        executed = executed_functions(command, env, original, paths, work, timeout=deadline - time.monotonic())
+        if not executed:
+            side['reason'] = OVER_BUDGET if over() else 'no source function executed'
+            return side
+        lines = {}
+        for rel, line in executed:
+            lines.setdefault(rel, set()).add(line)
+        side['sources'] = {rel: rs.sha(original / rel) for rel in lines}
+        faults = [dict(fault, file=rel, name=f"{rel}:{fault['id']}") for rel in sorted(lines)
+                  for fault in seeded_faults((original / rel).read_bytes().decode(), lines[rel], seed, limit)]
+        random.Random(seed).shuffle(faults)
+        for fault in faults[:limit]:
+            if over():
+                side['reason'] = OVER_BUDGET
+                return side
+            side['tried'] += 1
+            if caught(original, fault, passed, timeout):
+                side['caught'].append(fault)
+                if len(side['caught']) == enough:
+                    break
+        if not side['caught']:
+            side['reason'] = 'no seeded fault caught'
+        return side
+
+    entry = Path(cache) / f'{hashlib.sha256((target + fingerprint(original, tests)).encode()).hexdigest()}.json' if cache else None
+    side = json.loads(entry.read_text(encoding='utf-8')) if entry and entry.exists() else None
+    if side is None or any(not (original / rel).is_file() or rs.sha(original / rel) != digest
+                           for rel, digest in side['sources'].items()):
+        side = before()
+        if entry and side['reason'] != OVER_BUDGET:
+            temporary = entry.with_suffix(f'.{os.getpid()}')
+            temporary.write_text(json.dumps(side), encoding='utf-8')
+            os.replace(temporary, entry)
+
+    report = {'target': target, 'tried': side['tried'], 'caught_before': [f['name'] for f in side['caught']],
+              'lost': [], 'seconds_before': side['seconds'], 'seconds_after': None, 'reason': side['reason']}
+    if report['reason']:
+        return report
+    after = clean(edited, 'edited')
+    if after is None and over():
+        return dict(report, reason=OVER_BUDGET)
+    passed, report['seconds_after'], timeout = after or (set(), None, None)
+    for fault in side['caught']:
+        if over():
+            return dict(report, reason=OVER_BUDGET)
+        if not passed or not caught(edited, fault, passed, timeout):
+            report['lost'].append(fault['name'])
+    return report

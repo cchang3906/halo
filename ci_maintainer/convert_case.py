@@ -10,6 +10,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+import guards
 import replay_suite as rs
 
 LARGE = 3000
@@ -19,6 +20,9 @@ NOT_PACKAGES = ('tests', 'test', 'docs', 'doc', 'examples', 'benchmarks', 'scrip
 NOT_MODULES = (*NOT_PACKAGES, '__init__', 'setup', 'noxfile', 'conftest')
 TEST_EXTRAS = 'test,tests,testing,dev'
 ENV = {'JAX_PLATFORMS': 'cpu', 'MPLBACKEND': 'Agg', 'PYTEST_ADDOPTS': '-o addopts='}
+PYTEST_OPTIONS = ('-q', '-p', 'no:cacheprovider', '--continue-on-collection-errors')
+MAX_VISIBLE_RED_SHARE = 0.25
+REVIEW_FILES = (Path('.ci/last-commit.diff'), Path('.ci/test-timings.txt'))
 
 
 def sh(*command, **options):
@@ -88,12 +92,15 @@ def fetch(case, out):
     git = out / 'repo.git'
     sh('git', 'init', '--bare', git)
     url = f'https://github.com/{case["repo"]}'
+    diff = None
     if 'patch' in case:
         revision = case['base_commit']
         sh('git', '-C', git, 'fetch', '--depth', '1', url, revision)
         sh('git', '-C', git, 'read-tree', revision)
         apply_patch(git, case['patch'], 'production patch', cached=True)
         changed = cut_paths(git, revision)
+        diff = sh('git', '-C', git, '--literal-pathspecs', 'diff', '--cached', '--no-renames', '--no-ext-diff',
+                  '--no-textconv', revision, '--', *changed)
         checkout_index(git, out / 'B')
         sh('git', '-C', out / 'B', f'--git-dir={git}', '--work-tree=.', '--literal-pathspecs',
            'restore', '--staged', f'--source={revision}', '--', *changed)
@@ -109,7 +116,7 @@ def fetch(case, out):
                 changed = sh('git', '-C', git, 'diff', '--name-only', f'{revision}~1', revision).split()
     cutoff = case.get('cutoff') or sh('git', '-C', git, 'show', '-s', '--format=%cI', revision).strip()
     shutil.rmtree(git)
-    return changed, cutoff
+    return changed, cutoff, diff
 
 
 @contextmanager
@@ -264,8 +271,12 @@ def withhold(tree, catching):
 
 
 def convert(case, out, extra):
-    changed, cutoff = fetch(case, out)
+    changed, cutoff, diff = fetch(case, out)
     check_checkout(out / 'B')
+    if diff is not None:
+        ci = out / 'B' / '.ci'
+        if ci.is_symlink() or (ci.exists() and not ci.is_dir()) or any(os.path.lexists(out / 'B' / p) for p in REVIEW_FILES):
+            raise ValueError('review context conflicts with a repository path')
     if 'patch' not in case:
         case = dict(case, broken=located(out / 'B', case['broken']), preserved=located(out / 'B', case['preserved']))
     package, source_dir = package_of(out / 'B', case['repo'], changed)
@@ -275,7 +286,7 @@ def convert(case, out, extra):
     os.environ.update(ENV)
     if source_dir:
         os.environ['REPLAY_PRE'] = '{tree}/' + source_dir
-    options = ['-q', '-p', 'no:cacheprovider', '--continue-on-collection-errors']
+    options = PYTEST_OPTIONS
     with witness_trees(case, out) as (fixed, before, results):
         targets, count = scope(case, python, fixed, (Path(source_dir) / package).as_posix())
         whole = count <= LARGE and len(targets) == 1
@@ -317,18 +328,39 @@ def convert(case, out, extra):
         if len(removed) > WITHHELD:
             return dict(status, status='the suite catches the break broadly')
     summary, base = rs.main(out / 'B', out / 'P', python, out / 'replay-2', package, args, SUITE_SECONDS)
-    if summary['passed_at_base_not_at_patch']:
-        return dict(status, status='still caught after withholding', still=sorted(summary['passed_at_base_not_at_patch'])[:10])
+    visible_changes = summary['passed_at_base_not_at_patch']
+    suite_seconds = summary['base']['seconds']
+    visible_not_passed = sum(v in ('failed', 'error') for v in base.values())
+    status.update(collected=len(base), visible_not_passed=visible_not_passed, green=visible_not_passed == 0,
+                  suite_seconds=suite_seconds)
     if 'patch' in case:
         if not summary['base_counts'].get('passed'):
             return dict(status, status='no visible test passes without the PR tests')
-        if summary['other_changes'] or summary['only_in_patched']:
+        if (summary['other_changes'] or summary['only_in_patched']
+                or any(after not in ('failed', 'error') for _, after in visible_changes.values())):
             return dict(status, status='the visible suite differs between the revisions')
-        status['visible_not_passed'] = sum(v not in ('passed', 'skipped') for v in base.values())
+        if visible_changes:
+            task['caught_by_suite'] = ['P']
+            task['suite_catches'] = {'P': sorted(visible_changes)}
+    elif visible_changes:
+        return dict(status, status='still caught after withholding', still=sorted(visible_changes)[:10])
     else:
         (out / 'withheld.json').write_text(json.dumps(removed, indent=1), encoding='utf-8')
+    if visible_not_passed > len(base) * MAX_VISIBLE_RED_SHARE:
+        return dict(status, status='visible suite exceeds red share limit')
+    if diff is not None:
+        times = guards.durations(out / 'replay-2' / 'base.xml')
+        slowest = sorted(times.items(), key=lambda pair: (-pair[1], pair[0]))[:20]
+        timings = f'Visible suite: {suite_seconds:.1f} seconds\n' + ''.join(f'{seconds:.3f}s  {key}\n' for key, seconds in slowest)
+        for role in ('B', 'P'):
+            (out / role / '.ci').mkdir(exist_ok=True)
+            for rel, content in zip(REVIEW_FILES, (diff, timings), strict=True):
+                path = out / role / rel
+                with path.open('x', encoding='utf-8', newline='\n') as stream:
+                    stream.write(content)
+                path.chmod(0o444)
     (out / 'base-outcomes.json').write_text(json.dumps(base, indent=1), encoding='utf-8')
-    (out / 'task.json').write_text(json.dumps(dict(task, breaking=['P'])), encoding='utf-8')
+    (out / 'task.json').write_text(json.dumps(dict(task, breaking=['P'], suite_seconds=suite_seconds)), encoding='utf-8')
     return dict(status, status='task ready')
 
 

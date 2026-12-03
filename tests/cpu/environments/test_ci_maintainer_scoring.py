@@ -5,9 +5,11 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from ci_maintainer import grader
 from ci_maintainer.environment import MaintainerEnvironment
 
 HERE = Path(__file__).resolve().parents[3] / "ci_maintainer"
@@ -133,6 +135,255 @@ def test_missing_inherited_node_in_a_partially_recorded_suite(scripted):
     (task / "B/test_inherited.py").write_text(INHERITED + IDLE)
     report = play(INHERITED + CATCH, name="test_inherited.py")
     assert report["verdict"] == "catch" and report["score"] == -1
+
+
+def test_covered_futures_leave_both_numerator_and_denominator(scripted):
+    play, _ = scripted
+    covered = dict(future("old", GOOD, "shared"), caught_by_suite=True)
+    redundant = dict(future("redundant", BAD, "covered only"), caught_by_suite=True)
+    report = play(CATCH, futures=[covered, future("new", BAD, "shared"), redundant])
+    assert report["clean_caught"] == {"shared": True}
+    assert report["confirmed_catches"]["redundant"] == [] and report["main"] == 1
+    report = play(CATCH, futures=[redundant])
+    assert report["verdict"] == "no catch" and report["caught"] == {} and report["main"] == 0
+    assert report["score"] < play(None, futures=[redundant])["score"]
+
+
+def test_dropped_hidden_catch_is_charged_even_on_an_append(scripted):
+    play, task = scripted
+    original = CATCH.replace("test_value", "test_existing")
+    (task / "B/test_inherited.py").write_text(original)
+    report = play(original + "\ndef test_existing():\n    assert True\n", name="test_inherited.py")
+    assert report["lost_catches"] == {"P": ["test_inherited::test_existing"]}
+    assert report["guards"] == [] and report["speed"] == 0 and report["score"] == -0.5
+
+
+def test_known_catch_is_replayed_even_when_only_a_new_file_was_written(scripted):
+    play, task = scripted
+    (task / "B/test_inherited.py").write_text(CATCH.replace("test_value", "test_existing"))
+    covered = dict(future("P", BAD), caught_by_suite=True, suite_catches=["test_inherited::test_existing"])
+    added = "import lib\nlib.value = lambda: 2\n\ndef test_extra():\n    assert True\n"
+    report = play(added, futures=[covered], name="test_a.py")
+    assert report["lost_catches"] == {"P": ["test_inherited::test_existing"]}
+    assert report["main"] == 0 and report["score"] == pytest.approx(-0.51)
+
+
+def test_real_guards_pay_saved_time_and_charge_a_lost_assertion(scripted):
+    play, task = scripted
+    original = CATCH.replace("test_value", "test_existing")
+    slow = original.replace("    assert", "    import time\n    time.sleep(2.15)\n    assert")
+    (task / "B/test_inherited.py").write_text(slow)
+    (task / "task.json").write_text(json.dumps({"suite_seconds": 10}))
+    hidden = [dict(future("P", BAD), caught_by_suite=True)]
+    report = play(original, futures=hidden, name="test_inherited.py")
+    guard, = report["guards"]
+    assert guard["target"] == "test_inherited.py" and guard["reason"] is None
+    assert guard["caught_before"] and guard["lost"] == [] and guard["seconds_before"] - guard["seconds_after"] >= 2
+    assert report["main"] == 0 and report["speed"] == report["score"] == 1
+    (task / "B/test_inherited.py").write_text(original)
+    report = play(original.replace("== 2", "is not None"), futures=hidden, name="test_inherited.py")
+    guard, = report["guards"]
+    assert guard["lost"] and report["lost_catches"]
+    assert report["speed"] == 0 and report["score"] == -0.5
+
+
+@pytest.mark.parametrize(("edit", "charged", "score"), [
+    ("files", ["tests/test_first.py", "tests/test_second.py"], -1.0),
+    ("conftest", ["tests"], -0.5),
+    ("new_file", ["tests/test_first.py", "tests/test_second.py"], -1.01),
+])
+def test_lost_coverage_is_charged_once_per_target(scripted, tmp_path, monkeypatch, edit, charged, score):
+    _, task = scripted
+    base = task / "B"
+    (base / "tests").mkdir()
+    original = ("import pytest\nfrom lib import value\n\nclass TestValue:\n"
+                "    @pytest.mark.parametrize('i', [0, 1])\n"
+                "    def test_value(self, i):\n        assert value() == 2\n")
+    names = ("test_first", "test_second")
+    for name in names:
+        (base / "tests" / f"{name}.py").write_text(original)
+    (base / "tests/conftest.py").write_text("VERSION = 1\n")
+    witnesses = [f"tests.{name}.TestValue::test_value[{i}]" for name in names for i in (0, 1)]
+    (task / "base-outcomes.json").write_text(json.dumps(dict.fromkeys(witnesses, "passed")))
+    session = tmp_path / "session"
+    shutil.copytree(base, session)
+    if edit == "new_file":
+        (session / "test_added.py").write_text("import lib\nlib.value = lambda: 2\n" + IDLE)
+    else:
+        for name in names:
+            (session / "tests" / f"{name}.py").write_text(original.replace("== 2", "is not None"))
+        if edit == "conftest":
+            (session / "tests/conftest.py").write_text("VERSION = 2\n")
+    monkeypatch.chdir(session)
+    hidden = [dict(future(name, GOOD.replace("return 2", f"return {n}")), caught_by_suite=True, suite_catches=witnesses)
+              for name, n in (("P", 3), ("Q", 4))]
+    report = grader.grade({"task_dir": str(task), "futures": hidden, "run_timeout": 10})
+    assert report["lost_catches"] == {"P": witnesses, "Q": witnesses}
+    assert [g["target"] for g in report["guards"] if g["reason"] is None and g["lost"]] == ([] if edit == "new_file" else charged)
+    assert report["score"] == pytest.approx(score)
+    assert report["lost_targets"] == charged
+
+
+def test_guard_reason_and_append_only_changes_are_unpaid(scripted):
+    play, _ = scripted
+    report = play(INHERITED.replace("True", "3 == 3"), name="test_inherited.py")
+    guard, = report["guards"]
+    assert guard["reason"] and report["speed"] == 0 and report["score"] == 0
+    report = play(INHERITED + IDLE, name="test_inherited.py")
+    assert report["guards"] == [] and report["speed"] == 0
+
+
+def test_combined_objective_is_capped_before_the_added_test_penalty(scripted, tmp_path, monkeypatch):
+    _, task = scripted
+    (task / "task.json").write_text('{"suite_seconds":40}')
+    session = tmp_path / "combined-session"
+    shutil.copytree(task / "B", session)
+    (session / "test_inherited.py").write_text(CATCH.replace("test_value", "test_existing") + IDLE)
+    monkeypatch.chdir(session)
+    monkeypatch.setattr(grader.guards, "check", lambda *args, **kw: {
+        "target": "test_inherited.py", "tried": 2, "caught_before": ["fault"], "lost": [],
+        "seconds_before": 10, "seconds_after": 8, "reason": None,
+    })
+    report = grader.grade({"task_dir": str(task), "futures": [future("P", BAD)], "run_timeout": 5})
+    assert (report["main"], report["speed"], report["score"]) == pytest.approx((1, 0.5, 0.99))
+    traj = SimpleNamespace(info={"episode_id": 1, "context": {"id": "demo", "answer": "[]"}})
+    env = SimpleNamespace(objective_term="environment", _sessions={1: object()}, _grade=lambda *a: report)
+    native = MaintainerEnvironment._grade_episode(env, traj)
+    assert native.objective == 1 and native.shaping["ci_penalties"] == pytest.approx(-0.01)
+
+
+@pytest.mark.parametrize(("before", "after", "reason", "lost", "added", "expected_speed", "expected_score"), [
+    (10, 8, None, [], "", 0.5, 0.5), (11, 9, None, [], "", 0, 0), (4, 2.1, None, [], "", 0, 0),
+    (10, 3, "over the time budget", ["unfinished"], "", 0, 0), (10, 3, None, ["lost"], "", 0, -0.5),
+    pytest.param(10, 3, None, [], RED, 0, -0.51, id="seven-seconds-saved-with-red-test"),
+])
+def test_guard_speed_thresholds_and_conftest_scope(scripted, tmp_path, monkeypatch, before, after, reason, lost, added, expected_speed, expected_score):
+    _, task = scripted
+    (task / "task.json").write_text('{"suite_seconds":40}')
+    (task / "B/conftest.py").write_text("VERSION = 1\n")
+    session = tmp_path / "guard-session"
+    shutil.copytree(task / "B", session)
+    (session / "conftest.py").write_text("VERSION = 2\n")
+    (session / "test_inherited.py").write_text(INHERITED.replace("True", "1 == 1") + added)
+    monkeypatch.chdir(session)
+    def check(command, env, work, original, edited, target, **kw):
+        assert target == "." and command[0] == task / "env/bin/pytest" and env["TZ"] == "UTC"
+        assert kw["cache"] is None and original != edited and original != task / "B"
+        return {"target": target, "tried": 2, "caught_before": ["fault"], "lost": lost,
+                "seconds_before": before, "seconds_after": after, "reason": reason}
+    monkeypatch.setattr(grader.guards, "check", check)
+    report = grader.grade({"task_dir": str(task), "futures": [], "run_timeout": 5})
+    assert report["verdict"] == ("zero" if added else "no catch")
+    assert len(report["guards"]) == 1 and report["speed"] == expected_speed and report["score"] == expected_score
+
+
+@pytest.mark.parametrize(("repair", "count"), [(True, 1), (False, 20), (False, 23)])
+def test_red_reminder_is_once_and_uses_only_current_tests(scripted, tmp_path, monkeypatch, repair, count):
+    _, task = scripted
+    for folder in (tmp_path, *tmp_path.parents[:2]):
+        folder.chmod(0o755)
+    env = MaintainerEnvironment(tasks_root=str(task.parent), sandbox_backend="local", code_timeout=10, run_timeout=10)
+    seen = []
+    real = env._run_grader
+    def record(session, spec, timeout):
+        seen.append(spec.copy())
+        return real(session, spec, timeout)
+    monkeypatch.setattr(env, "_run_grader", record)
+    try:
+        ids, _ = env.reset(["Maintain tests."], [{"id": "demo", "answer": json.dumps([future("private-version", BAD)])}])
+        traj = env.get_trajectories(ids)[0]
+        def write(code):
+            env.step(ids, [""], [{"tool_calls": [{"id": "1", "function": {"name": "write_file",
+                     "arguments": json.dumps({"path": "test_agent.py", "content": code})}}]}])
+        names = [f"test_red_{i:02}" for i in range(count)]
+        write("".join(RED.replace("test_red", name) for name in names))
+        env.step(ids, ["Finished."], [{}])
+        assert not traj.done and len(seen) == 1 and seen[0]["preview"] and "futures" not in seen[0]
+        message = traj.messages[-1]
+        assert message.role == "user" and [name for name in names if f"test_agent::{name}" in message.content] == names[:20]
+        if count > 20:
+            assert f"{count - 20} more" in message.content
+        else:
+            assert " more" not in message.content
+        session = env._sessions[traj.info["episode_id"]]
+        assert all(not (Path(session.workdir) / rel).exists() for rel in (".grade", "guards.py", "replay_suite.py", "main.py"))
+        if repair:
+            write(IDLE)
+        env.step(ids, ["Finished."], [{}])
+        assert traj.done and traj.info["verdict"] == ("no catch" if repair else "zero")
+        assert len(traj.info["grade"]["red_at_base"]) == (0 if repair else count)
+        assert sum("preview" in spec for spec in seen) == 1
+    finally:
+        env.close()
+
+
+def test_unfinished_original_preview_suppresses_reminder_and_allows_grade(scripted, tmp_path, monkeypatch):
+    _, task = scripted
+    session = tmp_path / "session"
+    shutil.copytree(task / "B", session)
+    (session / "test_inherited.py").write_text(INHERITED.replace("True", "False") + RED)
+    monkeypatch.chdir(session)
+    run = subprocess.run
+    def timeout_original(command, **kwargs):
+        if any("--junitxml=" in str(arg) and "original-preview-try" in str(arg) for arg in command):
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        return run(command, **kwargs)
+    monkeypatch.setattr(grader.subprocess, "run", timeout_original)
+    spec = {"task_dir": str(task), "run_timeout": 10}
+    assert grader.grade(dict(spec, preview=True)) == {"red_at_base": []}
+    report = grader.grade(dict(spec, futures=[]))
+    assert report["verdict"] == "zero" and report["score"] == pytest.approx(-0.51)
+    assert report["red_at_base"] == ["test_inherited::test_existing", "test_inherited::test_red"]
+
+
+def test_final_turn_does_not_extend_budget_and_old_red_gets_no_reminder(scripted, tmp_path):
+    _, task = scripted
+    for folder in (tmp_path, *tmp_path.parents[:2]):
+        folder.chmod(0o755)
+    (task / "B/test_inherited.py").write_text(INHERITED + RED)
+    (task / "base-outcomes.json").write_text(json.dumps({"test_inherited::test_existing": "passed", "test_inherited::test_red": "failed"}))
+    for turns, path, code, verdict in ((2, "test_own.py", RED, "zero"), (4, "test_inherited.py", INHERITED + RED + IDLE, "no catch")):
+        env = MaintainerEnvironment(tasks_root=str(task.parent), sandbox_backend="local", max_turns=turns, run_timeout=10)
+        try:
+            ids, _ = env.reset(["Review."], [{"id": "demo", "answer": "[]"}])
+            traj = env.get_trajectories(ids)[0]
+            env.step(ids, [""], [{"tool_calls": [{"id": "1", "function": {"name": "write_file",
+                     "arguments": json.dumps({"path": path, "content": code})}}]}])
+            env.step(ids, ["Finished."], [{}])
+            assert traj.done and traj.info["verdict"] == verdict and "red_reminder" not in traj.info
+        finally:
+            env.close()
+
+
+def test_unreadable_guard_source_excludes_episode_from_training(scripted, tmp_path):
+    _, task = scripted
+    for folder in (tmp_path, *tmp_path.parents[:2]):
+        folder.chmod(0o755)
+    (task / "B/lib.py").write_bytes(b"# coding: latin-1\n# \xe9\ndef value():\n    return 2\n")
+    original = CATCH.replace("test_value", "test_existing")
+    (task / "B/test_inherited.py").write_text(original)
+    env = MaintainerEnvironment(tasks_root=str(task.parent), sandbox_backend="local", run_timeout=10)
+    try:
+        ids, _ = env.reset(["Review."], [{"id": "demo", "answer": "[]"}])
+        traj = env.get_trajectories(ids)[0]
+        env.step(ids, [""], [{"tool_calls": [{"id": "1", "function": {"name": "write_file", "arguments":
+                 json.dumps({"path": "test_inherited.py", "content": original.replace("== 2", "== 1 + 1")})}}]}])
+        env.step(ids, ["Finished."], [{}])
+        assert traj.done and traj.info["episode_invalid"] and "grade" not in traj.info
+        assert "decode" in traj.info["episode_invalid_reason"]
+    finally:
+        env.close()
+    dataset, saved = tmp_path / "rows.jsonl", tmp_path / "saved.jsonl"
+    dataset.write_text(json.dumps({"id": "demo", "answer": "[]"}) + "\n")
+    snapshots = [{"test_inherited.py": original.replace("== 2", "== 1 + 1")}, {}]
+    saved.write_text("".join(json.dumps({"id": "demo", "sample_index": i, "info": {"tests": files}}) + "\n"
+                             for i, files in enumerate(snapshots)))
+    options = {"tasks_root": str(task.parent), "sandbox_backend": "local", "run_timeout": 10}
+    result = subprocess.run([sys.executable, "-B", "-m", "ci_maintainer.regrade", str(saved), str(dataset), json.dumps(options)],
+                            cwd=HERE.parent, capture_output=True, text=True, check=True)
+    first, second = [json.loads(s) for s in result.stdout.splitlines() if s.startswith("{")]
+    assert first["grade"] is None and "decode" in first["reason"]
+    assert second["grade"]["verdict"] == "no change"
 
 
 def test_regrade_and_native_reward_keep_negative_scores(scripted, tmp_path):

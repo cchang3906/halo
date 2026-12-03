@@ -63,6 +63,10 @@ def node_id(value):
     return not (name.startswith('/') or '\\' in name or '..' in PurePosixPath(name).parts)
 
 
+def held_out(repo):
+    return int(hashlib.sha256(repo.lower().encode()).hexdigest(), 16) % 5 == 0
+
+
 def folder_id(instance):
     if (re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,119}', instance) and '--' not in instance
             and not instance.endswith('.') and not PureWindowsPath(instance).is_reserved()):

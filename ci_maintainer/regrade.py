@@ -6,6 +6,8 @@ from ci_maintainer import environment  # noqa: F401
 from ci_maintainer.grader import VIOLATION_SCORE
 from halo.environments.episodes.episode_keys import EPISODE_ERROR_KEY, SANDBOX_FAULT_KEY
 from halo.environments.registry import build_environment
+from halo.environments.sandbox.results import SandboxInfraError
+from halo.log import configure_cli_logging
 
 
 def main():
@@ -26,7 +28,10 @@ def main():
             elif rescore and info.get('verdict') == 'violation':
                 result['grade'] = {'verdict': 'violation', 'score': VIOLATION_SCORE}
             elif ('tests' in info and ('verdict' not in info or rescore)) or (rescore and info.get('verdict') == 'no change'):
-                result['grade'] = env.grade_saved(episode['id'], info.get('tests', {}), futures[episode['id']])
+                try:
+                    result['grade'] = env.grade_saved(episode['id'], info.get('tests', {}), futures[episode['id']])
+                except SandboxInfraError as error:
+                    result.update(grade=None, reason=str(error))
             elif rescore:
                 result.update(grade=None, reason='no saved test snapshot')
             else:
@@ -37,4 +42,5 @@ def main():
 
 
 if __name__ == '__main__':
+    configure_cli_logging()
     main()

@@ -10,12 +10,16 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import choice_report
 import convert_case as cc
+import guards
 import pack_tasks as pt
 import rebench_cases as rc
+import replay_suite as rs
 
 HERE = Path(__file__).resolve().parent
 PORTABLE_FILES = ('.python-version', 'activate', 'base-outcomes.json', 'lock.txt', 'task.json')
+MANIFESTS = ('tasks.jsonl', 'train-tasks.jsonl', 'held-out-tasks.jsonl', 'labels.jsonl', 'statuses.jsonl')
 
 
 def read_jsonl(path):
@@ -61,6 +65,11 @@ def validate_case(row, case, task, deadline, run_timeout):
     gold = grade(task, futures, case['test_patch'], deadline, run_timeout)
     if baseline['verdict'] != 'no catch':
         return False, f'no-op graded {baseline["verdict"]}, expected no catch'
+    breaks = [f for f in futures if f['reproduces']]
+    if breaks and all(f.get('caught_by_suite') for f in breaks):
+        if baseline.get('main') != 0 or gold.get('main') != 0 or gold['verdict'] != 'no catch':
+            return False, 'covered version did not give both controls zero main with clean verdicts'
+        return True, 'covered: no-op and PR tests both scored zero main'
     if gold['verdict'] != 'catch':
         return False, f'PR tests graded {gold["verdict"]}, expected catch'
     if 'clean_caught' in gold:
@@ -73,6 +82,40 @@ def validate_case(row, case, task, deadline, run_timeout):
 
 def write_ids(path, accepted):
     path.write_text(''.join(f'{name}\n' for name in accepted), encoding='utf-8', newline='\n')
+
+
+def write_rows(path, rows):
+    path.touch(mode=0o600, exist_ok=False)
+    with path.open('w', encoding='utf-8', newline='\n') as stream:
+        for row in rows:
+            stream.write(json.dumps(row) + '\n')
+
+
+def task_label(case, row, task, status, work, deadline):
+    future, = (f for f in json.loads(row['answer']) if f['reproduces'])
+    covered = bool(future.get('caught_by_suite'))
+    executed, changed = set(), set()
+    if not covered:
+        with tempfile.TemporaryDirectory(dir=work, prefix='label-') as private:
+            tree = Path(private) / 'checkout'
+            shutil.copytree(task / 'B', tree, symlinks=True)
+            facts = json.loads((task / 'task.json').read_text(encoding='utf-8'))
+            env = dict(os.environ, JAX_PLATFORMS='cpu', **facts['env'])
+            if facts.get('source_dir'):
+                env['REPLAY_PRE'] = '{tree}/' + facts['source_dir']
+            pytest, env = rs.pytest_launch(task / 'env' / 'bin' / 'python', tree, env)
+            for name, old in future['files'].items():
+                path = tree / name
+                if path.is_file():
+                    changed.update((name, line) for line in choice_report.changed_functions(path.read_text(encoding='utf-8'), old or ''))
+            paths = status['suite'][len(cc.PYTEST_OPTIONS):]
+            executed = guards.executed_functions([pytest, *cc.PYTEST_OPTIONS], env, tree, paths, Path(private),
+                                                 watch=set(future['files']), timeout=max(0, deadline - time.monotonic()))
+            if executed is None:
+                raise RuntimeError('visible suite function trace did not complete')
+    return {'id': case['id'], 'repo': case['repo'], 'held_out': rc.held_out(case['repo']),
+            'kind': choice_report.kind(covered, executed, changed), 'suite_seconds': status['suite_seconds'],
+            'collected': status['collected'], 'visible_not_passed': status['visible_not_passed'], 'green': status['green']}
 
 
 def portable_paths(task):
@@ -90,7 +133,7 @@ def write_archive(out, accepted, scratch):
     staged = scratch / 'tasks.tar.gz'
     staged.touch(mode=0o600, exist_ok=False)
     with tarfile.open(staged, 'w:gz', dereference=False) as archive:
-        for name in ('tasks.jsonl', 'validated-ids.txt', 'tasks'):
+        for name in (*MANIFESTS, 'validated-ids.txt', 'tasks'):
             archive.add(out / name, arcname=name, recursive=False)
         for name in accepted:
             task = out / 'tasks' / name
@@ -146,12 +189,14 @@ def batch(args):
             work = scratch / name
             converted, stage = work / 'converted', 'conversion'
             deadline = time.monotonic() + args.case_timeout
+            counts = {}
             try:
                 run_script('convert_case.py', [case_list, converted, name], deadline)
                 folder = converted / name
-                status = json.loads((folder / 'status.json').read_text(encoding='utf-8'))['status']
-                if status != 'task ready':
-                    return None, f'conversion: {status}'
+                conversion = json.loads((folder / 'status.json').read_text(encoding='utf-8'))
+                counts = {k: conversion[k] for k in ('collected', 'visible_not_passed', 'green', 'suite_seconds') if k in conversion}
+                if conversion['status'] != 'task ready':
+                    return None, None, f'conversion: {conversion["status"]}', counts
                 stage, store = 'packing', work / 'store'
                 row, = pt.pack(folder, store)
                 stage = 'environment build'
@@ -159,24 +204,34 @@ def batch(args):
                 stage, task = 'validation', store / 'tasks' / name
                 accepted, status = validate_case(row, case, task, deadline, args.run_timeout)
                 if not accepted:
-                    return None, f'validation: {status}'
+                    return None, None, f'validation: {status}', counts
+                stage = 'labelling'
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('case time limit reached')
+                label = task_label(case, row, task, conversion, work, deadline)
                 stage = 'portable pack'
                 portable_paths(task)
                 stage = 'publishing'
                 task.rename(out / 'tasks' / name)
-                return row, status
+                return row, label, status, counts
             except Exception as error:
-                return None, f'{stage} failed: {error}'
+                return None, None, f'{stage} failed: {error}', counts
 
-        rows = []
-        with ThreadPoolExecutor(max_workers=args.jobs) as workers:
-            for case, (row, status) in zip(cases, workers.map(prepare, cases), strict=True):
+        rows, labels = [], []
+        ledger = out / 'statuses.jsonl'
+        ledger.touch(mode=0o600, exist_ok=False)
+        with ledger.open('w', encoding='utf-8', newline='\n') as statuses, ThreadPoolExecutor(max_workers=args.jobs) as workers:
+            for case, (row, label, status, counts) in zip(cases, workers.map(prepare, cases), strict=True):
                 sys.stderr.write(f'{case["id"]}: {status}\n')
+                statuses.write(json.dumps(dict(id=case['id'], repo=case['repo'], accepted=row is not None, status=status, **counts)) + '\n')
+                statuses.flush()
                 if row is not None:
                     rows.append(row)
-        index = out / 'tasks.jsonl'
-        index.touch(mode=0o600, exist_ok=False)
-        index.write_text(''.join(json.dumps(row) + '\n' for row in rows), encoding='utf-8', newline='\n')
+                    labels.append(label)
+        write_rows(out / 'tasks.jsonl', rows)
+        write_rows(out / 'labels.jsonl', labels)
+        for held_out, filename in ((False, 'train-tasks.jsonl'), (True, 'held-out-tasks.jsonl')):
+            write_rows(out / filename, (row for row, label in zip(rows, labels, strict=True) if label['held_out'] == held_out))
         accepted = [row['id'] for row in rows]
         write_ids(out / 'validated-ids.txt', accepted)
         archive = write_archive(out, accepted, scratch)

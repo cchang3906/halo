@@ -1,0 +1,133 @@
+import json
+import subprocess
+import sys
+
+import pytest
+
+from ci_maintainer import sft_rows
+
+
+TOOLS = [{'type': 'function', 'function': {'name': 'read_file'}}]
+HEADER = {'type': 'meta', 'model': 'gemma', 'system_prompt': 'Review this PR.'}
+
+
+def write_rows(path, rows):
+    path.write_text(''.join(json.dumps(row) + '\n' for row in rows), encoding='utf-8')
+    return path
+
+
+def review_messages(test='test_roundtrip', scope='pkg/core.py'):
+    messages = [{'role': 'user', 'content': 'Review the PR.'}]
+    for i, (path, content) in enumerate([(scope, 'def encode(x): return x'), ('tests/test_api.py', f'def {test}():\n    assert encode(3) == 3')]):
+        call = {'id': str(i), 'type': 'function',
+                'function': {'name': 'read_file', 'arguments': json.dumps({'path': path})}}
+        messages.extend([{'role': 'assistant', 'tool_calls': [call]},
+                         {'role': 'tool', 'tool_call_id': str(i), 'content': content}])
+    return [*messages, {'role': 'assistant', 'content': 'Existing test_roundtrip covers this behaviour.'}]
+
+
+def episode(task, sample=0, **kwargs):
+    return dict({'type': 'episode', 'id': task, 'sample_index': sample, 'done': True, 'truncated': False,
+                 'status': 'scored', 'info': {}, 'messages': review_messages()}, **kwargs)
+
+
+def grade(verdict='catch', main=1, speed=0, **flags):
+    return dict(verdict=verdict, main=main, clean_caught={'P': bool(main)}, speed=speed, score=main + speed, **flags)
+
+
+def gate(tmp_path, episodes, grades, held=(), covered=(), count=None, header=HEADER):
+    ids = sorted({e['id'] for e in episodes})
+    labels = [{'id': i, 'repo': 'example/' + i, 'held_out': i in held,
+               'kind': 'covered' if i in covered else 'coverage'} for i in ids]
+    futures = [{'id': i, 'answer': json.dumps([{'name': 'P', 'reproduces': 'P', 'files': {'pkg/core.py': 'HIDDEN BODY'},
+                'caught_by_suite': i in covered, 'suite_catches': ['tests.test_api::test_roundtrip'] if i in covered else []}])}
+               for i in ids]
+    keys = [{'id': e['id'], 'sample_index': e['sample_index'], 'grade': g} for e, g in zip(episodes, grades, strict=True)]
+    output = tmp_path / 'out.jsonl'
+    write_rows(tmp_path / 'raw.jsonl', [dict(header, tools=TOOLS)])
+    paths = [write_rows(tmp_path / name, rows) for name, rows in
+             [('archive.jsonl', [HEADER, *episodes]), ('labels.jsonl', labels), ('regrade.jsonl', reversed(keys)),
+              ('train-tasks.jsonl', futures)]]
+    sft_rows.export_gate(*paths, output, tmp_path / 'raw.jsonl', count or (lambda row: 50), 32768)
+    return [json.loads(line) for line in output.read_text().splitlines()]
+
+
+def test_archive_uses_regrade_by_id_and_sample_and_exports_only_trainer_fields(tmp_path):
+    episodes = [episode('a', 1), episode('a', 0), episode('b'), episode('c'), episode('d')]
+    speed = grade('no catch', 0, 0.35, guards=[{'reason': None, 'lost': [], 'seconds_before': 10, 'seconds_after': 6}])
+    rows = gate(tmp_path, episodes, [grade('no catch', 0), grade(), speed,
+                                     grade('no change', 0), grade()], held={'d'}, covered={'b', 'c'})
+    assert [(r['id'], r['sample_index'], r['actions']) for r in rows] == [
+        ('a', 0, ['catch']), ('b', 0, ['speed']), ('c', 0, ['no edit'])]
+    assert all(r['tools'] == TOOLS and r['messages'] == review_messages() and r['tokens'] == 50 for r in rows)
+    assert all(set(r) == {'id', 'sample_index', 'repo', 'actions', 'tokens', 'messages', 'tools'} for r in rows)
+    assert 'HIDDEN BODY' not in (tmp_path / 'out.jsonl').read_text()
+
+
+@pytest.mark.parametrize('bad', [
+    {'red_at_base': ['test_red']}, {'new_skips': ['test_skip']}, {'comment_failures': ['test_hash']},
+    {'control_failures': {'refactor': ['test_private']}}, {'lost_targets': ['tests/test_api.py']},
+    {'lost_catches': {'regression': ['test_old']}}, {'guards': [{'reason': None, 'lost': ['fault1']}]},
+    {'inherited_lost': ['test_old']}, {'unfinished': ['P']}, {'comment_unfinished': True},
+])
+def test_an_unsafe_edit_never_becomes_a_demonstration(tmp_path, bad):
+    assert gate(tmp_path, [episode('a')], [grade(**bad)]) == []
+
+
+def test_unverified_speed_is_excluded_from_training(tmp_path):
+    assert gate(tmp_path, [episode('a')], [grade('no catch', 0, 0.35)]) == []
+
+
+def test_no_edit_requires_inspection_of_the_change_and_an_actual_covering_test(tmp_path):
+    episodes = [episode('a', 0, truncated=True), episode('a', 1, messages=review_messages('test_unrelated')),
+                episode('a', 2, messages=review_messages(scope='docs/overview.rst')),
+                episode('b'), episode('a', 3, messages=[{'role': 'assistant', 'content': 'Covered by test_roundtrip.'}])]
+    assert gate(tmp_path, episodes, [grade('no change', 0)] * len(episodes), covered={'a'}) == []
+
+
+def test_no_edit_recognizes_a_shell_read_of_changed_source_but_not_a_listing():
+    evidence = ({'pkg/core.py'}, {'tests.test_api::test_roundtrip'})
+    for command, output, expected in [('cat pkg/core.py', 'def encode(x): return x', ['no edit']),
+                                      ('rg --files pkg/core.py', 'pkg/core.py', [])]:
+        messages = review_messages()
+        messages[1]['tool_calls'][0]['function'] = {'name': 'run_bash_command',
+                                                    'arguments': json.dumps({'command': command})}
+        messages[2]['content'] = output
+        assert sft_rows.actions(grade('no change', 0), {'kind': 'covered'}, messages, evidence) == expected
+
+
+def test_failed_redacted_overlength_and_duplicate_rows_do_not_inflate_the_set(tmp_path):
+    episodes = [episode('a'), episode('a', 1), episode('b', status='eval_failed'),
+                episode('c', info={'snapshot_redacted': True}), episode('d'), episode('e')]
+    rows = gate(tmp_path, episodes, [grade()] * 5 + [None], count=lambda row: 32769 if row['id'] == 'd' else 32768)
+    assert [(row['id'], row['tokens']) for row in rows] == [('a', 32768)]
+
+
+def test_incompatible_tool_donor_leaves_previous_export_intact(tmp_path):
+    output = tmp_path / 'out.jsonl'
+    output.write_text('previous\n')
+    with pytest.raises(ValueError, match='system_prompt'):
+        gate(tmp_path, [episode('a')], [grade()], header=dict(HEADER, system_prompt='Different harness'))
+    assert output.read_text() == 'previous\n'
+
+
+def test_regrade_stdout_can_be_read_directly_as_jsonl(tmp_path):
+    saved = write_rows(tmp_path / 'saved.jsonl', [HEADER, episode('a', info={'verdict': 'violation'})])
+    tasks = write_rows(tmp_path / 'tasks.jsonl', [{'id': 'a', 'answer': '[]'}])
+    run = subprocess.run([sys.executable, '-B', '-m', 'ci_maintainer.regrade', str(saved), str(tasks),
+                          json.dumps({'sandbox_backend': 'local', 'tasks_root': str(tmp_path)}), '--rescore'],
+                         capture_output=True, text=True, check=True)
+    assert [json.loads(line)['grade']['verdict'] for line in run.stdout.splitlines()] == ['violation']
+
+
+def test_unreadable_call_in_one_session_does_not_abort_an_archive(tmp_path):
+    messages = review_messages()
+    messages[1]['tool_calls'][0]['function']['arguments'] = None
+    rows = gate(tmp_path, [episode('a', messages=messages), episode('b')], [grade('no change', 0), grade()], covered={'a'})
+    assert [r['id'] for r in rows] == ['b']
+
+
+def test_best_verified_catch_is_kept_when_a_pr_has_multiple_successes(tmp_path):
+    rows = gate(tmp_path, [episode('a', 0), episode('a', 1)], [grade(main=0.5), grade(main=1)],
+                count=lambda row: 10 + row['sample_index'])
+    assert [r['sample_index'] for r in rows] == [1]

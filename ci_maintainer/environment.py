@@ -9,9 +9,11 @@ import signal
 import time
 from pathlib import Path
 
+from ci_maintainer.grader import GUARD_BUDGET
 from ci_maintainer.replay_suite import writable_test
 from halo.environments.episodes.episode_keys import ANSWER_KEY, CONTEXT_KEY, SANDBOX_FAULT_KEY, SOLVE_RATE_KEY
 from halo.environments.episodes.episode_scoring import EpisodeGrade
+from halo.environments.episodes.messages import Message, StepOutcome
 from halo.environments.registry import register_environment
 from halo.environments.sandbox.local import LocalSession, LocalSubprocessSandbox
 from halo.environments.sandbox.repl import run_code_via_sandbox
@@ -24,6 +26,7 @@ from halo.environments.tools.toolsets import build_session_file_tools
 HERE = Path(__file__).resolve().parent
 GRADER = (HERE / 'grader.py').read_text(encoding='utf-8')
 REPLAY = (HERE / 'replay_suite.py').read_text(encoding='utf-8')
+GUARDS = (HERE / 'guards.py').read_text(encoding='utf-8')
 MISSES = ('violation', 'no change', 'zero', 'false alarm', 'no catch')
 CPU_SECONDS_PER_SECOND = 4
 SYSTEM_PROMPT = '''You maintain the tests for a Python repository. Your review starts after a push or pull request passes its CI checks.
@@ -35,7 +38,7 @@ Make the smallest worthwhile improvement. You may add or strengthen a test, spee
 ## Working rules
 
 - Edit only `test_*.py`, `*_test.py`, `conftest.py`, or Python files inside `test/` or `tests/`. The file tool refuses other paths and shell edits to them are undone after each command.
-- Preserve existing tests and assertions. Do not delete test files, weaken coverage, skip tests, or mark them xfail.
+- Preserve existing tests and assertions. You may remove a test you added in this session. Do not delete an existing test file, weaken coverage, skip tests, or mark them xfail.
 - Keep tests cheap enough to run on every push. Test performance or input safety when the library makes a promise you can check reliably. Avoid private names, exact error text, and machine-dependent timing thresholds.
 - Run the affected tests with `pytest path/to/test_file.py -q`. Every test you add or change must pass on this checkout. Run only the affected tests. Network access is disabled. Do not install packages.
 
@@ -48,6 +51,7 @@ BASH = ('Run a shell command with bash in the repository root. `python` is the p
 READ = ('Read a workspace file. A long file comes one page of whole lines at a time, and the first line of the reply then names the '
         'lines shown and how many lines the file has. Pass start_line to read on and end_line to stop early.')
 PAGE_CHARS = 8000
+REMINDER_TEST_LIMIT = 20
 UID_BASE = 60_001
 UID_LIMIT = 61_184
 UID_LEASES = Path('/run/halo-ci-maintainer-uids')
@@ -237,27 +241,60 @@ class MaintainerEnvironment(SweEnvironment):
         try:
             output = run_code_via_sandbox(script, session, timeout=self.code_timeout * CPU_SECONDS_PER_SECOND, language='bash')
         finally:
-            restore = shlex.join([f'{task}/env/bin/python', '-I', '-S', '-', '--restore-workspace', f'{task}/B', task_id])
-            result = session.run(f'exec {restore}', stdin=REPLAY, language='bash', timeout=self.code_timeout)
-            if result.agent_fault or result.stderr.startswith('working directory tampered:'):
-                raise SandboxAgentFault(result.agent_fault or result.stderr[:300])
-            if not result.ok:
-                reason = 'timed out' if result.timed_out else result.error or result.stderr[-300:] or f'exit {result.returncode}'
-                raise SandboxInfraError(f'Could not restore the test workspace: {reason}')
-            try:
-                notices = json.loads(result.stdout)
-            except ValueError as error:
-                raise SandboxInfraError('Workspace restoration returned no valid report.') from error
-            if not isinstance(notices, list) or not all(isinstance(path, str) for path in notices):
-                raise SandboxInfraError('Workspace restoration returned an invalid path list.')
+            notices = self._restore(session, task, task_id)
         return f'Workspace changes undone: {", ".join(map(repr, notices))}\n{output}' if notices else output
+
+    def _restore(self, session, task, task_id):
+        restore = shlex.join([f'{task}/env/bin/python', '-I', '-S', '-', '--restore-workspace', f'{task}/B', task_id])
+        result = session.run(f'exec {restore}', stdin=REPLAY, language='bash', timeout=self.code_timeout)
+        if result.agent_fault or result.stderr.startswith('working directory tampered:'):
+            raise SandboxAgentFault(result.agent_fault or result.stderr[:300])
+        if not result.ok:
+            reason = 'timed out' if result.timed_out else result.error or result.stderr[-300:] or f'exit {result.returncode}'
+            raise SandboxInfraError(f'Could not restore the test workspace: {reason}')
+        try:
+            notices = json.loads(result.stdout)
+        except ValueError as error:
+            raise SandboxInfraError('Workspace restoration returned no valid report.') from error
+        if not isinstance(notices, list) or not all(isinstance(path, str) for path in notices):
+            raise SandboxInfraError('Workspace restoration returned an invalid path list.')
+        return notices
+
+    def _finalize_text_response(self, trajectory, action, *, last_turn):
+        info = trajectory.info
+        session = self._sessions.get(info['episode_id'])
+        last_turn = last_turn or trajectory.num_turns >= self.max_turns
+        if session is not None and not last_turn and not info.get('red_reminder') and SANDBOX_FAULT_KEY not in info:
+            task = self._task(trajectory)
+            try:
+                if isinstance(session, MaintainerSession):
+                    session.stop_processes()
+                spec = {'task_dir': task, 'preview': True, 'run_timeout': self.run_timeout}
+                report = self._run_grader(session, spec, 4 * self.run_timeout + 60)
+                red = report.get('red_at_base', [])
+                if red:
+                    if isinstance(session, MaintainerSession):
+                        session.stop_processes()
+                    self._restore(session, task, info[CONTEXT_KEY]['id'])
+                    info['red_reminder'] = True
+                    names = ', '.join(red[:REMINDER_TEST_LIMIT])
+                    if len(red) > REMINDER_TEST_LIMIT:
+                        names += f' (and {len(red) - REMINDER_TEST_LIMIT} more)'
+                    trajectory.add_message(Message.user('These tests fail on the current checkout: ' + names +
+                                                        '. Fix them or delete tests you added yourself. Preserve existing tests.'))
+                    return StepOutcome(trajectory, 0.0, False, False, {})
+            except (SandboxInfraError, SandboxAgentFault) as error:
+                info[SANDBOX_FAULT_KEY] = 'infra' if isinstance(error, SandboxInfraError) else 'agent'
+                if isinstance(error, SandboxInfraError):
+                    self._invalid_grade(trajectory, str(error))
+        return super()._finalize_text_response(trajectory, action, last_turn=last_turn)
 
     def _grade_episode(self, trajectory, context=None):
         if self.objective_term is None or SANDBOX_FAULT_KEY in trajectory.info:
             return EpisodeGrade(0.0)
         session = self._sessions.get(trajectory.info['episode_id'])
         if session is None:
-            trajectory.info.update(verdict='no change', grade={'verdict': 'no change', 'score': 0.0})
+            trajectory.info.update(verdict='no change', grade={'verdict': 'no change', 'score': 0.0, 'main': 0.0, 'speed': 0.0, 'guards': []})
             return EpisodeGrade(0.0)
         row = trajectory.info[CONTEXT_KEY]
         try:
@@ -265,8 +302,8 @@ class MaintainerEnvironment(SweEnvironment):
         except SandboxInfraError as broke:
             return self._invalid_grade(trajectory, str(broke))
         trajectory.info.update(verdict=report['verdict'], grade=report)
-        main = report.get('main', 0.0)
-        return EpisodeGrade(main, {'ci_penalties': report['score'] - main})
+        objective = report.get('objective', 0.0)
+        return EpisodeGrade(objective, {'ci_penalties': report['score'] - objective})
 
     def _grade(self, session, task_id, futures, info):
         if isinstance(session, MaintainerSession):
@@ -276,11 +313,12 @@ class MaintainerEnvironment(SweEnvironment):
         if 'verdict' not in report:
             info['tests'] = report['files']
             runs = 5 + 2 * len(futures) + sum(bool(f['reproduces']) for f in futures)
-            report = self._run_grader(session, spec, self.run_timeout * 2 * runs + 60)
+            report = self._run_grader(session, spec, self.run_timeout * 2 * runs + GUARD_BUDGET * len(report['tests']) + 60)
         return report
 
     def _run_grader(self, session, spec, timeout):
-        result = session.run(GRADER, stdin=json.dumps(spec), timeout=timeout, language='python', files={'replay_suite.py': REPLAY})
+        result = session.run(GRADER, stdin=json.dumps(spec), timeout=timeout, language='python',
+                             files={'replay_suite.py': REPLAY, 'guards.py': GUARDS})
         if not result.ok:
             reason = 'timed out' if result.timed_out else result.error or result.stderr[-300:] or f'exit code {result.returncode}'
             raise SandboxInfraError(f'the grader did not finish: {reason}')

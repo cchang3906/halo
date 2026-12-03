@@ -12,18 +12,21 @@ import replay_suite as rs
 
 PROMPT = 'You are in the repository of `{package}`.'
 RECENT = '\n\nFiles changed in the most recent commit\n{files}'
+PR_REVIEW = '\n\nThe latest source diff is in `.ci/last-commit.diff`, and visible test timings are in `.ci/test-timings.txt`.'
 AREA = '\n\nReview the tests for the public behaviour implemented in `{file}`.'
 ACTIVATE = 'export PATH="$TASK/env/bin:$PATH" JAX_PLATFORMS=cpu PYTHONDONTWRITEBYTECODE=1 PAGER=cat TQDM_DISABLE=1 PYTHONPATH="$PWD/{source_dir}"{extra}\n'
 CONTROLS = 3
 
 
-def overlay(base, future, paths=None):
+def overlay(base, future, paths=None, exclude=()):
     if not future.is_dir():
         raise ValueError(f'missing future checkout: {future.name}')
     if paths is None:
         base_files, future_files = ({r for r in rs.files(tree) if '__pycache__' not in r.parts} for tree in (base, future))
     else:
         base_files, future_files = ({r for r in paths if (tree / r).is_file()} for tree in (base, future))
+    base_files.difference_update(exclude)
+    future_files.difference_update(exclude)
     changed = [r for r in sorted(future_files) if not rs.is_test_file(r) and (r not in base_files or rs.sha(future / r) != rs.sha(base / r))]
     gone = [r for r in sorted(base_files - future_files) if not rs.is_test_file(r)]
     return {**{r.as_posix(): (future / r).read_text(encoding='utf-8') for r in changed}, **{r.as_posix(): None for r in gone}}
@@ -40,7 +43,7 @@ def folder(case, out, outcomes, spec):
             shutil.copytree(case / 'B', staged / 'B', symlinks=True, ignore=shutil.ignore_patterns('__pycache__'))
             shutil.copy2(case / 'lock.txt', staged / 'lock.txt')
             shutil.copy2(outcomes, staged / 'base-outcomes.json')
-            (staged / 'task.json').write_text(json.dumps({k: spec[k] for k in ('package', 'source_dir', 'env', 'install') if k in spec}), encoding='utf-8')
+            (staged / 'task.json').write_text(json.dumps({k: spec[k] for k in ('package', 'source_dir', 'env', 'install', 'suite_seconds') if k in spec}), encoding='utf-8')
             (staged / '.python-version').write_text(python + '\n', encoding='utf-8')
             extra = ''.join(f' {k}={shlex.quote(v)}' for k, v in spec.get('env', {}).items())
             (staged / 'activate').write_text(ACTIVATE.format(source_dir=spec.get('source_dir', ''), extra=extra), encoding='utf-8')
@@ -55,9 +58,17 @@ def pack(case, out):
         {'name': name, 'reproduces': group[0], 'files': overlay(case / 'B', case / name, paths)}
         for group in groups for name in group
     ]
-    futures += [dict(name=name, reproduces=None, files=overlay(case / 'B', case / name)) for name in spec['harmless']]
+    for future in futures:
+        if future['name'] in spec.get('caught_by_suite', ()):
+            future['caught_by_suite'] = True
+            future['suite_catches'] = spec.get('suite_catches', {}).get(future['name'], [])
+    excluded = cc.REVIEW_FILES if spec.get('cut_pr') else ()
+    futures += [dict(name=name, reproduces=None, files=overlay(case / 'B', case / name, exclude=excluded)) for name in spec['harmless']]
     prompt = PROMPT.format(package=spec['package'])
-    if spec.get('recent_changes'):
+    if spec.get('cut_pr'):
+        if all((case / 'B' / rel).is_file() for rel in cc.REVIEW_FILES):
+            prompt += PR_REVIEW
+    elif spec.get('recent_changes'):
         prompt += RECENT.format(files='\n'.join(f'- {f}' for f in spec['recent_changes']))
     folder(case, out, case / 'base-outcomes.json', spec)
     return [dict(id=case.name, prompt=prompt, answer=json.dumps(futures))]
