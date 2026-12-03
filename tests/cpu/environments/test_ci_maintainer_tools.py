@@ -110,6 +110,7 @@ def test_under_root_commands_and_restore_run_as_an_unprivileged_user(episode, tm
         ("read_file", {"path": "lib/solver_test.py"}),
         ("read_file", {"path": "lib/solver.py"}),
     )
-    assert "65534" in reply and "hidden break" not in reply and "lib/solver.py" in reply
+    assert any(line.isdecimal() and int(line) > 0 for line in reply.splitlines())
+    assert "hidden break" not in reply and "lib/solver.py" in reply
     assert (test, source) == ("first test\nsecond\n", "original\n")
     assert SANDBOX_FAULT_KEY not in trajectory.info

@@ -3,12 +3,13 @@ import re
 import shlex
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 
+import convert_case as cc
 import mine_breaks as mb
 import replay_suite as rs
 
-RESERVED = rs.RESERVED
 PROMPT = 'You are in the repository of `{package}`.'
 RECENT = '\n\nFiles changed in the most recent commit\n{files}'
 AREA = '\n\nReview the tests for the public behaviour implemented in `{file}`.'
@@ -16,44 +17,55 @@ ACTIVATE = 'export PATH="$TASK/env/bin:$PATH" JAX_PLATFORMS=cpu PYTHONDONTWRITEB
 CONTROLS = 3
 
 
-def overlay(base, future):
-    base_files, future_files = ({r for r in rs.files(tree) if '__pycache__' not in r.parts} for tree in (base, future))
-    changed = [r for r in future_files if not rs.is_test_file(r) and (r not in base_files or rs.sha(future / r) != rs.sha(base / r))]
-    gone = [r for r in base_files - future_files if not rs.is_test_file(r)]
+def overlay(base, future, paths=None):
+    if not future.is_dir():
+        raise ValueError(f'missing future checkout: {future.name}')
+    if paths is None:
+        base_files, future_files = ({r for r in rs.files(tree) if '__pycache__' not in r.parts} for tree in (base, future))
+    else:
+        base_files, future_files = ({r for r in paths if (tree / r).is_file()} for tree in (base, future))
+    changed = [r for r in sorted(future_files) if not rs.is_test_file(r) and (r not in base_files or rs.sha(future / r) != rs.sha(base / r))]
+    gone = [r for r in sorted(base_files - future_files) if not rs.is_test_file(r)]
     return {**{r.as_posix(): (future / r).read_text(encoding='utf-8') for r in changed}, **{r.as_posix(): None for r in gone}}
 
 
-def folder(case, out, outcomes):
-    spec = json.loads((case / 'task.json').read_text(encoding='utf-8'))
+def folder(case, out, outcomes, spec):
+    cc.check_checkout(case / 'B')
     python = json.loads((case / 'status.json').read_text(encoding='utf-8'))['python']
-    clash = [name for name in RESERVED if (case / 'B' / name).exists()]
-    if clash:
-        raise SystemExit(f'{case.name}: the repository root already holds {clash}')
     task = out / 'tasks' / case.name
     if not task.exists():
-        shutil.copytree(case / 'B', task / 'B', symlinks=True, ignore=shutil.ignore_patterns('__pycache__'))
-        shutil.copy2(case / 'lock.txt', task / 'lock.txt')
-        shutil.copy2(outcomes, task / 'base-outcomes.json')
-        (task / 'task.json').write_text(json.dumps({k: spec[k] for k in ('package', 'source_dir', 'env', 'install') if k in spec}), encoding='utf-8')
-        (task / '.python-version').write_text(python + '\n', encoding='utf-8')
-        extra = ''.join(f' {k}={shlex.quote(v)}' for k, v in spec.get('env', {}).items())
-        (task / 'activate').write_text(ACTIVATE.format(source_dir=spec.get('source_dir', ''), extra=extra), encoding='utf-8')
-    return spec
+        task.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=task.parent, prefix='.pack-') as private:
+            staged = Path(private) / task.name
+            shutil.copytree(case / 'B', staged / 'B', symlinks=True, ignore=shutil.ignore_patterns('__pycache__'))
+            shutil.copy2(case / 'lock.txt', staged / 'lock.txt')
+            shutil.copy2(outcomes, staged / 'base-outcomes.json')
+            (staged / 'task.json').write_text(json.dumps({k: spec[k] for k in ('package', 'source_dir', 'env', 'install') if k in spec}), encoding='utf-8')
+            (staged / '.python-version').write_text(python + '\n', encoding='utf-8')
+            extra = ''.join(f' {k}={shlex.quote(v)}' for k, v in spec.get('env', {}).items())
+            (staged / 'activate').write_text(ACTIVATE.format(source_dir=spec.get('source_dir', ''), extra=extra), encoding='utf-8')
+            staged.rename(task)
 
 
 def pack(case, out):
-    spec = folder(case, out, case / 'base-outcomes.json')
+    spec = json.loads((case / 'task.json').read_text(encoding='utf-8'))
+    paths = list(map(Path, spec['recent_changes'])) if spec.get('cut_pr') else None
     groups = [[group] if isinstance(group, str) else group for group in spec['breaking']]
-    futures = [dict(name=name, reproduces=group[0], files=overlay(case / 'B', case / name)) for group in groups for name in group]
+    futures = [
+        {'name': name, 'reproduces': group[0], 'files': overlay(case / 'B', case / name, paths)}
+        for group in groups for name in group
+    ]
     futures += [dict(name=name, reproduces=None, files=overlay(case / 'B', case / name)) for name in spec['harmless']]
     prompt = PROMPT.format(package=spec['package'])
     if spec.get('recent_changes'):
         prompt += RECENT.format(files='\n'.join(f'- {f}' for f in spec['recent_changes']))
+    folder(case, out, case / 'base-outcomes.json', spec)
     return [dict(id=case.name, prompt=prompt, answer=json.dumps(futures))]
 
 
 def pack_mined(case, out, mine, checked):
-    spec = folder(case, out, mine / 'base-outcomes.json')
+    spec = json.loads((case / 'task.json').read_text(encoding='utf-8'))
+    folder(case, out, mine / 'base-outcomes.json', spec)
     confirmed = [row for row in mb.rows(checked) if row['check'] == 'confirmed']
     harmless = [row for row in confirmed if row['kind'] == 'harmless']
 
@@ -77,7 +89,15 @@ def main():
     if sys.argv[2] == '--mined':
         found = pack_mined(*(Path(p).resolve() for p in (sys.argv[3], out, sys.argv[4], sys.argv[5])))
     else:
-        found = [row for case in sys.argv[2:] for row in pack(Path(case).resolve(), out)]
+        found = []
+        for name in sys.argv[2:]:
+            case = Path(name).resolve()
+            try:
+                found.extend(pack(case, out))
+            except Exception as error:
+                sys.stderr.write(f'{case.name}: {error}\n')
+        if not found:
+            sys.exit(1)
     with open(out / 'tasks.jsonl', 'a', encoding='utf-8') as rows:
         for row in found:
             rows.write(json.dumps(row) + '\n')

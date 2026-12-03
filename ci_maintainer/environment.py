@@ -1,13 +1,19 @@
+import copy
+import fcntl
+import grp
 import json
 import os
+import pwd
 import shlex
+import signal
+import time
 from pathlib import Path
 
 from ci_maintainer.replay_suite import writable_test
 from halo.environments.episodes.episode_keys import ANSWER_KEY, CONTEXT_KEY, SANDBOX_FAULT_KEY, SOLVE_RATE_KEY
 from halo.environments.episodes.episode_scoring import EpisodeGrade
 from halo.environments.registry import register_environment
-from halo.environments.sandbox.local import LocalSubprocessSandbox
+from halo.environments.sandbox.local import LocalSession, LocalSubprocessSandbox
 from halo.environments.sandbox.repl import run_code_via_sandbox
 from halo.environments.sandbox.results import SandboxAgentFault, SandboxInfraError
 from halo.environments.sandbox.workspace import Owner
@@ -31,7 +37,7 @@ Make the smallest worthwhile improvement. You may add or strengthen a test, spee
 - Edit only `test_*.py`, `*_test.py`, `conftest.py`, or Python files inside `test/` or `tests/`. The file tool refuses other paths and shell edits to them are undone after each command.
 - Preserve existing tests and assertions. Do not delete test files, weaken coverage, skip tests, or mark them xfail.
 - Keep tests cheap enough to run on every push. Test performance or input safety when the library makes a promise you can check reliably. Avoid private names, exact error text, and machine-dependent timing thresholds.
-- Run the affected tests with `python -m pytest path/to/test_file.py -q`. Every test you add or change must pass on this checkout. Run only the affected tests. Network access is disabled. Do not install packages.
+- Run the affected tests with `pytest path/to/test_file.py -q`. Every test you add or change must pass on this checkout. Run only the affected tests. Network access is disabled. Do not install packages.
 
 You have {max_turns} turns and {timeout} seconds per command. Each command starts in a fresh shell at the repository root. File-tool paths are relative to that root.
 
@@ -42,7 +48,81 @@ BASH = ('Run a shell command with bash in the repository root. `python` is the p
 READ = ('Read a workspace file. A long file comes one page of whole lines at a time, and the first line of the reply then names the '
         'lines shown and how many lines the file has. Pass start_line to read on and end_line to stop early.')
 PAGE_CHARS = 8000
-NOBODY = Owner(65534, 65534)
+UID_BASE = 60_001
+UID_LIMIT = 61_184
+UID_LEASES = Path('/run/halo-ci-maintainer-uids')
+
+
+def owned_processes(uid, stop=False):
+    marker = f'\nUid:\t{uid}\t'.encode()
+
+    def live(entry):
+        status = (entry / 'status').read_bytes()
+        return marker in status and b'\nState:\tZ' not in status
+
+    found = False
+    for entry in Path('/proc').iterdir():
+        if not entry.name.isdecimal():
+            continue
+        try:
+            if not live(entry):
+                continue
+            if not stop:
+                return True
+            fd = os.pidfd_open(int(entry.name))
+            try:
+                if live(entry):
+                    signal.pidfd_send_signal(fd, signal.SIGKILL)
+                    found = True
+            finally:
+                os.close(fd)
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+    return found
+
+
+def lease_uid():
+    UID_LEASES.mkdir(mode=0o700, exist_ok=True)
+    registered = {u.pw_uid for u in pwd.getpwall()} | {g.gr_gid for g in grp.getgrall()}
+    for uid in range(UID_BASE, UID_LIMIT):
+        if uid in registered:
+            continue
+        lease = (UID_LEASES / str(uid)).open('a+b')
+        try:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lease.seek(0)
+            stale = lease.read()
+            if not (stale and os.path.lexists(stale)) and not owned_processes(uid):
+                return Owner(uid, uid), lease
+        except BlockingIOError:
+            pass
+        lease.close()
+    raise SandboxInfraError('no unused CI maintainer session UID is available')
+
+
+class MaintainerSession(LocalSession):
+    def __init__(self, workspace, executor, lease):
+        super().__init__(workspace, executor)
+        self.lease = lease
+
+    def stop_processes(self):
+        uid = self.workspace.owner.uid
+        deadline = time.monotonic() + 5
+        while owned_processes(uid, stop=True) or owned_processes(uid):
+            if time.monotonic() >= deadline:
+                raise SandboxInfraError('could not stop all processes belonging to the session UID')
+            time.sleep(0.01)
+
+    def close(self):
+        if self.lease.closed:
+            return
+        try:
+            self.stop_processes()
+            super().close()
+            if not os.path.lexists(self.workdir):
+                self.lease.truncate(0)
+        finally:
+            self.lease.close()
 
 
 def page(content, start_line=1, end_line=None):
@@ -62,13 +142,28 @@ def page(content, start_line=1, end_line=None):
 
 
 class UnprivilegedSandbox(LocalSubprocessSandbox):
-    program_owner = NOBODY
+    def open_session(self):
+        executor = copy.copy(self)
+        executor.program_owner, lease = lease_uid()
+        try:
+            workspace = executor._new_workspace()
+            lease.seek(0)
+            lease.truncate()
+            lease.write(os.fsencode(workspace.path))
+            lease.flush()
+            return MaintainerSession(workspace, executor, lease)
+        except BaseException:
+            lease.close()
+            raise
 
     def _wrap_command(self, argv, workdir):
-        return ['setpriv', f'--reuid={NOBODY.uid}', f'--regid={NOBODY.gid}', '--clear-groups', '--no-new-privs', *argv]
+        uid = self.program_owner.uid
+        return ['setpriv', f'--reuid={uid}', f'--regid={uid}', '--clear-groups', '--no-new-privs',
+                'env', f'LOGNAME=ci-{uid}', f'USER=ci-{uid}', *argv]
 
 
 class MaintainerEnvironment(SweEnvironment):
+    SHAPING_COMPONENTS = ('ci_penalties',)
     DEFAULT_TOOL_SUCCESS_REWARD = 0.0
     DEFAULT_TOOL_ERROR_PENALTY = 0.0
 
@@ -101,11 +196,14 @@ class MaintainerEnvironment(SweEnvironment):
     def _open_workspace(self, task_id):
         session = self.sandbox.open_session()
         base = shlex.quote(f'{self._folder(task_id)}/B/.')
-        copied = session.run(f'cp -r --preserve=timestamps {base} .', timeout=self.code_timeout, language='bash')
-        if not copied.ok:
+        try:
+            copied = session.run(f'cp -r --preserve=timestamps {base} .', timeout=self.code_timeout, language='bash')
+            if not copied.ok:
+                raise SandboxInfraError(f'the task repository was not copied: {copied.error or copied.stderr[-300:]}')
+            session.write_file('.session', task_id)
+        except BaseException:
             session.close()
-            raise SandboxInfraError(f'the task repository was not copied: {copied.error or copied.stderr[-300:]}')
-        session.write_file('.session', task_id)
+            raise
         return session
 
     def _session_for(self, trajectory):
@@ -133,6 +231,7 @@ class MaintainerEnvironment(SweEnvironment):
         session = self._session_for(trajectory)
         limit = round(self.code_timeout)
         script = (f'TASK={shlex.quote(task)}; . "$TASK/activate"\n'
+                  'export TZ=UTC PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$PWD"\n'
                   f'timeout -k 5 {limit} bash -c {shlex.quote(command)}\n'
                   f'status=$?; [ $status -eq 124 ] && echo "stopped: the command ran longer than {limit} seconds" >&2; exit $status')
         try:
@@ -158,7 +257,7 @@ class MaintainerEnvironment(SweEnvironment):
             return EpisodeGrade(0.0)
         session = self._sessions.get(trajectory.info['episode_id'])
         if session is None:
-            trajectory.info['verdict'] = 'no change'
+            trajectory.info.update(verdict='no change', grade={'verdict': 'no change', 'score': 0.0})
             return EpisodeGrade(0.0)
         row = trajectory.info[CONTEXT_KEY]
         try:
@@ -166,14 +265,18 @@ class MaintainerEnvironment(SweEnvironment):
         except SandboxInfraError as broke:
             return self._invalid_grade(trajectory, str(broke))
         trajectory.info.update(verdict=report['verdict'], grade=report)
-        return EpisodeGrade(report.get('reward', 0.0))
+        main = report.get('main', 0.0)
+        return EpisodeGrade(main, {'ci_penalties': report['score'] - main})
 
     def _grade(self, session, task_id, futures, info):
-        spec = dict(task_dir=self._folder(task_id), futures=futures, run_timeout=self.run_timeout)
+        if isinstance(session, MaintainerSession):
+            session.stop_processes()
+        spec = {'task_dir': self._folder(task_id), 'futures': futures, 'run_timeout': self.run_timeout}
         report = self._run_grader(session, dict(spec, snapshot=True), self.code_timeout)
         if 'verdict' not in report:
             info['tests'] = report['files']
-            report = self._run_grader(session, spec, self.run_timeout * 2 * (len(futures) + 2) + 60)
+            runs = 5 + 2 * len(futures) + sum(bool(f['reproduces']) for f in futures)
+            report = self._run_grader(session, spec, self.run_timeout * 2 * runs + 60)
         return report
 
     def _run_grader(self, session, spec, timeout):

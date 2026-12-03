@@ -128,16 +128,24 @@ def outcomes(xml):
     return result
 
 
+def pytest_launch(python, tree, env):
+    bindir = Path(shutil.which(os.fspath(python), path=env.get('PATH')) or python).absolute().parent
+    root = str(tree.absolute())
+    pre = [p.replace('{tree}', root) for p in env.get('REPLAY_PRE', '').split(os.pathsep) if p]
+    post = [p for p in env.get('REPLAY_POST', '').split(os.pathsep) if p]
+    return bindir / 'pytest', dict(env, TZ='UTC', PATH=os.pathsep.join((str(bindir), env.get('PATH', os.defpath))),
+                                  PYTHONPATH=os.pathsep.join([*pre, root, *post]), PYTHONDONTWRITEBYTECODE='1')
+
+
 def main(base_src, patch_src, python, out, package, pytest_args, timeout=None):
     def run(tree, label):
-        paths = [p.replace('{tree}', str(tree)) for p in os.environ.get('REPLAY_PRE', '').split(os.pathsep) if p] + [str(tree)]
-        env = dict(os.environ, JAX_PLATFORMS='cpu', PYTHONDONTWRITEBYTECODE='1', PYTHONPATH=os.pathsep.join(paths))
+        pytest, env = pytest_launch(python, tree, dict(os.environ, JAX_PLATFORMS='cpu'))
         where = subprocess.run([python, '-B', '-c', PATHS + f'import {package}; print({package}.__file__)'],
                                cwd=tree, env=env, capture_output=True, text=True)
         xml = out / f'{label}.xml'
         start = time.monotonic()
         with open(out / f'{label}.log', 'w', encoding='utf-8') as log:
-            code = subprocess.run([python, '-B', '-c', PATHS + 'import pytest; sys.exit(pytest.main(sys.argv[1:]))', *pytest_args, f'--junitxml={xml}'],
+            code = subprocess.run([pytest, *pytest_args, f'--junitxml={xml}'],
                                   cwd=tree, env=env, stdout=log, stderr=subprocess.STDOUT, timeout=timeout).returncode
         if not xml.exists():
             tail = (out / f'{label}.log').read_text(encoding='utf-8', errors='replace')[-800:]
