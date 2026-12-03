@@ -342,13 +342,16 @@ def test_final_turn_does_not_extend_budget_and_old_red_gets_no_reminder(scripted
         folder.chmod(0o755)
     (task / "B/test_inherited.py").write_text(INHERITED + RED)
     (task / "base-outcomes.json").write_text(json.dumps({"test_inherited::test_existing": "passed", "test_inherited::test_red": "failed"}))
-    for turns, path, code, verdict in ((2, "test_own.py", RED, "zero"), (4, "test_inherited.py", INHERITED + RED + IDLE, "no catch")):
+    for turns, tool, args, verdict in (
+        (2, "write_file", {"path": "test_own.py", "content": RED}, "zero"),
+        (4, "edit_file", {"path": "test_inherited.py", "old_string": RED, "new_string": RED + IDLE}, "no catch"),
+    ):
         env = MaintainerEnvironment(tasks_root=str(task.parent), sandbox_backend="local", max_turns=turns, run_timeout=10)
         try:
             ids, _ = env.reset(["Review."], [{"id": "demo", "answer": "[]"}])
             traj = env.get_trajectories(ids)[0]
-            env.step(ids, [""], [{"tool_calls": [{"id": "1", "function": {"name": "write_file",
-                     "arguments": json.dumps({"path": path, "content": code})}}]}])
+            env.step(ids, [""], [{"tool_calls": [{"id": "1", "function": {"name": tool,
+                     "arguments": json.dumps(args)}}]}])
             env.step(ids, ["Finished."], [{}])
             assert traj.done and traj.info["verdict"] == verdict and "red_reminder" not in traj.info
         finally:
@@ -366,8 +369,8 @@ def test_unreadable_guard_source_excludes_episode_from_training(scripted, tmp_pa
     try:
         ids, _ = env.reset(["Review."], [{"id": "demo", "answer": "[]"}])
         traj = env.get_trajectories(ids)[0]
-        env.step(ids, [""], [{"tool_calls": [{"id": "1", "function": {"name": "write_file", "arguments":
-                 json.dumps({"path": "test_inherited.py", "content": original.replace("== 2", "== 1 + 1")})}}]}])
+        env.step(ids, [""], [{"tool_calls": [{"id": "1", "function": {"name": "edit_file", "arguments":
+                 json.dumps({"path": "test_inherited.py", "old_string": "== 2", "new_string": "== 1 + 1"})}}]}])
         env.step(ids, ["Finished."], [{}])
         assert traj.done and traj.info["episode_invalid"] and "grade" not in traj.info
         assert "decode" in traj.info["episode_invalid_reason"]

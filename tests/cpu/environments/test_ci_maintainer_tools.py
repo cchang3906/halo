@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import sys
@@ -59,6 +60,73 @@ def test_registered_tools_refuse_source_and_preserve_a_mixed_shell_edit(episode)
     assert SANDBOX_FAULT_KEY not in trajectory.info
 
 
+def test_edit_changes_only_the_unique_fragment_of_a_paged_file(episode):
+    step, task, _ = episode
+    path = "lib/solver_test.py"
+    head = b"def test_value():\r\n    assert f(1) == 1\r\n"
+    tail = b"# preserved on another page\r\n" * 400 + b"def test_sibling(): pass\r\n"
+    (task / "B" / path).write_bytes(head + tail)
+    first, = step(("read_file", {"path": path}))
+    assert "assert f(1)" in first and "test_sibling" not in first
+    edit, digest = step(
+        ("edit_file", {"path": path, "old_string": "def test_value():\n    assert f(1) == 1",
+                       "new_string": "def test_value():\n    assert f(2) == 2"}),
+        ("run_bash_command", {"command": "sha256sum lib/solver_test.py"}),
+    )
+    expected = b"def test_value():\r\n    assert f(2) == 2\r\n" + tail
+    assert hashlib.sha256(expected).hexdigest() in digest, edit
+    assert (task / "B" / path).read_bytes() == head + tail
+
+
+@pytest.mark.parametrize(("old", "count"), [("a.", 0), ("aa", 3), ("a", 4)])
+def test_edit_reports_the_literal_match_count_without_changing_the_file(episode, old, count):
+    step, task, _ = episode
+    path = "test_repeat.py"
+    (task / "B" / path).write_text("aaaa")
+    refused, contents = step(
+        ("edit_file", {"path": path, "old_string": old, "new_string": "different"}),
+        ("read_file", {"path": path}),
+    )
+    assert f"{count} match" in refused.lower() and contents == "aaaa"
+
+
+def test_write_protects_original_paths_and_allows_rewriting_a_new_test(episode):
+    step, task, _ = episode
+    path = "lib/solver_test.py"
+    (task / "B" / path).write_text("original test")
+    refused, original, _, refused_again, _ = step(
+        ("write_file", {"path": path, "content": "overwrite"}),
+        ("read_file", {"path": path}),
+        ("run_bash_command", {"command": "rm lib/solver_test.py"}),
+        ("write_file", {"path": "./" + path, "content": "overwrite"}),
+        ("write_file", {"path": "tests/test_new.py", "content": "draft"}),
+    )
+    assert "edit_file" in refused and original == "original test"
+    assert "edit_file" in refused_again
+    _, _, new, missing = step(
+        ("write_file", {"path": "tests/test_new.py", "content": "second draft"}),
+        ("edit_file", {"path": "tests/test_new.py", "old_string": "second ", "new_string": ""}),
+        ("read_file", {"path": "tests/test_new.py"}),
+        ("read_file", {"path": path}),
+    )
+    assert new == "draft" and "not found" in missing.lower()
+
+
+def test_edit_refuses_protected_and_missing_files(episode):
+    step, task, trajectory = episode
+    (task / "B/test_folder.py").mkdir()
+    protected, missing, directory, content, absent = step(
+        ("edit_file", {"path": "lib/solver.py", "old_string": "original", "new_string": "edited"}),
+        ("edit_file", {"path": "lib/missing_test.py", "old_string": "value", "new_string": "edited"}),
+        ("edit_file", {"path": "test_folder.py", "old_string": "value", "new_string": "edited"}),
+        ("read_file", {"path": "lib/solver.py"}),
+        ("read_file", {"path": "lib/missing_test.py"}),
+    )
+    assert "refused" in protected.lower() and content == "original\n"
+    assert "not found" in missing.lower() and "not found" in absent.lower()
+    assert "regular" in directory.lower() and SANDBOX_FAULT_KEY not in trajectory.info
+
+
 def test_timeout_restores_source_before_the_next_tool_in_the_same_turn(episode):
     step, _, trajectory = episode
     reply, source = step(
@@ -73,11 +141,12 @@ def test_timeout_restores_source_before_the_next_tool_in_the_same_turn(episode):
 def test_file_tool_does_not_follow_a_test_link_to_source(episode):
     step, task, trajectory = episode
     (task / "B/test_alias.py").symlink_to("lib/solver.py")
-    refused, source = step(
+    refused, edit, source = step(
         ("write_file", {"path": "test_alias.py", "content": "changed\n"}),
+        ("edit_file", {"path": "test_alias.py", "old_string": "original", "new_string": "changed"}),
         ("read_file", {"path": "lib/solver.py"}),
     )
-    assert "link" in refused.lower() and source == "original\n"
+    assert "link" in refused.lower() and "link" in edit.lower() and source == "original\n"
     assert SANDBOX_FAULT_KEY not in trajectory.info
 
 

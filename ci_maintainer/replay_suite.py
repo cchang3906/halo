@@ -2,10 +2,12 @@ import filecmp
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import xml.etree.ElementTree as ET
 from collections import Counter
@@ -30,6 +32,48 @@ def writable_test(name):
     return (is_test_file(rel) and not rel.is_absolute() and not PureWindowsPath(name).drive
             and '\\' not in name and '\0' not in name and '..' not in rel.parts
             and '.git' not in rel.parts and rel.parts[0] not in RESERVED)
+
+
+def apply_test_edit(base, name, old, new):
+    if not writable_test(name):
+        return f'Write refused: {name!r} is outside the allowed test files.'
+    path = Path(name)
+    if old is None:
+        original = base / path
+        if os.path.lexists(original):
+            entry = 'a link' if original.is_symlink() else 'already present'
+            return f'Write refused: {name!r} is {entry} in the base checkout. Use edit_file to change an existing test.'
+        return None
+    if path.resolve() != Path.cwd() / path:
+        return f'Edit refused: {name!r} is a link or passes through one.'
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except (FileNotFoundError, NotADirectoryError):
+        return f'File not found: {name!r} (0 matches).'
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        os.close(fd)
+        return f'Edit refused: {name!r} must be a regular file with a single link.'
+    with os.fdopen(fd, 'rb') as source:
+        text = source.read().decode('utf-8', errors='surrogateescape')
+    newline = r'(?:\r\n|(?<!\r)\n|\r(?!\n))'
+    needle = re.escape(old) if '\r' in old else newline.join(map(re.escape, old.split('\n')))
+    matches = re.finditer('(?=(' + needle + '))', text)
+    first = next(matches, None)
+    count = int(first is not None) + sum(1 for _ in matches)
+    if count != 1:
+        return f'Edit refused: {name!r} has {count} matches for old_string. Supply a unique excerpt.'
+    if '\n' in new and '\r' not in new:
+        ending = re.search(newline, first[1]) or re.search(newline, text)
+        if ending:
+            new = new.replace('\n', ending[0])
+    start, end = first.span(1)
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        updated = Path(tmp) / 'replacement'
+        updated.write_bytes((text[:start] + new + text[end:]).encode('utf-8', errors='surrogateescape'))
+        updated.chmod(stat.S_IMODE(info.st_mode))
+        updated.replace(path)
+    return None
 
 
 def restore_workspace(base, work, task_id):
@@ -196,6 +240,10 @@ def main(base_src, patch_src, python, out, package, pytest_args, timeout=None):
 
 
 if __name__ == '__main__':
+    if sys.argv[1:2] == ['--test-file-edit']:
+        issue = apply_test_edit(Path(sys.argv[2]), *json.load(sys.stdin))
+        print(issue or 'OK')
+        sys.exit(0)
     if sys.argv[1:2] == ['--restore-workspace']:
         if sys.argv[0] != '-' or not sys.flags.isolated:
             sys.exit('Workspace restoration runs only through the isolated sandbox input.')

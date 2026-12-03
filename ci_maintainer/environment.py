@@ -10,13 +10,12 @@ import time
 from pathlib import Path
 
 from ci_maintainer.grader import GUARD_BUDGET
-from ci_maintainer.replay_suite import writable_test
 from halo.environments.episodes.episode_keys import ANSWER_KEY, CONTEXT_KEY, SANDBOX_FAULT_KEY, SOLVE_RATE_KEY
 from halo.environments.episodes.episode_scoring import EpisodeGrade
 from halo.environments.episodes.messages import Message, StepOutcome
 from halo.environments.registry import register_environment
 from halo.environments.sandbox.local import LocalSession, LocalSubprocessSandbox
-from halo.environments.sandbox.repl import run_code_via_sandbox
+from halo.environments.sandbox.repl import format_sandbox_repl_output, run_code_via_sandbox
 from halo.environments.sandbox.results import SandboxAgentFault, SandboxInfraError
 from halo.environments.sandbox.workspace import Owner
 from halo.environments.tasks.coding.swe import SweEnvironment
@@ -184,9 +183,16 @@ class MaintainerEnvironment(SweEnvironment):
                           parameters=[ToolParameter('path', 'string', 'Relative path of the file to read'),
                                       ToolParameter('start_line', 'integer', 'First line to show, counted from 1', required=False),
                                       ToolParameter('end_line', 'integer', 'Last line to show', required=False)])
+        edit = NativeTool(name='edit_file', description='Replace one exact, unique excerpt in a test file.',
+                          handler=self._edit_file,
+                          parameters=[ToolParameter('path', 'string', 'Relative path of the test file'),
+                                      ToolParameter('old_string', 'string', 'Text to match, including whitespace'),
+                                      ToolParameter('new_string', 'string', 'Replacement text, or an empty string to remove the match')])
         file_tools = build_session_file_tools(self._active_session)
-        file_tools.get('write_file').handler = self._write_file
-        self.registry = NativeToolRegistry.combine(file_tools, NativeToolRegistry().register(read).register(bash))
+        write = file_tools.get('write_file')
+        write.handler = self._write_file
+        write.description = 'Create a test file or rewrite one created in this session. Use edit_file for existing tests.'
+        self.registry = NativeToolRegistry.combine(file_tools, NativeToolRegistry().register(read).register(bash).register(edit))
 
     def _folder(self, task_id):
         return f'{self.tasks_root}/{task_id.split("--")[0]}'
@@ -223,10 +229,26 @@ class MaintainerEnvironment(SweEnvironment):
         return page(content, start_line, end_line) if content is not None else f'Error: File not found: {path}'
 
     def _write_file(self, path, content):
-        if not writable_test(path):
-            raise ToolCallRefused(f'Write refused: {path!r} is outside the allowed test files.')
-        self._active_session().write_file(path, content)
+        session = self._change_test_file(path, None, None)
+        session.write_file(path, content)
         return f'Successfully wrote {len(content)} bytes to {path}'
+
+    def _edit_file(self, path, old_string, new_string):
+        self._change_test_file(path, old_string, new_string)
+        return f'Successfully edited {path}'
+
+    def _change_test_file(self, path, old, new):
+        trajectory = self.active_trajectory()
+        session = self._session_for(trajectory)
+        task = self._task(trajectory)
+        command = shlex.join([f'{task}/env/bin/python', '-I', '-S', '-c', REPLAY, '--test-file-edit', f'{task}/B'])
+        result = session.run('exec ' + command, stdin=json.dumps([path, old, new]), language='bash', timeout=self.code_timeout)
+        reply = format_sandbox_repl_output(result, self.code_timeout)
+        if not result.ok:
+            raise SandboxInfraError(f'The file tool could not finish: {reply}')
+        if reply != 'OK':
+            raise ToolCallRefused(reply)
+        return session
 
     def _run_bash(self, command):
         trajectory = self.active_trajectory()
