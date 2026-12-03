@@ -14,6 +14,7 @@ from collections import Counter
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 RANK = {'passed': 0, 'skipped': 1, 'failed': 2, 'error': 3}
+LINE_ENDING = r'(?:\r\n|(?<!\r)\n|\r(?!\n))'
 CONFIG_NAMES = ('pyproject.toml', 'pytest.ini', 'tox.ini', 'setup.cfg', 'noxfile.py')
 RESERVED = ('main.py', 'main.sh', 'replay_suite.py', 'guards.py', '.session', '.grade')
 PATHS = ('import os, sys; '
@@ -32,6 +33,38 @@ def writable_test(name):
     return (is_test_file(rel) and not rel.is_absolute() and not PureWindowsPath(name).drive
             and '\\' not in name and '\0' not in name and '..' not in rel.parts
             and '.git' not in rel.parts and rel.parts[0] not in RESERVED)
+
+
+def edit_mismatch(text, old):
+    def location(value, offset):
+        line, start = 1, 0
+        for ending in re.finditer(LINE_ENDING, value):
+            if ending.end() > offset:
+                break
+            line += 1
+            start = ending.end()
+        return f'line {line}, column {offset - start + 1}'
+
+    if '\r' not in old and '\r' in text:
+        text = re.sub(LINE_ENDING, '\n', text)
+    matched, limit = 0, min(len(old), len(text))
+    while matched < limit:
+        size = (matched + limit + 1) // 2
+        if old[:size] in text:
+            matched = size
+        else:
+            limit = size - 1
+    width = 32
+    detail = f'First difference at old_string {location(old, matched)}. Expected {old[matched:matched + width]!r}.'
+    if not matched:
+        return detail + ' The first character does not occur in the file. Re-read the file for an exact excerpt.'
+    prefix = old[:matched]
+    start = text.index(prefix)
+    offset = start + matched
+    found = repr(text[offset:offset + width]) if offset < len(text) else 'end of file'
+    if text.find(prefix, start + 1) >= 0:
+        detail += ' The prefix matches multiple locations. This is the first occurrence.'
+    return f'{detail} At file {location(text, offset)}, found {found}.'
 
 
 def apply_test_edit(base, name, old, new):
@@ -56,15 +89,16 @@ def apply_test_edit(base, name, old, new):
         return f'Edit refused: {name!r} must be a regular file with a single link.'
     with os.fdopen(fd, 'rb') as source:
         text = source.read().decode('utf-8', errors='surrogateescape')
-    newline = r'(?:\r\n|(?<!\r)\n|\r(?!\n))'
-    needle = re.escape(old) if '\r' in old else newline.join(map(re.escape, old.split('\n')))
+    needle = re.escape(old) if '\r' in old else LINE_ENDING.join(map(re.escape, old.split('\n')))
     matches = re.finditer('(?=(' + needle + '))', text)
     first = next(matches, None)
     count = int(first is not None) + sum(1 for _ in matches)
+    if count == 0:
+        return f'Edit refused: {name!r} has 0 matches for old_string. {edit_mismatch(text, old)}'
     if count != 1:
         return f'Edit refused: {name!r} has {count} matches for old_string. Supply a unique excerpt.'
     if '\n' in new and '\r' not in new:
-        ending = re.search(newline, first[1]) or re.search(newline, text)
+        ending = re.search(LINE_ENDING, first[1]) or re.search(LINE_ENDING, text)
         if ending:
             new = new.replace('\n', ending[0])
     start, end = first.span(1)

@@ -116,6 +116,33 @@ def test_edit_reports_the_literal_match_count_without_changing_the_file(episode,
     assert f"{count} match" in refused.lower() and contents == "aaaa"
 
 
+@pytest.mark.parametrize(("content", "old", "details"), [
+    (b"def first():\r\n    result = fetch()\r\n    check(0)\r\ndef other():\r\n    result = fetch()\r\n    assert result == 42\r\n",
+     "    result = fetch()\n    assert result == 40",
+     ("old_string line 2, column 23", "file line 6, column 23", "'0'", "'2\\n'")),
+    (b"value = 1\nvalue = 2\n", "value = 3",
+     ("old_string line 1, column 9", "multiple locations", "file line 1, column 9")),
+    (b"header\rvalue\r", "value\nnext",
+     ("old_string line 2, column 1", "file line 3, column 1", "end of file")),
+    (b"header\r\nbody", "header\rX",
+     ("old_string line 2, column 1", "file line 1, column 8", "'\\nbody'")),
+    (b"value = 1", "@missing", ("old_string line 1, column 1", "first character")),
+])
+def test_zero_match_locates_the_first_difference_and_preserves_bytes(episode, content, old, details):
+    step, task, trajectory = episode
+    path = "test_example.py"
+    (task / "B" / path).write_bytes(content)
+    refused, digest = step(
+        ("edit_file", {"path": path, "old_string": old, "new_string": "replacement"}),
+        ("run_bash_command", {"command": f"sha256sum {path}"}),
+    )
+    assert "0 matches" in refused
+    for detail in details:
+        assert detail in refused
+    assert hashlib.sha256(content).hexdigest() in digest
+    assert SANDBOX_FAULT_KEY not in trajectory.info
+
+
 def test_write_protects_original_paths_and_allows_rewriting_a_new_test(episode):
     step, task, _ = episode
     path = "lib/solver_test.py"
