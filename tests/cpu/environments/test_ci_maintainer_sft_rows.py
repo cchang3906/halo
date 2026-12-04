@@ -60,7 +60,9 @@ def test_archive_uses_regrade_by_id_and_sample_and_exports_only_trainer_fields(t
     assert [(r['id'], r['sample_index'], r['actions']) for r in rows] == [
         ('a', 0, ['catch']), ('b', 0, ['speed']), ('c', 0, ['no edit'])]
     assert all(r['tools'] == TOOLS and r['messages'] == review_messages() and r['tokens'] == 50 for r in rows)
-    assert all(set(r) == {'id', 'sample_index', 'repo', 'actions', 'tokens', 'messages', 'tools'} for r in rows)
+    assert all(set(r) == {'id', 'sample_index', 'repo', 'actions', 'tokens', 'messages', 'tools', 'source',
+                          'reasoning_effort'} for r in rows)
+    assert all(r['source'] == 'gemma' and r['reasoning_effort'] == 'low' for r in rows)
     assert 'HIDDEN BODY' not in (tmp_path / 'out.jsonl').read_text()
 
 

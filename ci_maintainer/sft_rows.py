@@ -120,13 +120,44 @@ def token_counter(model):
 
     def count(row):
         encoded = tokenize_training_conversation(tokenizer, row['messages'], row, eos,
-                                                  conversation_field='messages', tools_field='tools')
+                                                  conversation_field='messages', tools_field='tools',
+                                                  reasoning_effort_field='reasoning_effort')
         return len(encoded['input_ids'])
 
     return count
 
 
-def export_gate(archive, labels, rescore, tasks, output, tools_from, count_tokens, max_length):
+def row_source(header, episode, requested=None):
+    sources = {s for s in (header.get('source'), episode.get('source'), requested) if s is not None}
+    if not sources and 'gemma' in header.get('model', '').lower():
+        return 'gemma'
+    if len(sources) != 1 or not sources <= {'expert', 'gemma'}:
+        raise ValueError('demonstration provenance must identify one source: expert or gemma')
+    return sources.pop()
+
+
+def merge_training_rows(paths, labels, output, count_tokens, source):
+    eligible = {row['id']: row['repo'] for row in jsonl(labels) if row['held_out'] is False}
+    kept = {}
+    for path in paths:
+        for row in jsonl(path):
+            task = row['id']
+            if task not in eligible:
+                continue
+            if row['repo'].lower() != eligible[task].lower():
+                raise ValueError(f'{task}: repository differs from training split')
+            row['source'] = row_source({}, row, source)
+            row['reasoning_effort'] = 'low'
+            row['tokens'] = count_tokens(row)
+            if row['tokens'] <= 32768 and (task not in kept or row['tokens'] < kept[task]['tokens']):
+                kept[task] = row
+    with output.open('w', encoding='utf-8') as stream:
+        for task in sorted(kept):
+            stream.write(json.dumps(kept[task]) + '\n')
+    return {'rows': len(kept), 'tokens': sum(row['tokens'] for row in kept.values())}
+
+
+def export_gate(archive, labels, rescore, tasks, output, tools_from, count_tokens, max_length, source=None):
     labels = indexed(jsonl(labels), ('id',))
     grades = indexed(jsonl(rescore), ('id', 'sample_index'))
     training = {}
@@ -173,7 +204,8 @@ def export_gate(archive, labels, rescore, tasks, output, tools_from, count_token
         if not found:
             reasons['no verified action'] += 1
             continue
-        row = dict(id=task, sample_index=sample, repo=label['repo'], actions=found, messages=messages, tools=tools)
+        row = dict(id=task, sample_index=sample, repo=label['repo'], source=row_source(header, ep, source),
+                   reasoning_effort='low', actions=found, messages=messages, tools=tools)
         row['tokens'] = count_tokens(row)
         if row['tokens'] > max_length:
             reasons['over token limit'] += 1
@@ -195,28 +227,42 @@ def export_gate(archive, labels, rescore, tasks, output, tools_from, count_token
 
 
 def main():
+    if sys.argv[1:2] == ['merge']:
+        parser = argparse.ArgumentParser()
+        parser.add_argument('labels', type=Path)
+        parser.add_argument('out', type=Path)
+        parser.add_argument('exports', type=Path, nargs='+')
+        parser.add_argument('--source', choices=('expert', 'gemma'))
+        parser.add_argument('--tokenizer', default='google/gemma-4-26B-A4B-it')
+        args = parser.parse_args(sys.argv[2:])
+        print(json.dumps(merge_training_rows(args.exports, args.labels, args.out, token_counter(args.tokenizer), args.source)))
+        return
     if sys.argv[1:2] == ['gate']:
         parser = argparse.ArgumentParser()
         for name in ('archive', 'labels', 'rescore', 'tasks', 'out'):
             parser.add_argument(name, type=Path)
         parser.add_argument('--tools-from', type=Path, help='Original eval JSONL containing the tool definitions')
+        parser.add_argument('--source', choices=('expert', 'gemma'))
         parser.add_argument('--tokenizer', default='google/gemma-4-26B-A4B-it', help='Cached Gemma model ID or directory')
         args = parser.parse_args(sys.argv[2:])
         print(json.dumps(export_gate(args.archive, args.labels, args.rescore, args.tasks, args.out,
-                                     args.tools_from, token_counter(args.tokenizer), 32768)))
+                                     args.tools_from, token_counter(args.tokenizer), 32768, args.source)))
         return
     out, threshold = Path(sys.argv[1]), float(sys.argv[2])
     kept = seen = 0
     with open(out, 'w', encoding='utf-8') as rows:
         for path in map(Path, sys.argv[3:]):
             lines = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()]
-            tools = next(line['tools'] for line in lines if line['type'] == 'meta')
+            header = next(line for line in lines if line['type'] == 'meta')
+            tools = header['tools']
             for episode in (line for line in lines if line['type'] == 'episode'):
                 grade = episode['info'].get('grade') or {}
                 seen += 1
-                if grade.get('verdict') == 'catch' and grade['reward'] >= threshold:
+                if grade.get('verdict') == 'catch' and not grade.get('network_use') and grade['reward'] >= threshold:
                     kept += 1
-                    rows.write(json.dumps(dict(id=episode['id'], reward=grade['reward'], messages=episode['messages'], tools=tools)) + '\n')
+                    rows.write(json.dumps(dict(id=episode['id'], source=row_source(header, episode),
+                                               reasoning_effort='low', reward=grade['reward'],
+                                               messages=episode['messages'], tools=tools)) + '\n')
     print('kept', kept, 'of', seen, 'sessions')
 
 

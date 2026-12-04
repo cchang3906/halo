@@ -183,6 +183,7 @@ class UnprivilegedSandbox(LocalSubprocessSandbox):
 
 
 class MaintainerEnvironment(SweEnvironment):
+    save_trajectory_reasoning = True
     SHAPING_COMPONENTS = ('ci_penalties',)
     DEFAULT_TOOL_SUCCESS_REWARD = 0.0
     DEFAULT_TOOL_ERROR_PENALTY = 0.0

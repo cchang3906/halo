@@ -89,6 +89,7 @@ class TurnGeneration:
     routing_mask: str | None = None
     routing_prompt_tokens: int | None = None
     prompt_token_ids: list[int] | None = None
+    reported_reasoning_tokens: int | None = None
 
 
 def describe_exception(exc: BaseException) -> str:
@@ -219,6 +220,8 @@ def step_context_from_generation(
     if thinking_cap is not None:
         step_ctx["thinking_cap"] = thinking_cap
     reasoning_tokens = sampled_reasoning_tokens(gen.token_ids, reasoning_end_token_id)
+    if reasoning_tokens is None:
+        reasoning_tokens = gen.reported_reasoning_tokens
     if reasoning_tokens is not None:
         step_ctx["reasoning_tokens"] = reasoning_tokens
     return step_ctx

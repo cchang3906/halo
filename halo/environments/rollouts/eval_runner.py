@@ -58,18 +58,21 @@ _DRIVER_FAULT_KEY = "_driver_fault"
 EVAL_STATS_KEY = "_eval_stats"
 
 
-def _serialized_message(message: Message) -> dict[str, Any]:
+def _serialized_message(message: Message, include_reasoning: bool) -> dict[str, Any]:
     record = message.to_dict()
+    if include_reasoning and message.role == "assistant":
+        record["reasoning_content"] = message.thinking
+        record["reasoning_tokens"] = message.reasoning_tokens
     record.update({name: value for name in _SERIALIZED_TURN_FIELDS if (value := getattr(message, name)) is not None})
     return record
 
 
-def serialize_trajectory(traj: Trajectory) -> dict[str, Any]:
+def serialize_trajectory(traj: Trajectory, *, include_reasoning: bool = False) -> dict[str, Any]:
     """Every message, and ``info`` without the row payload and the private ``_``-prefixed grading stamps."""
     info = {k: v for k, v in traj.info.items() if not k.startswith("_") and k != CONTEXT_KEY}
     info["eval_stats"] = traj.info.get(EVAL_STATS_KEY)
     return {
-        "messages": [_serialized_message(m) for m in traj.messages],
+        "messages": [_serialized_message(m, include_reasoning) for m in traj.messages],
         "total_reward": traj.total_reward,
         "done": traj.done,
         "truncated": traj.truncated,
@@ -339,7 +342,9 @@ async def collect_results(
                 traj = await run_episode(env, task, example["context"], client, rollout=rollout, extra_body=extra_body)
             rec = _sample_record(env, traj, success_threshold)
             if collect_trajectories:
-                rec["trajectory"] = serialize_trajectory(traj)
+                rec["trajectory"] = serialize_trajectory(
+                    traj, include_reasoning=getattr(env, "save_trajectory_reasoning", False)
+                )
             return rec
         except Exception as e:  # one bad episode must not sink the batch
             reason = describe_exception(e)

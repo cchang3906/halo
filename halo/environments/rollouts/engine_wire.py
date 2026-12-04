@@ -114,6 +114,10 @@ def turn_from_chat_completion(data: dict[str, Any], config: RolloutConfig) -> Tu
     usage = data.get("usage") or {}
     msg = choice["message"]
     text = msg.get("content") or ""
+    reasoning = get_reasoning_text(msg) or "".join(
+        block["text"] for block in msg.get("reasoning_details") or []
+        if isinstance(block, dict) and block.get("type") == "reasoning.text" and isinstance(block.get("text"), str)
+    )
     if config.capture_token_ids:
         token_ids, token_logprobs, prompt_token_ids = capture_generation_tokens(choice, data, config.backend)
     else:
@@ -144,10 +148,12 @@ def turn_from_chat_completion(data: dict[str, Any], config: RolloutConfig) -> Tu
             or (choice.get("meta_info") or {}).get("routed_experts")
             or (data.get("sglext") or {}).get("routed_experts")
         )
+    reasoning_tokens = (usage.get("completion_tokens_details") or {}).get("reasoning_tokens")
     return TurnGeneration(
         text=text,
         tool_calls=msg.get("tool_calls") or [],
-        reasoning=get_reasoning_text(msg) or "",
+        reasoning=reasoning,
+        reported_reasoning_tokens=reasoning_tokens if type(reasoning_tokens) is int and reasoning_tokens >= 0 else None,
         tokens=tokens,
         token_ids=token_ids,
         token_logprobs=token_logprobs,
