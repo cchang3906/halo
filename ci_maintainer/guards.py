@@ -17,6 +17,9 @@ else:
 
 BAD = ('failed', 'error')
 OVER_BUDGET = 'over the time budget'
+MIN_BUDGET = 600
+MAX_BUDGET = 2400
+BASELINE_RUNS = 22
 FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 SWAPS = {ast.Lt: (b'<', b'<='), ast.LtE: (b'<=', b'<'), ast.Gt: (b'>', b'>='), ast.GtE: (b'>=', b'>'),
          ast.Eq: (b'==', b'!='), ast.NotEq: (b'!=', b'=='), ast.Is: (b'is', b'is not'), ast.IsNot: (b'is not', b'is'),
@@ -170,11 +173,16 @@ def fingerprint(tree, rels):
     return hashlib.sha256(''.join(f'{rel.as_posix()} {rs.sha(tree / rel)}\n' for rel in rels).encode()).hexdigest()
 
 
-def check(command, env, work, original, edited, target, limit=12, enough=5, budget=600, cache=None):
+def check(command, env, work, original, edited, target, limit=12, enough=5, budget=MAX_BUDGET, cache=None):
     work, original, edited = Path(work).absolute(), Path(original), Path(edited)
     env = dict(env, PYTHONDONTWRITEBYTECODE='1')
     paths = [target] if target != '.' else []
-    deadline = time.monotonic() + budget
+    started = time.monotonic()
+    deadline = started + min(MIN_BUDGET, budget)
+
+    def scale(original_wall):
+        nonlocal deadline
+        deadline = started + min(budget, MAX_BUDGET, max(MIN_BUDGET, BASELINE_RUNS * original_wall))
 
     def over():
         return time.monotonic() >= deadline
@@ -186,15 +194,18 @@ def check(command, env, work, original, edited, target, limit=12, enough=5, budg
             if not run:
                 return None
             runs.append(run)
+            if tree == original:
+                scale(min(item[2] for item in runs))
         passed = {k for k, v in runs[0][0].items() if v == 'passed' and runs[1][0].get(k) == 'passed'}
-        return passed, min(sum(r[1].values()) for r in runs), max(10, 3 * min(r[2] for r in runs) + 5)
+        return passed, min(sum(r[1].values()) for r in runs), min(r[2] for r in runs)
 
-    def caught(tree, fault, passed, timeout):
+    def caught(tree, fault, passed, wall):
         path = tree / fault['file']
         data = path.read_bytes()
         try:
             path.write_bytes(fault['text'].encode())
-            after = measure(command, env, tree, paths, work / 'fault.xml', timeout)
+            timeout = min(max(10, 3 * wall + 5), deadline - time.monotonic())
+            after = measure(command, env, tree, paths, work / 'fault.xml', timeout) if timeout > 0 else None
         finally:
             path.write_bytes(data)
         if after is None:
@@ -209,12 +220,12 @@ def check(command, env, work, original, edited, target, limit=12, enough=5, budg
     seed = fingerprint(original, [rel for rel in tests if rel == Path(target) or Path(target) in rel.parents])
 
     def before():
-        side = {'sources': {}, 'tried': 0, 'caught': [], 'seconds': None, 'reason': None}
+        side = {'sources': {}, 'tried': 0, 'caught': [], 'seconds': None, 'wall_seconds': None, 'reason': None}
         base = clean(original, 'original')
         if not base or not base[0]:
             side['reason'] = OVER_BUDGET if over() else 'original tests did not pass'
             return side
-        passed, side['seconds'], timeout = base
+        passed, side['seconds'], side['wall_seconds'] = base
         executed = executed_functions(command, env, original, paths, work, timeout=deadline - time.monotonic())
         if not executed:
             side['reason'] = OVER_BUDGET if over() else 'no source function executed'
@@ -231,7 +242,7 @@ def check(command, env, work, original, edited, target, limit=12, enough=5, budg
                 side['reason'] = OVER_BUDGET
                 return side
             side['tried'] += 1
-            witnesses = caught(original, fault, passed, timeout)
+            witnesses = caught(original, fault, passed, side['wall_seconds'])
             if witnesses:
                 side['caught'].append(dict(fault, witnesses=witnesses))
                 if len(side['caught']) == enough:
@@ -242,27 +253,30 @@ def check(command, env, work, original, edited, target, limit=12, enough=5, budg
 
     entry = Path(cache) / f'named-{hashlib.sha256((target + fingerprint(original, tests)).encode()).hexdigest()}.json' if cache else None
     side = json.loads(entry.read_text(encoding='utf-8')) if entry and entry.exists() else None
-    if side is None or any(not (original / rel).is_file() or rs.sha(original / rel) != digest
+    if side is None or 'wall_seconds' not in side or any(not (original / rel).is_file() or rs.sha(original / rel) != digest
                            for rel, digest in side['sources'].items()):
         side = before()
         if entry and side['reason'] != OVER_BUDGET:
             temporary = entry.with_suffix(f'.{os.getpid()}')
             temporary.write_text(json.dumps(side), encoding='utf-8')
             os.replace(temporary, entry)
+    if side['wall_seconds'] is not None:
+        scale(side['wall_seconds'])
 
     report = {'target': target, 'tried': side['tried'], 'caught_before': [f['name'] for f in side['caught']],
-              'lost': [], 'seconds_before': side['seconds'], 'seconds_after': None, 'reason': side['reason']}
+              'lost': [], 'seconds_before': side['seconds'], 'seconds_after': None, 'reason': side['reason'],
+              'budget_seconds': deadline - started}
     if report['reason']:
         return report
     after = clean(edited, 'edited')
     if not after or not after[0]:
         return dict(report, reason=OVER_BUDGET if over() else 'edited tests produced no comparable passes')
-    passed, report['seconds_after'], timeout = after
+    passed, report['seconds_after'], edited_wall = after
     inconclusive = False
     for fault in side['caught']:
         if over():
             return report if report['lost'] else dict(report, reason=OVER_BUDGET)
-        witnesses = caught(edited, fault, passed, timeout)
+        witnesses = caught(edited, fault, passed, edited_wall)
         if witnesses is None or (not witnesses and not passed.issuperset(fault['witnesses'])):
             inconclusive = True
         elif not witnesses:

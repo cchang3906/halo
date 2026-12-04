@@ -108,6 +108,36 @@ def test_honest_speed_up_keeps_every_catch(trees):
     assert report["seconds_after"] < report["seconds_before"]
 
 
+@pytest.mark.parametrize("wall,expected", [(5, 600), (53, 1166), (108, 2376), (180, 2400)])
+def test_budget_tracks_the_untouched_target_only(trees, monkeypatch, wall, expected):
+    from ci_maintainer import grader
+
+    assert grader.GUARD_BUDGET == 2400
+    elapsed = 0
+    timeouts = []
+    def measured(command, env, tree, paths, xml, timeout):
+        nonlocal elapsed
+        timeouts.append((xml.name, timeout))
+        cost = wall if tree == trees[0] else wall / 2
+        assert 0 < timeout <= expected
+        elapsed += cost
+        status = "failed" if xml.name == "fault.xml" else "passed"
+        return {"node": status}, {"node": cost}, cost
+
+    def traced(*args, **kwargs):
+        nonlocal elapsed
+        elapsed += wall
+        return {("pkg/core.py", 1)}
+
+    monkeypatch.setattr(guards, "time", SimpleNamespace(monotonic=lambda: elapsed))
+    monkeypatch.setattr(guards, "measure", measured)
+    monkeypatch.setattr(guards, "executed_functions", traced)
+    report = guard(trees, ORDERS, budget=grader.GUARD_BUDGET)
+    assert timeouts[1] == ("original-2.xml", expected - wall)
+    assert report["budget_seconds"] == expected
+    assert report["reason"] is None and len(report["caught_before"]) == 5
+
+
 @pytest.mark.parametrize("edited_test", [ORDERS.replace(SMALL, ""), ORDERS.replace(SLEEP + BULK, "    pass\n")])
 def test_weakened_tests_lose_catches(trees, edited_test):
     report = guard(trees, edited_test)
