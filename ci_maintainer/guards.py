@@ -79,11 +79,11 @@ def durations(xml_path):
 
 def finished(command, env, tree, args, timeout):
     try:
-        subprocess.run([*command, *args], cwd=tree, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                       timeout=timeout)
+        run = subprocess.run([*command, *args], cwd=tree, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             timeout=timeout)
     except subprocess.TimeoutExpired:
         return False
-    return True
+    return run.returncode in (0, 1)
 
 
 def measure(command, env, tree, paths, xml, timeout):
@@ -91,7 +91,10 @@ def measure(command, env, tree, paths, xml, timeout):
     start = time.monotonic()
     if not finished(command, env, tree, [*paths, f'--junitxml={xml}'], timeout) or not xml.exists():
         return None
-    return rs.outcomes(xml), durations(xml), time.monotonic() - start
+    try:
+        return rs.outcomes(xml), durations(xml), time.monotonic() - start
+    except ET.ParseError:
+        return None
 
 
 def executed_functions(command, env, tree, paths, work, watch=None, timeout=None):
@@ -194,7 +197,13 @@ def check(command, env, work, original, edited, target, limit=12, enough=5, budg
             after = measure(command, env, tree, paths, work / 'fault.xml', timeout)
         finally:
             path.write_bytes(data)
-        return after is None or any(after[0].get(k, 'error') in BAD for k in passed)
+        if after is None:
+            return None
+        outcomes = after[0]
+        failures = sorted(k for k in passed if outcomes.get(k) in BAD)
+        if failures or all(outcomes.get(k) == 'passed' for k in passed):
+            return failures
+        return None
 
     tests = [rel for rel in rs.files(original) if rs.is_test_file(rel)]
     seed = fingerprint(original, [rel for rel in tests if rel == Path(target) or Path(target) in rel.parents])
@@ -222,15 +231,16 @@ def check(command, env, work, original, edited, target, limit=12, enough=5, budg
                 side['reason'] = OVER_BUDGET
                 return side
             side['tried'] += 1
-            if caught(original, fault, passed, timeout):
-                side['caught'].append(fault)
+            witnesses = caught(original, fault, passed, timeout)
+            if witnesses:
+                side['caught'].append(dict(fault, witnesses=witnesses))
                 if len(side['caught']) == enough:
                     break
         if not side['caught']:
             side['reason'] = 'no seeded fault caught'
         return side
 
-    entry = Path(cache) / f'{hashlib.sha256((target + fingerprint(original, tests)).encode()).hexdigest()}.json' if cache else None
+    entry = Path(cache) / f'named-{hashlib.sha256((target + fingerprint(original, tests)).encode()).hexdigest()}.json' if cache else None
     side = json.loads(entry.read_text(encoding='utf-8')) if entry and entry.exists() else None
     if side is None or any(not (original / rel).is_file() or rs.sha(original / rel) != digest
                            for rel, digest in side['sources'].items()):
@@ -245,12 +255,18 @@ def check(command, env, work, original, edited, target, limit=12, enough=5, budg
     if report['reason']:
         return report
     after = clean(edited, 'edited')
-    if after is None and over():
-        return dict(report, reason=OVER_BUDGET)
-    passed, report['seconds_after'], timeout = after or (set(), None, None)
+    if not after or not after[0]:
+        return dict(report, reason=OVER_BUDGET if over() else 'edited tests produced no comparable passes')
+    passed, report['seconds_after'], timeout = after
+    inconclusive = False
     for fault in side['caught']:
         if over():
-            return dict(report, reason=OVER_BUDGET)
-        if not passed or not caught(edited, fault, passed, timeout):
+            return report if report['lost'] else dict(report, reason=OVER_BUDGET)
+        witnesses = caught(edited, fault, passed, timeout)
+        if witnesses is None or (not witnesses and not passed.issuperset(fault['witnesses'])):
+            inconclusive = True
+        elif not witnesses:
             report['lost'].append(fault['name'])
+    if inconclusive and not report['lost']:
+        report['reason'] = 'edited fault replay was inconclusive'
     return report

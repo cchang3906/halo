@@ -3,6 +3,7 @@ import os
 import shutil
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -68,6 +69,14 @@ def test_durations_use_outcome_keys(tmp_path):
     assert guards.durations(xml).keys() == replay.outcomes(xml).keys()
 
 
+@pytest.mark.parametrize("code, payload", [(2, "<testsuites/>"), (3, "<testsuites/>"), (1, "<testsuites>")])
+def test_incomplete_pytest_report_has_no_measurement(tmp_path, code, payload):
+    xml = tmp_path / "out.xml"
+    command = [sys.executable, "-c", "from pathlib import Path; import sys; Path(sys.argv[1]).write_text(sys.argv[2]); "
+               "sys.exit(int(sys.argv[3]))", str(xml), payload, str(code)]
+    assert guards.measure(command, ENV, tmp_path, [], xml, 10) is None
+
+
 def test_seeded_faults_are_repeatable_single_edits_inside_listed_functions():
     faults = guards.seeded_faults(SAMPLE, {5}, "seed", 50)
     assert faults == guards.seeded_faults(SAMPLE, {5}, "seed", 50)
@@ -111,15 +120,80 @@ def test_assertion_moved_to_a_new_test_keeps_every_catch(trees):
     assert report["reason"] is None and report["caught_before"] and report["lost"] == []
 
 
-def test_endless_fault_is_caught_and_the_source_restored(trees):
+def test_unreported_timeout_cannot_establish_a_catch_or_loss(trees):
     report = guard(trees, "def test_spin():\n    assert True\n", target="tests/test_spin.py")
-    assert report["tried"] == 1 and report["caught_before"] == report["lost"] == ["pkg/spin.py:3:14 1 -> 2"]
+    assert report["tried"] == 1 and report["caught_before"] == report["lost"] == []
+    assert report["reason"]
     assert all((tree / "pkg/spin.py").read_text() == SPIN for tree in trees[:2])
+
+
+@pytest.mark.parametrize("side", ["original", "edited"])
+@pytest.mark.parametrize("outcomes", [None, {"::collection": "error"}, {"tests.test_label::test_label": "skipped"}])
+def test_inconclusive_fault_replay_neither_earns_speed_nor_loses_coverage(trees, monkeypatch, side, outcomes):
+    target = "tests/test_label.py"
+    measure = guards.measure
+
+    def replay_fault(command, env, tree, paths, xml, timeout):
+        if tree.name == side and xml.name == "fault.xml":
+            return (outcomes, {}, 0.1) if outcomes is not None else None
+        return measure(command, env, tree, paths, xml, timeout)
+
+    monkeypatch.setattr(guards, "measure", replay_fault)
+    report = guard(trees, FILES[target], target=target)
+    assert bool(report["caught_before"]) == (side == "edited")
+    assert report["lost"] == [] and report["reason"]
+
+
+def test_unfinished_ordinary_edited_run_is_not_a_lost_catch(trees, monkeypatch):
+    target = "tests/test_label.py"
+    measure = guards.measure
+
+    def replay_except_edited(command, env, tree, paths, xml, timeout):
+        if xml.name == "edited-1.xml":
+            return None
+        return measure(command, env, tree, paths, xml, timeout)
+
+    monkeypatch.setattr(guards, "measure", replay_except_edited)
+    report = guard(trees, FILES[target], target=target)
+    assert report["caught_before"] and not report["lost"] and report["reason"]
+
+
+def test_a_confirmed_loss_survives_another_inconclusive_fault(trees, monkeypatch):
+    target = "tests/test_label.py"
+    measure = guards.measure
+
+    def replay_fault(command, env, tree, paths, xml, timeout):
+        if tree.name == "edited" and xml.name == "fault.xml" and "is not True" in (tree / "pkg/extra.py").read_text():
+            return None
+        return measure(command, env, tree, paths, xml, timeout)
+
+    monkeypatch.setattr(guards, "measure", replay_fault)
+    report = guard(trees, "def test_label():\n    assert True\n", target=target)
+    assert len(report["caught_before"]) == 2 and len(report["lost"]) == 1
+    assert "True -> False" in report["lost"][0] and report["reason"] is None
 
 
 def test_target_without_source_calls_has_no_guard(trees):
     report = guard(trees, FILES["tests/test_plain.py"], target="tests/test_plain.py")
     assert report["reason"] == "no source function executed" and report["tried"] == 0
+
+
+def test_budget_expiring_after_a_confirmed_loss_keeps_the_loss(trees, monkeypatch):
+    measure = guards.measure
+    monotonic = guards.time.monotonic
+    elapsed = 0
+
+    def finish_first_fault(command, env, tree, paths, xml, timeout):
+        nonlocal elapsed
+        result = measure(command, env, tree, paths, xml, timeout)
+        if tree.name == "edited" and xml.name == "fault.xml":
+            elapsed = 10000
+        return result
+
+    monkeypatch.setattr(guards, "time", SimpleNamespace(monotonic=lambda: monotonic() + elapsed))
+    monkeypatch.setattr(guards, "measure", finish_first_fault)
+    report = guard(trees, "def test_label():\n    assert True\n", target="tests/test_label.py")
+    assert len(report["caught_before"]) == 2 and len(report["lost"]) == 1 and report["reason"] is None
 
 
 def test_cache_runs_the_original_side_once(trees, monkeypatch, tmp_path):
