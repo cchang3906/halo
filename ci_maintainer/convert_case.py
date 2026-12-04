@@ -202,11 +202,16 @@ def build(case, out, cutoff, version, source_dir, extra):
     return str(python), mode
 
 
-def rebuild(folder, env, version):
-    spec = json.loads((folder / 'task.json').read_text(encoding='utf-8'))
+def locked_python(lock, env, version):
     sh('uv', 'venv', '--python', version, env)
     python = env / 'bin' / 'python'
-    sh('uv', 'pip', 'install', '--python', python, '--no-deps', '-r', folder / 'lock.txt')
+    sh('uv', 'pip', 'install', '--python', python, '--no-deps', '-r', lock)
+    return python
+
+
+def rebuild(folder, env, version):
+    spec = json.loads((folder / 'task.json').read_text(encoding='utf-8'))
+    python = locked_python(folder / 'lock.txt', env, version)
     problem = install(python, folder / 'B', spec.get('source_dir', '')) if spec.get('install') else None
     if problem:
         raise RuntimeError(problem)

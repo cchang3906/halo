@@ -224,7 +224,7 @@ def suite_catches(fixed, hidden):
     return sorted(changed)
 
 
-def replay(python, tree, proof, label, scope, spec, timeout, offline_command):
+def replay(python, tree, proof, label, scope, spec, timeout, offline_command, overlay=None):
     env = {'PATH': os.defpath, 'LANG': 'C.UTF-8',
            'PYTHONHASHSEED': '0', 'PYTHONNOUSERSITE': '1', **cc.ENV, **spec['env']}
     if spec['source_dir']:
@@ -238,6 +238,13 @@ def replay(python, tree, proof, label, scope, spec, timeout, offline_command):
         env['HOME'] = str(root / 'home')
         checkout = root / 'checkout'
         shutil.copytree(tree, checkout, symlinks=True)
+        for name, content in (overlay or {}).items():
+            path = checkout / name
+            if content is None:
+                path.unlink()
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content, encoding='utf-8')
         pytest, env = rs.pytest_launch(python, checkout, env)
         command = [str(pytest), *cc.PYTEST_OPTIONS, '--tb=short', '-o', 'junit_family=xunit1', *scope, f'--junitxml={xml}']
         tick = time.monotonic()
@@ -290,21 +297,25 @@ def build_case(row, config, out):
         scope, version = config['scope'], config['python']
         python, _ = cc.build({'pins': config.get('requirements', ['pytest']), 'patch': diff}, work,
                              row['mergedAt'], version, spec['source_dir'], [])
-        if spec['install'] and (error := cc.install(python, b, spec['source_dir'])):
-            raise RuntimeError(error)
+        hidden_python = python
+        if spec['install']:
+            hidden_python = cc.locked_python(work / 'lock.txt', work / 'historical-env', version)
+            for interpreter, checkout in ((python, b), (hidden_python, p)):
+                if error := cc.install(interpreter, checkout, spec['source_dir']):
+                    raise RuntimeError(f'{checkout.name} package installation failed: {error}')
 
         offline = maintainer.UnprivilegedSandbox()._wrap_command
-        def run(tree, name, interpreter=python):
-            return replay(interpreter, tree, proof, name, scope, spec, timeout, offline)
+        def run(tree, name, interpreter=python, overlay=None):
+            return replay(interpreter, tree, proof, name, scope, spec, timeout, offline, overlay)
 
         b_status, fixed = run(b, 'fixed-1')
         if b_status['code'] != 0:
             raise ValueError('accepted checkout pytest failed')
-        p_status, hidden = run(p, 'hidden-1')
+        p_status, hidden = run(p, 'hidden-1', hidden_python)
         witnesses = suite_catches(fixed, hidden)
         if p_status['code'] != 1:
             raise ValueError('historical checkout pytest did not return a test failure')
-        if run(b, 'fixed-2')[1] != fixed or run(p, 'hidden-2')[1] != hidden:
+        if run(b, 'fixed-2')[1] != fixed or run(p, 'hidden-2', hidden_python)[1] != hidden:
             raise ValueError('test results changed between offline replays')
         tests = {}
         for testcase in ET.parse(proof / 'fixed-1.xml').iter('testcase'):
@@ -335,13 +346,14 @@ def build_case(row, config, out):
         portable = task / 'env'
         cc.rebuild(task, portable, version)
         interpreter = portable / 'bin' / 'python'
-        if run(task / 'B', 'portable-fixed', interpreter)[1] != fixed or run(p, 'portable-hidden', interpreter)[1] != hidden:
+        future = json.loads(row_data['answer'])
+        if (run(task / 'B', 'portable-fixed', interpreter)[1] != fixed
+                or run(task / 'B', 'portable-hidden', interpreter, future[0]['files'])[1] != hidden):
             raise ValueError('rebuilt environment did not reproduce archived pytest outcomes')
         environment = maintainer.MaintainerEnvironment(tasks_root=str(task.parent), max_turns=30, code_timeout=timeout,
                                             run_timeout=timeout, sandbox_backend='local',
                                             sandbox_options={'memory_limit_mb': 0})
         try:
-            future = json.loads(row_data['answer'])
             no_edit = environment.grade_saved(task_id, {}, future)
             redundant = environment.grade_saved(task_id, {'test_ci_refrain_probe.py': 'def test_visible_suite_probe():\n    assert True\n'},
                                                 future)

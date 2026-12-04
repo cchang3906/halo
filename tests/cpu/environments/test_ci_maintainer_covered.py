@@ -2,6 +2,7 @@ import importlib
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -68,6 +69,72 @@ def test_hidden_replay_requires_stable_existing_assertion(covered):
         covered.suite_catches(fixed, {"tests.test_value::test_public": "failed"})
     with pytest.raises(ValueError, match="assertion"):
         covered.suite_catches(fixed, hidden | {"tests.test_value::test_public": "error"})
+
+
+@pytest.mark.cpu
+def test_build_replays_each_installed_checkout_with_its_own_package(covered, tmp_path, monkeypatch):
+    row = covered.source_candidate(candidate("example/built", 10, ["example/value.py"]))
+    fixed_python = tmp_path / "fixed-python"
+    historical_python = tmp_path / "historical-python"
+    interpreters = {"B": fixed_python, "P": historical_python}
+
+    def prepare(row, work, **options):
+        for role in interpreters:
+            (work / role).mkdir()
+            (work / role / "LICENSE").write_text("MIT", encoding="utf-8")
+        return ["example/value.py"], "diff", work / "repo.git"
+
+    def build(case, work, *args):
+        (work / "lock.txt").write_text("pytest==8.3.5\n", encoding="utf-8")
+        return fixed_python, "pins"
+
+    def locked(lock, env, version):
+        assert lock.read_text(encoding="utf-8") == "pytest==8.3.5\n"
+        return historical_python
+
+    def install(python, checkout, source_dir):
+        assert python == interpreters[checkout.name]
+        (checkout / "_version.py").write_text(checkout.name, encoding="utf-8")
+
+    def replay(python, checkout, *args):
+        assert python == interpreters[checkout.name]
+        assert (checkout / "_version.py").read_text(encoding="utf-8") == checkout.name
+        return {"code": 0}, {"example::test_same": "passed"}
+
+    sandbox = SimpleNamespace(UnprivilegedSandbox=lambda: SimpleNamespace(_wrap_command=None))
+    monkeypatch.setitem(sys.modules, "ci_maintainer.environment", sandbox)
+    monkeypatch.setattr(covered, "prepare_checkouts", prepare)
+    monkeypatch.setattr(covered.cc, "build", build)
+    monkeypatch.setattr(covered.cc, "locked_python", locked, raising=False)
+    monkeypatch.setattr(covered.cc, "install", install)
+    monkeypatch.setattr(covered, "replay", replay)
+    config = dict(python="3.11", package="example", source_dir="", install=True, scope=["tests"])
+    with pytest.raises(ValueError, match="historical checkout does not produce"):
+        covered.build_case(row, config, tmp_path / "proof")
+
+
+@pytest.mark.cpu
+def test_portable_replay_uses_only_packed_changes_on_built_tree(covered, tmp_path, monkeypatch):
+    tree = tmp_path / "B"
+    tree.mkdir()
+    (tree / "_version.py").write_text("generated", encoding="utf-8")
+    (tree / "module.py").write_text("fixed", encoding="utf-8")
+    (tree / "fixed_only.py").touch()
+    files = {"module.py": "old", "old/package.py": "historical", "fixed_only.py": None}
+
+    def inspect(command, *, cwd, **options):
+        assert (cwd / "_version.py").read_text(encoding="utf-8") == "generated"
+        assert (cwd / "module.py").read_text(encoding="utf-8") == "old"
+        assert (cwd / "old/package.py").read_text(encoding="utf-8") == "historical"
+        assert not (cwd / "fixed_only.py").exists()
+        Path(command[-1].removeprefix("--junitxml=")).write_text("<testsuite/>", encoding="utf-8")
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(covered.subprocess, "run", inspect)
+    covered.replay(sys.executable, tree, tmp_path, "portable-hidden", [], {"env": {}, "source_dir": ""},
+                   10, lambda cmd, cwd: cmd, files)
+    assert (tree / "fixed_only.py").exists()
+    assert (tree / "module.py").read_text(encoding="utf-8") == "fixed"
 
 
 @pytest.mark.cpu
