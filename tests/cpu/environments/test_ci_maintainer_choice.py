@@ -206,14 +206,15 @@ def test_unscored_sessions_are_left_out():
         assert widened[part]["paid"] == found[part]["paid"]
         assert widened[part]["edit_rate"] == found[part]["edit_rate"]
         assert widened[part]["reference"] == found[part]["reference"]
-    assert widened["speed"] == found["speed"]
+    assert widened["speed"] == dict(found["speed"], sessions=14, share=pytest.approx(1 / 14))
     assert widened["all"]["table"]["covered"]["unscored"]["count"] == 2
 
 
 def test_speed_block_counts_faster_sessions_lost_guards_and_kept_seconds():
-    assert choice.report(SESSIONS, LABELS)["speed"] == {"faster": 1, "lost_guard": 1, "seconds_saved": 6.0}
+    assert choice.report(SESSIONS, LABELS)["speed"] == {
+        "faster": 1, "sessions": 10, "positive": 1, "share": 0.1, "lost_guard": 1, "seconds_saved": 6.0}
     assert choice.report(sessions(("t1", CATCH), ("t3", NOTHING)), LABELS)["speed"] == {
-        "faster": 0, "lost_guard": 0, "seconds_saved": 0}
+        "faster": 0, "sessions": 2, "positive": 0, "share": 0, "lost_guard": 0, "seconds_saved": 0}
 
 
 @pytest.mark.parametrize("flags", [
@@ -239,7 +240,8 @@ def test_verified_seconds_use_only_paid_targets_and_the_grader_boundaries():
     grade = dict(FASTER, guards=guards)
     found = choice.report(sessions(("t3", grade), ("t3", dict(grade, speed=0)),
                                    ("t3", dict(grade, guards=guards[1:]))), LABELS)
-    assert found["speed"] == {"faster": 1, "lost_guard": 0, "seconds_saved": 2}
+    assert found["speed"] == {
+        "faster": 1, "sessions": 3, "positive": 2, "share": pytest.approx(2 / 3), "lost_guard": 0, "seconds_saved": 2}
     assert found["all"]["paid"]["covered"] == pytest.approx(1 / 3)
 
 
@@ -250,7 +252,7 @@ def test_outcomes_show_attempts_per_pr_and_separate_original_ci_health():
     result = choice.report(runs, labels)
     assert result["per_pr"]["t1"] == {
         "repo": "a/one", "held_out": True, "green": False, "scored": 2, "unscored": 1,
-        "clean_catches": 1, "verified_speedups": 0, "seconds_saved": 0, "no_edit": 0,
+        "clean_catches": 1, "verified_speedups": 0, "seconds_saved": 0, "speed_positive_share": 0, "no_edit": 0,
         "edits_without_measured_gain": 1, "unsafe_or_incomplete": 0,
     }
     assert result["per_pr"]["t4"]["unsafe_or_incomplete"] == 1
@@ -321,7 +323,7 @@ def test_main_prints_tables_and_writes_the_report(tmp_path, monkeypatch, capsys)
     assert "paid share: coverage 0.333  strengthen 0.5  covered 0.75  mean 0.528" in printed
     assert "never edit: coverage 0.0  strengthen 0.0  covered 1.0  mean 0.333" in printed
     assert "edit rate: coverage+strengthen 0.8  covered 0.5  gap 0.3" in printed
-    assert "speed: faster 1  lost_guard 1  seconds_saved 6.0" in printed
+    assert "speed: faster 1  sessions 10  positive 1  share 0.1  lost_guard 1  seconds_saved 6.0" in printed
     assert "baseline ever_paid: coverage 0.333  strengthen -  covered -  mean 0.333" in printed
 
 

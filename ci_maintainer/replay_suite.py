@@ -284,9 +284,19 @@ if __name__ == '__main__':
         if sys.argv[0] != '-' or not sys.flags.isolated:
             sys.exit('Workspace restoration runs only through the isolated sandbox input.')
         base = Path(sys.argv[2]).resolve(strict=True)
-        restored = [p for p in restore_workspace(base, Path.cwd(), sys.argv[3])
+        paths = restore_workspace(base, Path.cwd(), sys.argv[3])
+        restored = [p for p in paths
                     if not p.startswith('.') or (base / p.split('/')[0]).exists()]
-        sys.stdout.write(json.dumps(restored[:8] + ([f'({len(restored) - 8} more)'] if len(restored) > 8 else [])) + '\n')
+        notices = restored[:8] + ([f'({len(restored) - 8} more)'] if len(restored) > 8 else [])
+        if '--write-audit' in sys.argv[4:]:
+            refused = any(not writable_test(p) and (
+                (base / p).exists() or not ({'__pycache__', '.pytest_cache'} & set(Path(p).parts)
+                                            or Path(p).name == '.coverage' or Path(p).name.startswith('.coverage.')))
+                          for p in paths)
+            response = {'notices': notices, 'refused_outside_write': refused}
+        else:
+            response = notices
+        sys.stdout.write(json.dumps(response) + '\n')
         sys.exit(0)
     case = Path(sys.argv[1])
     main(case / 'B', case / 'P', sys.argv[2], Path(sys.argv[3]), sys.argv[4], sys.argv[5:])

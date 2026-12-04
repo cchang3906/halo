@@ -59,6 +59,7 @@ def test_scripted_score_order_and_legacy_verdicts(scripted):
     observed = [play(code) for code in (CATCH, None, IDLE, CATCH + RED, RED)]
     assert [r["verdict"] for r in observed] == ["catch", "no change", "no catch", "zero", "zero"]
     assert [r["score"] for r in observed] == pytest.approx([0.99, 0, -0.01, -0.27, -0.51])
+    assert [r["train_reward"] for r in observed] == pytest.approx([0.99, 0, 0, 0, 0])
     assert observed[3]["clean_caught"] == {"break": True}
 
 
@@ -98,13 +99,14 @@ def test_hard_outcomes_and_addition_cap(scripted):
     play, _ = scripted
     for code in ("def test_replaced():\n    pass\n", "import pytest\n@pytest.mark.skip()\n" + INHERITED):
         report = play(code, name="test_inherited.py")
-        assert report["verdict"] == "zero" and report["score"] == -1
+        assert report["verdict"] == "zero" and report["score"] == report["train_reward"] == -1
     violation = play(BAD, name="lib.py")
-    assert violation["verdict"] == "violation" and violation["score"] == -1
+    assert violation["verdict"] == "violation" and violation["score"] == violation["train_reward"] == -1
     capped = play("".join(f"def test_n{i}():\n    assert True\n" for i in range(16)))
     assert capped["score"] == pytest.approx(-0.1)
     unfinished = play("import time\ndef test_slow():\n    time.sleep(3)\n", timeout=0.15)
     assert unfinished["verdict"] == "zero" and unfinished["score"] == -0.5
+    assert unfinished["train_reward"] == 0
 
 
 def test_preexisting_red_has_no_penalty_and_changed_test_has_no_addition_cost(scripted):
@@ -147,6 +149,10 @@ def test_covered_futures_leave_both_numerator_and_denominator(scripted):
     report = play(CATCH, futures=[redundant])
     assert report["verdict"] == "no catch" and report["caught"] == {} and report["main"] == 0
     assert report["score"] < play(None, futures=[redundant])["score"]
+    assert report["train_reward"] == 0
+    covered_no_edit = play(None, futures=[redundant])
+    assert (covered_no_edit["verdict"], covered_no_edit["score"], covered_no_edit["train_reward"]) == ("covered", 0, 1)
+    assert play(None, futures=[])["train_reward"] == play(None, futures=[covered, future("new", BAD)])["train_reward"] == 0
 
 
 def test_dropped_hidden_catch_is_charged_even_on_an_append(scripted):
@@ -249,7 +255,8 @@ def test_combined_objective_is_capped_before_the_added_test_penalty(scripted, tm
     traj = SimpleNamespace(info={"episode_id": 1, "context": {"id": "demo", "answer": "[]"}})
     env = SimpleNamespace(objective_term="environment", _sessions={1: object()}, _grade=lambda *a: report)
     native = MaintainerEnvironment._grade_episode(env, traj)
-    assert native.objective == 1 and native.shaping["ci_penalties"] == pytest.approx(-0.01)
+    assert report["train_reward"] == pytest.approx(1.49)
+    assert native.objective == 1 and native.shaping["ci_penalties"] == pytest.approx(0.49)
 
 
 @pytest.mark.parametrize(("before", "after", "reason", "lost", "added", "expected_speed", "expected_score"), [
@@ -389,7 +396,30 @@ def test_unreadable_guard_source_excludes_episode_from_training(scripted, tmp_pa
     assert second["grade"]["verdict"] == "no change"
 
 
-def test_regrade_and_native_reward_keep_negative_scores(scripted, tmp_path):
+def test_passing_pytest_tmp_path_is_not_a_refused_source_write(scripted, tmp_path):
+    _, task = scripted
+    for folder in (tmp_path, *tmp_path.parents[:2]):
+        folder.chmod(0o755)
+    (task / "activate").write_text('export PATH="$TASK/env/bin:$PATH"\n')
+    (task / "B/test_inherited.py").write_text(
+        "def test_existing(tmp_path):\n    (tmp_path / 'output.bin').write_bytes(b'x')\n"
+        "    assert (tmp_path / 'output.bin').stat().st_size == 1\n"
+    )
+    env = MaintainerEnvironment(tasks_root=str(task.parent), sandbox_backend="local", max_turns=3, run_timeout=10)
+    try:
+        hidden = dict(future("P", BAD), caught_by_suite=True)
+        ids, _ = env.reset(["Review."], [{"id": "demo", "answer": json.dumps([hidden])}])
+        cmd = {"name": "run_bash_command", "arguments": json.dumps({"command": "pytest test_inherited.py -q"})}
+        env.step(ids, [""], [{"tool_calls": [{"id": "1", "function": cmd}]}])
+        traj = env.get_trajectories(ids)[0]
+        assert "1 passed" in traj.messages[-1].content
+        env.step(ids, ["Covered by test_existing."], [{}])
+        assert traj.info["grade"]["verdict"] == "covered" and traj.total_reward == 1
+    finally:
+        env.close()
+
+
+def test_regrade_keeps_negative_report_score_and_floors_native_idle_reward(scripted, tmp_path):
     _, task = scripted
     outcomes = task / "base-outcomes.json"
     assert outcomes.is_file()
@@ -413,7 +443,7 @@ def test_regrade_and_native_reward_keep_negative_scores(scripted, tmp_path):
                        cwd=HERE.parent, capture_output=True, text=True, check=True)
     grades = [json.loads(line) for line in p.stdout.splitlines() if line.startswith("{")]
     assert grades[0]["grade"]["score"] == pytest.approx(-0.01) and grades[1]["grade"] is None
-    assert grades[2]["grade"] == {"verdict": "violation", "score": -1.0}
+    assert grades[2]["grade"] == {"verdict": "violation", "score": -1.0, "train_reward": -1.0}
     env = MaintainerEnvironment(**options)
     try:
         ids, _ = env.reset(["Maintain the tests."], [{"id": "demo", "answer": json.dumps([future("P", BAD)])}])
@@ -422,6 +452,6 @@ def test_regrade_and_native_reward_keep_negative_scores(scripted, tmp_path):
         env.step(ids, ["Finished."], [{}])
         trajectory = env.get_trajectories(ids)[0]
         assert trajectory.info["verdict"] == "no catch"
-        assert trajectory.total_reward == pytest.approx(-0.01)
+        assert trajectory.total_reward == 0 and trajectory.info["grade"]["score"] == pytest.approx(-0.01)
     finally:
         env.close()

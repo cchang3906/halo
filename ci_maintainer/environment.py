@@ -5,13 +5,16 @@ import json
 import os
 import pwd
 import shlex
+import shutil
 import signal
 import tempfile
 import time
 from contextlib import ExitStack
 from pathlib import Path
 
-from ci_maintainer.grader import GUARD_BUDGET
+from ci_maintainer.grader import GUARD_BUDGET, VIOLATION_SCORE, unchanged_grade
+from ci_maintainer.network import OFFLINE_ENV, NetworkTrace
+from ci_maintainer.replay_suite import writable_test
 from halo.environments.episodes.episode_keys import ANSWER_KEY, CONTEXT_KEY, SANDBOX_FAULT_KEY, SOLVE_RATE_KEY
 from halo.environments.episodes.episode_scoring import EpisodeGrade
 from halo.environments.episodes.messages import Message, StepOutcome
@@ -30,7 +33,7 @@ HERE = Path(__file__).resolve().parent
 GRADER = (HERE / 'grader.py').read_text(encoding='utf-8')
 REPLAY = (HERE / 'replay_suite.py').read_text(encoding='utf-8')
 GUARDS = (HERE / 'guards.py').read_text(encoding='utf-8')
-MISSES = ('violation', 'no change', 'zero', 'false alarm', 'no catch')
+OUTCOMES = ('catch', 'covered', 'violation', 'no change', 'zero', 'false alarm', 'no catch')
 CPU_SECONDS_PER_SECOND = 4
 SYSTEM_PROMPT = '''You maintain the tests for a Python repository. Your review starts after a push or pull request passes its CI checks.
 
@@ -112,6 +115,7 @@ class MaintainerSession(LocalSession):
         super().__init__(workspace, executor)
         self.lease = lease
         self.resources = resources
+        self.network_trace = executor.network_trace
 
     def stop_processes(self):
         uid = self.workspace.owner.uid
@@ -150,10 +154,20 @@ def page(content, start_line=1, end_line=None):
 
 
 class UnprivilegedSandbox(LocalSubprocessSandbox):
+    def __init__(self, *, network='isolated', **kwargs):
+        super().__init__(**kwargs)
+        self.network = network
+        self.network_trace = None
+        self.strace = shutil.which('strace') if network == 'monitored' else None
+        if network == 'monitored' and (os.geteuid() != 0 or self.strace is None):
+            raise ValueError('monitored CI maintainer training needs root and strace')
+
     def open_session(self):
         if os.geteuid() != 0:
             return super().open_session()
         executor = copy.copy(self)
+        if self.network == 'monitored':
+            executor.network_trace = NetworkTrace()
         with ExitStack() as resources:
             executor.program_owner, lease = lease_uid()
             resources.enter_context(lease)
@@ -178,8 +192,38 @@ class UnprivilegedSandbox(LocalSubprocessSandbox):
             uid = self.program_owner.uid
             drop.extend([f'--reuid={uid}', f'--regid={uid}', '--clear-groups', '/usr/bin/env',
                          f'LOGNAME=ci-{uid}', f'USER=ci-{uid}', f'GIT_CONFIG_SYSTEM={self.git_config}'])
+        if self.network == 'monitored':
+            return [*drop, *argv]
         return [*namespace, '--', '/bin/sh', '-c', '/usr/sbin/ip link set dev lo up && exec "$@"', 'ci-loopback',
                 *drop, *argv]
+
+    @staticmethod
+    def _child_env(workdir):
+        return {**LocalSubprocessSandbox._child_env(workdir), **OFFLINE_ENV}
+
+    def _run_in_new_session(self, argv, **kwargs):
+        trace = self.network_trace
+        if trace is None:
+            return super()._run_in_new_session(argv, **kwargs)
+        if trace.missing:
+            raise SandboxInfraError('the session has an incomplete network trace')
+        with tempfile.TemporaryDirectory(prefix='halo-ci-network-', dir='/tmp') as directory:
+            path = Path(directory) / 'trace'
+            tracer_ok = False
+            try:
+                path.touch(mode=0o600)
+                result = super()._run_in_new_session(trace.wrap(self.strace, path, argv), **kwargs)
+                _, stderr, returncode, timed_out = result
+                tracer_ok = not timed_out and returncode >= 0 and not any(
+                    line.startswith('strace:') for line in stderr.splitlines()
+                )
+            except OSError as error:
+                raise SandboxInfraError('the network tracer could not be launched') from error
+            finally:
+                trace.record(path, tracer_ok)
+        if trace.missing:
+            raise SandboxInfraError('the session did not produce a complete network trace')
+        return result
 
 
 class MaintainerEnvironment(SweEnvironment):
@@ -188,13 +232,30 @@ class MaintainerEnvironment(SweEnvironment):
     DEFAULT_TOOL_SUCCESS_REWARD = 0.0
     DEFAULT_TOOL_ERROR_PENALTY = 0.0
 
-    def __init__(self, tasks_root='/tasks', code_timeout=180.0, run_timeout=600.0, system_prompt=None, **kwargs):
+    def __init__(self, tasks_root='/tasks', code_timeout=180.0, run_timeout=600.0, system_prompt=None,
+                 network='isolated', **kwargs):
+        if network not in ('isolated', 'monitored'):
+            raise ValueError("CI maintainer network must be 'isolated' or 'monitored'")
+        if network == 'monitored' and kwargs.get('sandbox') is None:
+            backend = kwargs.get('sandbox_backend') or os.environ.get('HALO_SANDBOX_BACKEND') or 'local'
+            if backend.lower() != 'local':
+                raise ValueError('monitored CI maintainer training requires the local sandbox')
+        self.network = network
         turns = kwargs.get('max_turns') or self.DEFAULT_MAX_TURNS
+        prompt = SYSTEM_PROMPT
+        if network == 'monitored':
+            prompt = prompt.replace('Network access is disabled.',
+                                    'Use loopback networking only. Non-loopback network attempts are logged and penalized.')
         super().__init__(code_timeout=code_timeout,
-                         system_prompt=system_prompt or SYSTEM_PROMPT.format(max_turns=turns, timeout=round(code_timeout)), **kwargs)
+                         system_prompt=system_prompt or prompt.format(max_turns=turns, timeout=round(code_timeout)), **kwargs)
         self.tasks_root, self.code_timeout, self.run_timeout = tasks_root, code_timeout, run_timeout
         if type(self.sandbox) is LocalSubprocessSandbox:
-            self.sandbox = UnprivilegedSandbox(**kwargs.get('sandbox_options') or {})
+            self.sandbox = UnprivilegedSandbox(network=network, **(kwargs.get('sandbox_options') or {}))
+        elif network == 'monitored' and not (
+                isinstance(self.sandbox, UnprivilegedSandbox) and self.sandbox.network == network):
+            raise ValueError('monitored CI maintainer training requires the local sandbox')
+        elif isinstance(self.sandbox, UnprivilegedSandbox) and self.sandbox.network != network:
+            raise ValueError('the sandbox network mode must match the CI maintainer network mode')
         elif not isinstance(self.sandbox, UnprivilegedSandbox) and not (
                 isinstance(self.sandbox, (BubblewrapSandbox, ModalSandbox)) and self.sandbox.isolated):
             raise ValueError('CI maintainer requires a sandbox with enforced network isolation')
@@ -269,6 +330,8 @@ class MaintainerEnvironment(SweEnvironment):
         if not result.ok:
             raise SandboxInfraError(f'The file tool could not finish: {reply}')
         if reply != 'OK':
+            if not writable_test(path):
+                trajectory.info['refused_outside_write'] = True
             raise ToolCallRefused(reply)
         return session
 
@@ -279,17 +342,22 @@ class MaintainerEnvironment(SweEnvironment):
         session = self._session_for(trajectory)
         limit = round(self.code_timeout)
         script = (f'TASK={shlex.quote(task)}; . "$TASK/activate"\n'
+                  'scratch=$(/usr/bin/mktemp -d /tmp/halo-ci-pytest.XXXXXXXX) || exit 1\n'
+                  'trap \'/bin/rm -rf -- "$scratch"\' EXIT\n'
+                  'export PYTEST_DEBUG_TEMPROOT="$scratch"\n'
                   'export TZ=UTC PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$PWD"\n'
                   f'timeout -k 5 {limit} bash -c {shlex.quote(command)}\n'
                   f'status=$?; [ $status -eq 124 ] && echo "stopped: the command ran longer than {limit} seconds" >&2; exit $status')
         try:
             output = run_code_via_sandbox(script, session, timeout=self.code_timeout * CPU_SECONDS_PER_SECOND, language='bash')
         finally:
-            notices = self._restore(session, task, task_id)
+            notices, refused = self._restore(session, task, task_id)
+            if refused:
+                trajectory.info['refused_outside_write'] = True
         return f'Workspace changes undone: {", ".join(map(repr, notices))}\n{output}' if notices else output
 
     def _restore(self, session, task, task_id):
-        restore = shlex.join([f'{task}/env/bin/python', '-I', '-S', '-', '--restore-workspace', f'{task}/B', task_id])
+        restore = shlex.join([f'{task}/env/bin/python', '-I', '-S', '-', '--restore-workspace', f'{task}/B', task_id, '--write-audit'])
         result = session.run(f'exec {restore}', stdin=REPLAY, language='bash', timeout=self.code_timeout)
         if result.agent_fault or result.stderr.startswith('working directory tampered:'):
             raise SandboxAgentFault(result.agent_fault or result.stderr[:300])
@@ -297,12 +365,15 @@ class MaintainerEnvironment(SweEnvironment):
             reason = 'timed out' if result.timed_out else result.error or result.stderr[-300:] or f'exit {result.returncode}'
             raise SandboxInfraError(f'Could not restore the test workspace: {reason}')
         try:
-            notices = json.loads(result.stdout)
+            audit = json.loads(result.stdout)
         except ValueError as error:
             raise SandboxInfraError('Workspace restoration returned no valid report.') from error
+        if not isinstance(audit, dict) or not isinstance(audit.get('refused_outside_write'), bool):
+            raise SandboxInfraError('Workspace restoration returned no write audit.')
+        notices = audit.get('notices')
         if not isinstance(notices, list) or not all(isinstance(path, str) for path in notices):
             raise SandboxInfraError('Workspace restoration returned an invalid path list.')
-        return notices
+        return notices, audit['refused_outside_write']
 
     def _finalize_text_response(self, trajectory, action, *, last_turn):
         info = trajectory.info
@@ -334,30 +405,56 @@ class MaintainerEnvironment(SweEnvironment):
         return super()._finalize_text_response(trajectory, action, last_turn=last_turn)
 
     def _grade_episode(self, trajectory, context=None):
-        if self.objective_term is None or SANDBOX_FAULT_KEY in trajectory.info:
+        monitored = getattr(self, 'network', 'isolated') == 'monitored'
+        info = trajectory.info
+        if self.objective_term is None or (SANDBOX_FAULT_KEY in info and not monitored):
             return EpisodeGrade(0.0)
-        session = self._sessions.get(trajectory.info['episode_id'])
-        if session is None:
-            trajectory.info.update(verdict='no change', grade={'verdict': 'no change', 'score': 0.0, 'main': 0.0, 'speed': 0.0, 'guards': []})
-            return EpisodeGrade(0.0)
-        row = trajectory.info[CONTEXT_KEY]
+        row = info[CONTEXT_KEY]
+        futures = json.loads(row[ANSWER_KEY])
+        session = self._sessions.get(info['episode_id'])
         try:
-            report = self._grade(session, row['id'], json.loads(row[ANSWER_KEY]), trajectory.info)
+            if SANDBOX_FAULT_KEY in info:
+                raise SandboxInfraError('session stopped after a sandbox fault')
+            if session is None and monitored:
+                session = self._session_for(trajectory)
+            report = (unchanged_grade(futures) if session is None
+                      else self._grade(session, row['id'], futures, info))
         except SandboxInfraError as broke:
-            return self._invalid_grade(trajectory, str(broke))
-        trajectory.info.update(verdict=report['verdict'], grade=report)
+            if not monitored:
+                return self._invalid_grade(trajectory, str(broke))
+            report = self._network_grade(session, {})
+            info['grade'] = report
+            if not report['network_use']:
+                return self._invalid_grade(trajectory, str(broke))
+        info['grade'] = report
+        if report.get('network_trace_missing') and not report.get('network_use'):
+            return self._invalid_grade(trajectory, 'missing network trace')
+        info['verdict'] = report['verdict']
         objective = report.get('objective', 0.0)
-        return EpisodeGrade(objective, {'ci_penalties': report['score'] - objective})
+        return EpisodeGrade(objective, {'ci_penalties': report['train_reward'] - objective})
 
     def _grade(self, session, task_id, futures, info):
         if isinstance(session, MaintainerSession):
             session.stop_processes()
-        spec = {'task_dir': self._folder(task_id), 'futures': futures, 'run_timeout': self.run_timeout}
+        spec = {'task_dir': self._folder(task_id), 'futures': futures, 'run_timeout': self.run_timeout,
+                'refused_outside_write': bool(info.get('refused_outside_write'))}
         report = self._run_grader(session, dict(spec, snapshot=True), self.code_timeout)
         if 'verdict' not in report:
             info['tests'] = report['files']
             runs = 5 + 2 * len(futures) + sum(bool(f['reproduces']) for f in futures)
             report = self._run_grader(session, spec, self.run_timeout * 2 * runs + GUARD_BUDGET * len(report['tests']) + 60)
+        return self._network_grade(session, report)
+
+    def _network_grade(self, session, report):
+        if self.network == 'isolated':
+            return report
+        trace = session.network_trace if isinstance(session, MaintainerSession) else None
+        network_use = sorted(trace.destinations) if trace else []
+        report = dict(report, network_use=network_use, network_trace_missing=(
+            trace is None or trace.missing or not trace.commands
+        ))
+        if network_use:
+            report.update(verdict='violation', score=VIOLATION_SCORE, train_reward=VIOLATION_SCORE)
         return report
 
     def _run_grader(self, session, spec, timeout):
@@ -371,21 +468,23 @@ class MaintainerEnvironment(SweEnvironment):
         except (IndexError, ValueError) as broke:
             raise SandboxInfraError(f'the grader gave no report: {result.stdout[-300:] or result.stderr[-300:]}') from broke
 
-    def grade_saved(self, task_id, tests, futures):
+    def grade_saved(self, task_id, tests, futures, *, refused_outside_write=False):
         session = self._open_workspace(task_id)
         try:
             for path, content in tests.items():
                 session.write_file(path, content)
-            return self._grade(session, task_id, futures, {})
+            return self._grade(session, task_id, futures, {'refused_outside_write': refused_outside_write})
         finally:
             session.close()
 
     def rollout_metrics(self, trajectory):
         metrics = super().rollout_metrics(trajectory)
-        verdict = trajectory.info.get('verdict')
-        if verdict is not None:
-            metrics[SOLVE_RATE_KEY] = float(verdict == 'catch')
-            metrics.update({f'outcome/{name.replace(" ", "_")}': float(verdict == name) for name in MISSES})
+        grade = trajectory.info.get('grade')
+        if grade is not None and 'train_reward' in grade and not trajectory.info.get('episode_invalid'):
+            metrics[SOLVE_RATE_KEY] = float(grade['train_reward'] > 0)
+            metrics.update({f'outcome/{name.replace(" ", "_")}': float(grade['verdict'] == name) for name in OUTCOMES})
+            metrics.update({'outcome/network_use': float(bool(grade.get('network_use'))),
+                            'outcome/main': grade.get('main', 0.0), 'outcome/speed': grade.get('speed', 0.0)})
         return metrics
 
 

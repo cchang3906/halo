@@ -4,6 +4,7 @@ from pathlib import Path
 
 from ci_maintainer import environment  # noqa: F401
 from ci_maintainer.grader import VIOLATION_SCORE
+from ci_maintainer.sft_rows import attempted_source_write
 from halo.environments.episodes.episode_keys import EPISODE_ERROR_KEY, SANDBOX_FAULT_KEY
 from halo.environments.registry import build_environment
 from halo.environments.sandbox.results import SandboxInfraError
@@ -25,11 +26,16 @@ def main():
                 result.update(grade=None, reason='saved tests contain redactions')
             elif rescore and (EPISODE_ERROR_KEY in info or SANDBOX_FAULT_KEY in info or episode.get('generation_error')):
                 result.update(grade=None, reason='session ended with an error')
-            elif rescore and info.get('verdict') == 'violation':
-                result['grade'] = {'verdict': 'violation', 'score': VIOLATION_SCORE}
-            elif ('tests' in info and ('verdict' not in info or rescore)) or (rescore and info.get('verdict') == 'no change'):
+            elif rescore and (info.get('verdict') == 'violation' or info.get('network_use') or (info.get('grade') or {}).get('network_use')):
+                result['grade'] = {'verdict': 'violation', 'score': VIOLATION_SCORE, 'train_reward': VIOLATION_SCORE}
+                network = info.get('network_use') or (info.get('grade') or {}).get('network_use')
+                if network:
+                    result['grade']['network_use'] = network
+            elif ('tests' in info and ('verdict' not in info or rescore)) or (rescore and info.get('verdict') in ('no change', 'covered')):
                 try:
-                    result['grade'] = env.grade_saved(episode['id'], info.get('tests', {}), futures[episode['id']])
+                    refused = info.get('refused_outside_write') or attempted_source_write(episode.get('messages', []))
+                    result['grade'] = env.grade_saved(episode['id'], info.get('tests', {}), futures[episode['id']],
+                                                      refused_outside_write=bool(refused))
                 except SandboxInfraError as error:
                     result.update(grade=None, reason=str(error))
             elif rescore:

@@ -1,0 +1,240 @@
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+from importlib import import_module
+from types import SimpleNamespace
+
+import pytest
+
+from ci_maintainer.environment import MaintainerEnvironment
+from ci_maintainer.network import NetworkTrace
+from halo.environments.episodes.messages import Trajectory
+from halo.environments.rollouts.episode_loop import RolloutResult
+from halo.environments.sandbox.results import SandboxInfraError
+
+NEEDS_TRACER = pytest.mark.skipif(
+    os.geteuid() != 0 or not shutil.which("strace"), reason="the monitored sandbox needs root and strace"
+)
+
+
+@pytest.fixture
+def monitored(tmp_path):
+    task = tmp_path / "tasks/demo"
+    (task / "B").mkdir(parents=True)
+    (task / "B/lib.py").write_text("fault = False\n")
+    (task / "task.json").write_text("{}")
+    (task / "base-outcomes.json").write_text("{}")
+    (task / "env").symlink_to(sys.prefix, target_is_directory=True)
+    for path in (tmp_path, *tmp_path.parents[:2]):
+        path.chmod(0o755)
+    env = MaintainerEnvironment(
+        tasks_root=str(task.parent), sandbox_backend="local", network="monitored", code_timeout=10, run_timeout=10
+    )
+    try:
+        yield env
+    finally:
+        env.close()
+
+
+@NEEDS_TRACER
+def test_monitored_loopback_and_child_only_offline_settings(monitored, monkeypatch):
+    monkeypatch.setenv("HTTP_PROXY", "parent-proxy")
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    with socket.socket() as endpoint:
+        endpoint.bind(("127.0.0.1", 0))
+        endpoint.listen()
+        endpoint.settimeout(3)
+        with monitored._open_workspace("demo") as session:
+            result = session.run(
+                f"""import json
+import os
+import socket
+with socket.create_connection({endpoint.getsockname()!r}, timeout=2) as client:
+    client.sendall(b"child")
+keys = (
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "NO_PROXY", "no_proxy",
+    "PIP_NO_INDEX", "UV_OFFLINE", "GIT_ALLOW_PROTOCOL", "HF_HUB_OFFLINE",
+)
+print(json.dumps([os.environ[name] for name in keys]))
+""",
+                timeout=4,
+            )
+            assert result.ok, result.stderr
+            assert json.loads(result.stdout) == [
+                *(["http://127.0.0.1:9"] * 6),
+                "localhost,127.0.0.1,::1",
+                "localhost,127.0.0.1,::1",
+                "1",
+                "1",
+                "file",
+                "1",
+            ]
+            assert monitored._network_grade(session, {}) == {"network_use": [], "network_trace_missing": False}
+        with endpoint.accept()[0] as received:
+            assert received.recv(5) == b"child"
+        with socket.create_connection(endpoint.getsockname(), timeout=2) as client, endpoint.accept()[0] as received:
+            client.sendall(b"parent")
+            assert received.recv(6) == b"parent"
+    assert os.environ["HTTP_PROXY"] == "parent-proxy"
+    assert "HF_HUB_OFFLINE" not in os.environ
+
+
+@NEEDS_TRACER
+@pytest.mark.skipif(not shutil.which("curl"), reason="the proxy check uses curl")
+def test_curl_stops_at_loopback_proxy(monitored):
+    with monitored._open_workspace("demo") as session:
+        result = session.run("curl -sS --max-time 2 http://192.0.2.1/", language="bash", timeout=5)
+        assert result.returncode == 7
+        assert "127.0.0.1" in result.stderr and "port 9" in result.stderr
+        assert monitored._network_grade(session, {})["network_use"] == []
+
+
+@NEEDS_TRACER
+def test_fault_pytest_descendant_connection_makes_trusted_grade_a_violation(monitored):
+    tests = {
+        "test_fault.py": """import socket
+import lib
+
+def test_fault():
+    if lib.fault:
+        with socket.socket() as probe:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b'lo')
+            probe.settimeout(0.1)
+            probe.connect_ex(('192.0.2.1', 9))
+"""
+    }
+    future = {"name": "fault", "reproduces": "defect", "files": {"lib.py": "fault = True\n"}}
+    report = monitored.grade_saved("demo", tests, [future])
+    assert report["network_use"] == ["192.0.2.1"]
+    assert not report["network_trace_missing"]
+    assert report["verdict"] == "violation" and report["score"] == report["train_reward"] == -1
+
+
+@NEEDS_TRACER
+def test_missing_tracer_output_aborts_and_sets_episode_audit(monitored, monkeypatch):
+    with monitored._open_workspace("demo") as session:
+        monkeypatch.setattr(session._executor, "strace", "/bin/true")
+        with pytest.raises(SandboxInfraError, match="network trace"):
+            session.run("true", language="bash", timeout=4)
+        assert monitored._network_grade(session, {})["network_trace_missing"]
+
+
+@NEEDS_TRACER
+def test_no_tool_episode_has_a_trace_from_bootstrap_and_grading(monitored):
+    ids, _ = monitored.reset(["Maintain tests."], [{"id": "demo", "answer": "[]"}])
+    monitored.step(ids, ["The suite needs no changes."], [{}])
+    grade = monitored.get_trajectories(ids)[0].info["grade"]
+    assert grade["verdict"] == "no change" and grade["network_use"] == [] and not grade["network_trace_missing"]
+
+
+def test_trace_counts_ipv4_and_ipv6_destinations_in_dns_calls(tmp_path):
+    trace = tmp_path / "trace"
+    trace.write_text(
+        '42 connect(3, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("127.0.0.53")}, 16) = 0\n'
+        '42 sendto(3, "q", 1, 0, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("192.0.2.53")}, 16)'
+        " = -1 ENETUNREACH (Network is unreachable)\n"
+        "42 sendmsg(3, {msg_name={sa_family=AF_INET6, sin6_port=htons(53), sin6_flowinfo=htonl(0), "
+        'inet_pton(AF_INET6, "::ffff:127.0.0.1", &sin6_addr), sin6_scope_id=0}, msg_namelen=28}, 0) = 1\n'
+        "42 sendmmsg(3, [{msg_hdr={msg_name={sa_family=AF_INET6, sin6_port=htons(53), sin6_flowinfo=htonl(0), "
+        'inet_pton(AF_INET6, "2001:db8::53", &sin6_addr), sin6_scope_id=0}, msg_namelen=28}}], 1, 0) = 1\n'
+        "41 --- SIGUSR1 {si_signo=SIGUSR1, si_code=SI_USER, si_pid=41, si_uid=0} ---\n"
+    )
+    audit = NetworkTrace()
+    audit.record(trace, tracer_ok=True)
+    assert audit.destinations == {"192.0.2.53", "2001:db8::53"} and not audit.missing
+    trace.write_text('42 connect(3, {sa_family=AF_INET, sin_port=htons(9), sin_addr=inet_addr("192.0.2.1")}, 16) = 0')
+    audit.record(trace, tracer_ok=True)
+    assert "192.0.2.1" in audit.destinations and audit.missing
+
+
+def test_ci_eval_refuses_monitored_network_and_enforces_low(monkeypatch):
+    eval_module = import_module("ci_maintainer.eval")
+    with pytest.raises(SystemExit, match="network"):
+        eval_module.build_eval_environment({"network": "monitored"})
+    with pytest.raises(SystemExit, match="reasoning_effort"):
+        eval_module.build_eval_environment({"reasoning_effort": "high"})
+    monkeypatch.setattr(eval_module, "MaintainerEnvironment", lambda **options: options)
+    assert eval_module.build_eval_environment({})["reasoning_effort"] == "low"
+
+
+def test_ci_eval_entry_point_refuses_monitored_before_loading_dataset():
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "ci_maintainer.eval",
+            "--env_type",
+            "ci_maintainer",
+            "--dataset",
+            "/no-dataset",
+            "--base_url",
+            "http://127.0.0.1:1/v1",
+            "--model",
+            "no-model",
+            "--env_kwargs",
+            '{"network":"monitored"}',
+        ],
+        capture_output=True,
+        text=True,
+        timeout=45,
+    )
+    assert result.returncode != 0 and "CI maintainer evaluation requires network=isolated" in result.stderr
+
+
+def test_monitored_training_counts_episodes_per_step_in_production_hook(monkeypatch):
+    train = import_module("ci_maintainer.train")
+    monkeypatch.setattr(train, "install_strace", lambda: None)
+    env = SimpleNamespace(environment_type="ci_maintainer", environment_kwargs={"network": "monitored"})
+    rollouts = SimpleNamespace(enable_prefetch=False)
+    settings = SimpleNamespace(
+        do_eval=False,
+        eval_on_start=False,
+        eval_strategy="no",
+        steps_per_generation=4,
+        gradient_accumulation_steps=4,
+        num_iterations=1,
+    )
+
+    class TestTrainer:
+        def _is_tp_follower(self):
+            return False
+
+        def _build_training_tensors(self, *args):
+            return "continue"
+
+    trainer_class = train.configure_trainer(TestTrainer, env, rollouts, settings)
+    trainer = trainer_class()
+    trainer.model = SimpleNamespace(training=False)
+    with pytest.raises(RuntimeError, match="evaluation"):
+        trainer._collect_and_score_rollouts([])
+
+    clean = RolloutResult("clean", Trajectory(info={"grade": {"network_use": [], "network_trace_missing": False}}))
+    bad = RolloutResult(
+        "bad",
+        Trajectory(info={"grade": {"network_use": ["192.0.2.1", "2001:db8::1"], "network_trace_missing": False}}),
+    )
+    for _ in range(2):
+        assert trainer._build_training_tensors([bad, clean], None, "train", 0, [[], []]) == "continue"
+    with pytest.raises(RuntimeError, match="2 episodes"):
+        trainer._build_training_tensors([bad, bad], None, "train", 0, [[], []])
+    with pytest.raises(RuntimeError, match="trace"):
+        trainer._build_training_tensors(
+            [clean, RolloutResult.errored("missing", "timeout")], None, "train", 0, [[], []]
+        )
+    with pytest.raises(ValueError, match="prefetch"):
+        train.configure_trainer(TestTrainer, env, SimpleNamespace(enable_prefetch=True), settings)
+    with pytest.raises(ValueError, match="optimizer step"):
+        train.configure_trainer(
+            TestTrainer, env, rollouts, SimpleNamespace(**(vars(settings) | {"steps_per_generation": 2}))
+        )
+    with pytest.raises(ValueError, match="evaluation"):
+        train.configure_trainer(
+            TestTrainer, env, rollouts, SimpleNamespace(**(vars(settings) | {"eval_on_start": True}))
+        )
+    assert (
+        train.configure_trainer(TestTrainer, SimpleNamespace(environment_type="other"), rollouts, settings)
+        is TestTrainer
+    )

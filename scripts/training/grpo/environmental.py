@@ -355,7 +355,7 @@ def process_dataset(args: EnvironmentalGRPOScriptArguments, tokenizer, ds):
     return processed_ds
 
 
-def main():
+def main(*, configure_trainer=None):
     args, env_config, async_config, grpo_config, model_config, dist_args = parse_script_args(
         EnvironmentalGRPOScriptArguments,
         EnvironmentConfig,
@@ -388,6 +388,11 @@ def main():
     # A throwaway env for the startup checks, built before any load so an unknown environment_type or a refused
     # environment_kwargs fails here.
     env_settings = env_config.to_env_config()
+    trainer_cls = (
+        configure_trainer(DistributedAsyncEnvironmentalGRPOTrainer, env_config, async_config, grpo_config)
+        if configure_trainer is not None
+        else DistributedAsyncEnvironmentalGRPOTrainer
+    )
     probe_env = build_environment(env_config.environment_type, env_settings)
     if not async_config.rollout_thinking:
         probe_env.reject_settings_without_thinking()
@@ -399,7 +404,7 @@ def main():
         model_config,
         dist_args,
         script_prefix=f"env-grpo-{env_config.environment_type}",
-        trainer_cls=DistributedAsyncEnvironmentalGRPOTrainer,
+        trainer_cls=trainer_cls,
         row_sources=(async_config,),
     )
     parallelism_config = context.parallelism_config
@@ -544,7 +549,7 @@ def main():
         max_seq_len=full_trajectory_tokens,
     )
     export_processor = load_export_processor(model_config, args, tokenizer)
-    trainer = DistributedAsyncEnvironmentalGRPOTrainer(
+    trainer = trainer_cls(
         model=model,
         args=grpo_config,
         train_dataset=train_dataset,

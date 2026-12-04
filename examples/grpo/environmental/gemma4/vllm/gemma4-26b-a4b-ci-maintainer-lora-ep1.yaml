@@ -18,6 +18,7 @@ lora_target_modules:
 environment_type: ci_maintainer
 max_turns: 20
 environment_kwargs:
+  reasoning_effort: low
   tasks_root: /tasks/tasks
   code_timeout: 180.0
   run_timeout: 600.0

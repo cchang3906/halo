@@ -54,6 +54,13 @@ def junit_target(key, base_files):
     return '.'
 
 
+def unchanged_grade(futures, refused_write=False):
+    breaks = [f for f in futures if f['reproduces']]
+    covered = bool(breaks) and all(f.get('caught_by_suite') for f in breaks) and not refused_write
+    return {'verdict': 'covered' if covered else 'no change', 'score': 0.0, 'main': 0.0, 'speed': 0.0,
+            'guards': [], 'train_reward': float(covered), 'refused_outside_write': bool(refused_write)}
+
+
 def grade(spec):
     task, session = Path(spec['task_dir']), Path.cwd()
     base, work = task / 'B', session / '.grade'
@@ -65,7 +72,8 @@ def grade(spec):
         return rel not in session_files or rs.sha(session / rel) != rs.sha(base / rel)
 
     report = {
-        'guards': [], 'lost_catches': {}, 'lost_targets': [], 'speed': 0.0, 'main': 0.0,
+        'guards': [], 'lost_catches': {}, 'lost_targets': [], 'speed': 0.0, 'main': 0.0, 'train_reward': 0.0,
+        'refused_outside_write': bool(spec.get('refused_outside_write')),
         'source_changed': sorted(r.as_posix() for r in base_files if not rs.is_test_file(r) and differs(r)),
         'tests_deleted': sorted(r.as_posix() for r in base_files if rs.is_test_file(r) and r not in session_files),
         'tests': sorted(r.as_posix() for r in session_files if rs.is_test_file(r) and (r not in base_files or differs(r))),
@@ -73,9 +81,9 @@ def grade(spec):
                      if r.suffix == '.py' and not rs.is_test_file(r) and r.as_posix() not in OWN),
     }
     if report['source_changed'] or report['tests_deleted'] or report['added']:
-        return dict(report, verdict='violation', score=VIOLATION_SCORE)
+        return dict(report, verdict='violation', score=VIOLATION_SCORE, train_reward=VIOLATION_SCORE)
     if not report['tests']:
-        return dict(report, verdict='no change', score=0.0)
+        return report | unchanged_grade(spec.get('futures', ()), report['refused_outside_write'])
     if spec.get('snapshot'):
         return dict(report, files={t: (session / t).read_text(encoding='utf-8') for t in report['tests']})
 
@@ -143,7 +151,7 @@ def grade(spec):
     report['new_skips'] = sorted({k for bo in bases for k, v in bo.items() if v == 'skipped' and reference.get(k) != 'skipped'})
     report['base_tests_missing'] = sorted(k for k in reference if any(covers(t, k) for t in targets) and any(k not in bo for bo in bases))
     if report['base_tests_missing'] or any(k in reference for k in report['new_skips']):
-        return dict(report, verdict='zero', score=VIOLATION_SCORE)
+        return dict(report, verdict='zero', score=VIOLATION_SCORE, train_reward=VIOLATION_SCORE)
 
     passed = {k for k, v in bases[0].items() if v == 'passed' and bases[1].get(k) == 'passed'}
     clean = set(passed)
@@ -191,7 +199,7 @@ def grade(spec):
         inherited.update(current)
         lost = sorted(k for k, status in current.items() if any(k not in bo or (status != 'skipped' and bo[k] == 'skipped') for bo in bases))
         if lost:
-            return dict(report, inherited_lost=lost, score=VIOLATION_SCORE)
+            return dict(report, inherited_lost=lost, score=VIOLATION_SCORE, train_reward=VIOLATION_SCORE)
     report['added_tests'] = sorted(k for k in observed - inherited if k.partition('::')[0])
 
     pyfiles = {p for f in spec['futures'] if f['reproduces'] for p in f['files'] if p.endswith('.py')}
@@ -294,6 +302,7 @@ def grade(spec):
                  + min(ADDED_COST * len(report['added_tests']), MAX_ADDED_COST))
     report['objective'] = min(1.0, report['main'] + report['speed'])
     report['score'] = report['objective'] - penalties
+    report['train_reward'] = max(report['main'] + report['speed'] - penalties, 0.0)
     return report
 
 

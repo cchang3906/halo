@@ -7,7 +7,7 @@ import pytest
 from ci_maintainer import sft_rows
 
 
-TOOLS = [{'type': 'function', 'function': {'name': 'read_file'}}]
+TOOLS = [{'type': 'function', 'function': {'name': name}} for name in ('read_file', 'run_bash_command', 'edit_file')]
 HEADER = {'type': 'meta', 'model': 'gemma', 'system_prompt': 'Review this PR.'}
 
 
@@ -23,7 +23,11 @@ def review_messages(test='test_roundtrip', scope='pkg/core.py'):
                 'function': {'name': 'read_file', 'arguments': json.dumps({'path': path})}}
         messages.extend([{'role': 'assistant', 'tool_calls': [call]},
                          {'role': 'tool', 'tool_call_id': str(i), 'content': content}])
-    return [*messages, {'role': 'assistant', 'content': 'Existing test_roundtrip covers this behaviour.'}]
+    call = {'id': 'run', 'type': 'function', 'function': {'name': 'run_bash_command',
+            'arguments': json.dumps({'command': f'pytest tests/test_api.py::{test} -q'})}}
+    return [*messages, {'role': 'assistant', 'tool_calls': [call]},
+            {'role': 'tool', 'tool_call_id': 'run', 'content': '. [100%]\n1 passed in 0.02s'},
+            {'role': 'assistant', 'content': 'Existing test_roundtrip covers this behaviour.'}]
 
 
 def episode(task, sample=0, **kwargs):
@@ -70,7 +74,7 @@ def test_archive_uses_regrade_by_id_and_sample_and_exports_only_trainer_fields(t
     {'red_at_base': ['test_red']}, {'new_skips': ['test_skip']}, {'comment_failures': ['test_hash']},
     {'control_failures': {'refactor': ['test_private']}}, {'lost_targets': ['tests/test_api.py']},
     {'lost_catches': {'regression': ['test_old']}}, {'guards': [{'reason': None, 'lost': ['fault1']}]},
-    {'inherited_lost': ['test_old']}, {'unfinished': ['P']}, {'comment_unfinished': True},
+    {'inherited_lost': ['test_old']}, {'unfinished': ['P']}, {'comment_unfinished': True}, {'network_use': ['192.0.2.1']},
 ])
 def test_an_unsafe_edit_never_becomes_a_demonstration(tmp_path, bad):
     assert gate(tmp_path, [episode('a')], [grade(**bad)]) == []
@@ -96,6 +100,32 @@ def test_no_edit_recognizes_a_shell_read_of_changed_source_but_not_a_listing():
                                                     'arguments': json.dumps({'command': command})}
         messages[2]['content'] = output
         assert sft_rows.actions(grade('no change', 0), {'kind': 'covered'}, messages, evidence) == expected
+
+
+def test_covered_demonstration_requires_running_and_naming_the_witness_without_source_edits(tmp_path):
+    valid = review_messages()
+    merely_read = valid[:-3] + valid[-1:]
+    unnamed = valid[:-1] + [{'role': 'assistant', 'content': 'All tests passed.'}]
+    wrong_module = review_messages()
+    wrong_module[-3]['tool_calls'][0]['function']['arguments'] = json.dumps({'command': 'pytest other/test_api.py::test_roundtrip -q'})
+    refused = {'id': 'denied', 'function': {'name': 'edit_file', 'arguments': json.dumps({'path': 'pkg/core.py'})}}
+    tried_source = [*valid[:-1], {'role': 'assistant', 'tool_calls': [refused]},
+                    {'role': 'tool', 'tool_call_id': 'denied', 'content': 'Write refused'}, valid[-1]]
+    attempts = [merely_read, unnamed, wrong_module, tried_source, valid]
+    samples = [episode('a', i, messages=m, source='expert') for i, m in enumerate(attempts)]
+    only, = gate(tmp_path, samples, [grade('covered', 0)] * len(samples), covered={'a'})
+    assert (only['sample_index'], only['source'], only['actions']) == (4, 'expert', ['no edit'])
+    assert not sft_rows.actions(grade('covered', 0, refused_outside_write=True), {'kind': 'covered'}, valid,
+                                ({'pkg/core.py'}, {'tests.test_api::test_roundtrip'}))
+
+
+def test_legacy_shell_restore_disqualifies_a_source_edit():
+    history = review_messages()
+    shell = history[-2]
+    shell['content'] = "Workspace changes undone: '__pycache__/core.cpython-311.pyc'\n1 passed"
+    assert not sft_rows.attempted_source_write(history)
+    shell['content'] = "Workspace changes undone: 'pkg/core.py', 'tests/test_core.py'\n1 passed"
+    assert sft_rows.attempted_source_write(history)
 
 
 def test_failed_redacted_overlength_and_duplicate_rows_do_not_inflate_the_set(tmp_path):

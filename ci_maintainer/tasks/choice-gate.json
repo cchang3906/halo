@@ -1,0 +1,53 @@
+{
+  "release": "choice-gate-20261204",
+  "artifact_sha256": {
+    "ready/speed-patches.tar": "164b08a914ed69b79800e4efb50c6060830cb013da71577fcdc0530af82dceb0",
+    "ready/speed-references.jsonl": "3b121db1e026c7033ebe25037c879df4f43f0cf187c15bfc939ecae88b7afc07",
+    "ready/task-archives.jsonl": "835d8125d3856c1b06a8374829ee762a92c152a17b29b01295663ac56b0ab45f",
+    "reward/sessions.jsonl": "f2fdaeb6dfbc1e16807f288d0da00d0bf3cccb58a9f6daad923eb15df7b3ab40",
+    "reward/A4-matrix.json": "b33b19aee309dded6decf4d7b645754710eb32cf64fb5e543abe3b3067c78636",
+    "covered/verification.json": "c03afa8f9f93cd14e7bed35c8a47c3bdf2dfcf66ba6eef2f3175cbe99f13f745",
+    "covered/train-audit/swe-rebench-membership.json": "7e552c8a4a532fa734c82c4edb1b96e2443b126e60eff6d57b47e00176dab980",
+    "speed/speed-ledger.json": "215d9de9538ee435ae24a5efb45da133a552480f9256943688a46c07a3450bdd",
+    "speed/heldout-ledger.json": "8a5cfd0582d0baec4bfcda4b6aa41009405d5d8e46c5890592802164a31b6464",
+    "speed/secondary-admission.json": "8e38a16bad3faa1be7dd12f1c6e07ac8fc04b6aa24e315a229c887fd0f463289",
+    "speed/references/polkascan__py-scale-codec-72/license.json": "012ba7f4a78401d39343fb24455f9f76cd1fb0a72aaac7407589be5950300743"
+  },
+  "source_verification_sha256": "f4013a7f83373a6c16e033e8444187e3d7040c1caf69803816e6807495fac78c",
+  "training_covered_sources": {
+    "SWE-rebench": 3,
+    "BugSwarm": 4,
+    "GitHub title search": 13
+  },
+  "training_compatibility": {
+    "clear": 12,
+    "mixed": 1,
+    "behavioral": 7,
+    "unknown": 0
+  },
+  "real_speed_references": {
+    "train": 20,
+    "distinct_patch_bytes": 19,
+    "semantic_edits": 16,
+    "primary_techniques": 10,
+    "heldout_reviewed": 5,
+    "heldout_distinct_repositories": 4,
+    "heldout_distinct_patch_bytes": 4
+  },
+  "both_covered_and_speed": {
+    "id": "moble__quaternionic-30",
+    "exclusive_column": "covered"
+  },
+  "mixed_license_speed_reference": {
+    "id": "polkascan__py-scale-codec-72",
+    "target": "test/test_scale_types.py",
+    "target_license": "Apache-2.0",
+    "separate_archived_file": "test/test_scale_info.py",
+    "separate_archived_file_license": "GPL-3.0-or-later"
+  },
+  "reward_probe": {
+    "real_prs": 9,
+    "scripted_sessions": 72,
+    "uncovered_catch_with_weakened_test_matching_clean_reward": 6
+  }
+}

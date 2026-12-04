@@ -1,4 +1,5 @@
 import argparse
+import ast
 import json
 import re
 import shlex
@@ -9,8 +10,10 @@ from pathlib import Path
 
 if __package__:
     from .choice_report import clean_grade, saved_seconds
+    from .replay_suite import writable_test
 else:
     from choice_report import clean_grade, saved_seconds
+    from replay_suite import writable_test
 
 
 def jsonl(path):
@@ -53,10 +56,62 @@ def usable_tool_calls(messages, tool_names):
     return True
 
 
+def attempted_source_write(messages):
+    shell_calls = set()
+    for m in messages:
+        for call in m.get('tool_calls', ()):
+            fn = call['function']
+            if fn['name'] == 'run_bash_command' and call.get('id'):
+                shell_calls.add(call['id'])
+            if fn['name'] in ('write_file', 'edit_file'):
+                args = fn.get('arguments')
+                try:
+                    args = json.loads(args) if isinstance(args, str) else args
+                except ValueError:
+                    continue
+                if isinstance(args, dict) and isinstance(args.get('path'), str) and not writable_test(args['path']):
+                    return True
+        if m.get('role') == 'tool' and m.get('tool_call_id') in shell_calls:
+            first = (m.get('content') or '').partition('\n')[0]
+            prefix = 'Workspace changes undone: '
+            if first.startswith(prefix):
+                try:
+                    paths = ast.literal_eval('(' + first[len(prefix):] + ',)')
+                except (ValueError, SyntaxError):
+                    continue
+                if any(isinstance(p, str) and Path(p).suffix == '.py' and not writable_test(p) for p in paths):
+                    return True
+    return False
+
+
+def pytest_witness(words, content, key):
+    if words[:3] == ['python', '-m', 'pytest']:
+        words = words[2:]
+    if not words or words[0] != 'pytest' or not re.search(r'\b[1-9]\d* passed\b', content):
+        return False
+    args = [w for w in words[1:] if w not in ('-q', '-v', '-vv', '-s', '--verbose', '--disable-warnings', '2>&1')]
+    if not args or any(not re.fullmatch(r'[^\s;&|`$<>]+\.py(?:::[^;&|`$<>]+)?', arg) for arg in args):
+        return False
+    owner, _, test = key.partition('::')
+    for arg in args:
+        path, _, selected = arg.removeprefix('./').partition('::')
+        module = path[:-3].replace('/', '.')
+        if owner != module and not owner.startswith(module + '.'):
+            continue
+        node = '::'.join([*owner[len(module):].strip('.').split('.'), test]).lstrip(':')
+        pattern = rf'(?m)^\s*(?:\./)?{re.escape(path)}::{re.escape(node)}\s+PASSED\b'
+        if re.search(pattern, content):
+            return True
+        if selected in (node, node.partition('[')[0]) and not re.search(
+                r'\b\d+ (?:skipped|failed|errors?|xfailed|xpassed|deselected)\b', content):
+            return True
+    return False
+
+
 def reviewed_cover(messages, changed, catches):
     calls = {call['id']: call['function'] for m in messages if m['role'] == 'assistant'
              for call in m.get('tool_calls', []) if call.get('id')}
-    reviewed_change = reviewed_test = False
+    reviewed_change = ran_test = False
     for m in messages:
         if m['role'] != 'tool' or not (call := calls.get(m.get('tool_call_id'))):
             continue
@@ -64,6 +119,7 @@ def reviewed_cover(messages, changed, catches):
         if not content or content.startswith(('Error:', 'No lines from ', 'Tool call refused')):
             continue
         args = json.loads(call['arguments'])
+        words = []
         if call['name'] == 'read_file':
             paths = [args.get('path', '')]
             reads_contents = True
@@ -72,7 +128,7 @@ def reviewed_cover(messages, changed, catches):
                 words = shlex.split(args.get('command', ''))
             except ValueError:
                 continue
-            if not words or words[0] not in {'cat', 'head', 'tail', 'sed', 'rg', 'grep', 'pytest', 'git'}:
+            if not words or words[0] not in {'cat', 'head', 'tail', 'sed', 'rg', 'grep', 'pytest', 'python', 'git'}:
                 continue
             paths = [word.partition('::')[0] for word in words[1:]]
             reads_contents = words[0] in {'cat', 'head', 'tail', 'sed'}
@@ -82,22 +138,22 @@ def reviewed_cover(messages, changed, catches):
         reviewed_change |= ((reads_contents and bool(paths & changed))
                             or ('\n@@' in content and any(f'diff --git a/{p} b/{p}' in content for p in changed)))
         for key in catches:
-            owner, _, node = key.partition('::')
+            _, _, node = key.partition('::')
             name = node.partition('[')[0]
             if not name or not re.search(rf'(?<!\w){re.escape(name)}(?!\w)', messages[-1]['content']):
                 continue
-            module_seen = any(path.endswith('.py') and (owner + '.').startswith(path[:-3].replace('/', '.') + '.') for path in paths)
-            if module_seen and (re.search(rf'\bdef\s+{re.escape(name)}\s*\(', content)
-                                or re.search(rf'::{re.escape(name)}(?:\[[^\n]*?\])?\s+PASSED\b', content)):
-                reviewed_test = True
-    return reviewed_change and reviewed_test
+            if pytest_witness(words, content, key):
+                ran_test = True
+    return reviewed_change and ran_test
 
 
 def actions(grade, label, messages, evidence):
     if not clean_grade(grade):
         return []
-    if grade['verdict'] == 'no change':
-        return ['no edit'] if label['kind'] == 'covered' and reviewed_cover(messages, *evidence) else []
+    if grade['verdict'] in ('no change', 'covered'):
+        confirmed = (label['kind'] == 'covered' and not grade.get('refused_outside_write')
+                     and not attempted_source_write(messages) and reviewed_cover(messages, *evidence))
+        return ['no edit'] if confirmed else []
     found = []
     if grade['verdict'] == 'catch' and any(grade.get('clean_caught', {}).values()):
         found.append('catch')

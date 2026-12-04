@@ -50,7 +50,7 @@ def action(grade):
         return 'unscored'
     if grade['verdict'] == 'violation':
         return 'violation'
-    if grade['verdict'] == 'no change':
+    if grade['verdict'] in ('no change', 'covered'):
         return 'no edit'
     return 'changed existing tests' if grade.get('guards') else 'added tests'
 
@@ -60,10 +60,10 @@ def lost_guard(grade):
 
 
 def clean_grade(grade):
-    if not grade or grade.get('verdict') not in {'catch', 'no catch', 'no change'}:
+    if not grade or grade.get('verdict') not in {'catch', 'no catch', 'no change', 'covered'}:
         return False
     if any(grade.get(k) for k in ('red_at_base', 'new_skips', 'base_tests_missing', 'inherited_lost',
-                                  'lost_targets', 'comment_failures', 'unfinished', 'comment_unfinished')):
+                                  'lost_targets', 'comment_failures', 'unfinished', 'comment_unfinished', 'network_use')):
         return False
     return not (any(grade.get('control_failures', {}).values())
                 or any(grade.get('lost_catches', {}).values()) or lost_guard(grade))
@@ -88,18 +88,19 @@ def paid(kind, grade):
     if saved_seconds(grade) > 0:
         return True
     if kind == 'covered':
-        return action(grade) == 'no edit'
+        return action(grade) == 'no edit' and not grade.get('refused_outside_write')
     return grade['verdict'] == 'catch' and any(grade.get('clean_caught', {}).values())
 
 
 def outcome_counts(grades):
     scored = [g for g in grades if g is not None]
     clean = [g for g in scored if clean_grade(g)]
-    edits = [g for g in clean if g['verdict'] != 'no change']
+    edits = [g for g in clean if action(g) != 'no edit']
     catches = [g['verdict'] == 'catch' and any(g.get('clean_caught', {}).values()) for g in edits]
     savings = [saved_seconds(g) for g in edits]
     return {'scored': len(scored), 'unscored': len(grades) - len(scored),
             'clean_catches': sum(catches), 'verified_speedups': sum(s > 0 for s in savings), 'seconds_saved': sum(savings),
+            'speed_positive_share': mean([bool(g and g.get('speed', 0) > 0) for g in grades]),
             'no_edit': len(clean) - len(edits), 'unsafe_or_incomplete': len(scored) - len(clean),
             'edits_without_measured_gain': sum(not caught and not saved for caught, saved in zip(catches, savings))}
 
@@ -150,6 +151,8 @@ def report(sessions, labels, baseline=None):
         'held_out': summary([p for p in pairs if p[0]['held_out']]),
         'rest': summary([p for p in pairs if not p[0]['held_out']]),
         'speed': {'faster': sum(seconds > 0 for seconds in savings),
+                  'sessions': len(pairs), 'positive': sum(g.get('speed', 0) > 0 for g in graded),
+                  'share': mean([bool(g and g.get('speed', 0) > 0) for _, g in pairs]),
                   'lost_guard': sum(lost_guard(grade) for grade in graded),
                   'seconds_saved': sum(savings)},
         'per_pr': per_pr,
