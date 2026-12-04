@@ -50,10 +50,9 @@ rollout_reasoning_end_token: "<channel|>"
 enable_prefetch: true
 
 dataset:
-- /tasks/train-tasks.jsonl
+- /tasks/grpo-tasks.jsonl
 context_fields:
 - id
-test_size: 0.1
 max_prompt_length: null
 
 num_generations: 8
@@ -94,9 +93,8 @@ output_dir: checkpoints/env-grpo-gemma4-26b-a4b-ci-maintainer-lora-ep1
 save_steps: 4
 save_total_limit: 6
 
-eval_strategy: steps
-eval_steps: 8
-eval_on_start: true
+eval_strategy: "no"
+eval_on_start: false
 
 logging_steps: 1
 logging_first_step: true

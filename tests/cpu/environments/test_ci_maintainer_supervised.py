@@ -44,7 +44,10 @@ def test_merged_export_renders_low_before_counting_and_keeps_all_three_epoch_ada
         assert row["reasoning_effort"] == "low"
         return len(row["messages"][0]["content"]) + 1
 
-    labels = write(tmp_path / "labels", [{"id": i, "repo": i, "held_out": i == "test"} for i in ("train", "test")])
+    labels = write(tmp_path / "labels", [
+        {"id": i, "repo": i, "held_out": i == "test", "group": "sft" if i == "train" else "test"}
+        for i in ("train", "test")
+    ])
 
     def example(i, text):
         return {"id": i, "repo": i, "actions": ["catch"], "messages": [{"role": "assistant", "content": text}],

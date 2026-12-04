@@ -389,7 +389,9 @@ def main(*, configure_trainer=None):
     # environment_kwargs fails here.
     env_settings = env_config.to_env_config()
     trainer_cls = (
-        configure_trainer(DistributedAsyncEnvironmentalGRPOTrainer, env_config, async_config, grpo_config)
+        configure_trainer(
+            DistributedAsyncEnvironmentalGRPOTrainer, env_config, async_config, grpo_config, dataset=args.dataset
+        )
         if configure_trainer is not None
         else DistributedAsyncEnvironmentalGRPOTrainer
     )

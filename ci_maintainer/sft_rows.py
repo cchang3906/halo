@@ -192,8 +192,15 @@ def row_source(header, episode, requested=None):
     return sources.pop()
 
 
+def supervised(label):
+    group = label.get('group')
+    if group not in {'sft', 'grpo', 'check', 'not_used', 'test'} or (group == 'test') != label['held_out']:
+        raise ValueError(f"{label['id']}: supply the frozen group index")
+    return group == 'sft'
+
+
 def merge_training_rows(paths, labels, output, count_tokens, source):
-    eligible = {row['id']: row['repo'] for row in jsonl(labels) if row['held_out'] is False}
+    eligible = {row['id']: row['repo'] for row in jsonl(labels) if supervised(row)}
     kept = {}
     for path in paths:
         for row in jsonl(path):
@@ -218,7 +225,7 @@ def export_gate(archive, labels, rescore, tasks, output, tools_from, count_token
     grades = indexed(jsonl(rescore), ('id', 'sample_index'))
     training = {}
     for r in jsonl(tasks):
-        if labels[(r['id'],)]['held_out'] is False:
+        if supervised(labels[(r['id'],)]):
             futures = json.loads(r['answer'])
             training[r['id']] = ({p for f in futures if f['reproduces'] for p in f['files']},
                                  {k for f in futures if f.get('caught_by_suite') for k in f['suite_catches']})
@@ -242,8 +249,8 @@ def export_gate(archive, labels, rescore, tasks, output, tools_from, count_token
             raise ValueError(f'duplicate episode {key}')
         seen.add(key)
         label = labels[(task,)]
-        if label['held_out'] is not False:
-            reasons['held out'] += 1
+        if not supervised(label):
+            reasons['outside SFT'] += 1
             continue
         if task not in training:
             raise ValueError(f'{task} missing from training task manifest')
@@ -304,20 +311,28 @@ def main():
         print(json.dumps(export_gate(args.archive, args.labels, args.rescore, args.tasks, args.out,
                                      args.tools_from, token_counter(args.tokenizer), 32768, args.source)))
         return
-    out, threshold = Path(sys.argv[1]), float(sys.argv[2])
+    parser = argparse.ArgumentParser()
+    parser.add_argument('out', type=Path)
+    parser.add_argument('threshold', type=float)
+    parser.add_argument('archives', nargs='+', type=Path)
+    parser.add_argument('--labels', required=True, type=Path)
+    args = parser.parse_args()
+    eligible = {label['id'] for label in jsonl(args.labels) if supervised(label)}
     kept = seen = 0
-    with open(out, 'w', encoding='utf-8') as rows:
-        for path in map(Path, sys.argv[3:]):
+    with args.out.open('w', encoding='utf-8') as rows:
+        for path in args.archives:
             lines = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()]
             header = next(line for line in lines if line['type'] == 'meta')
             tools = header['tools']
             for episode in (line for line in lines if line['type'] == 'episode'):
                 grade = episode['info'].get('grade') or {}
                 seen += 1
-                if grade.get('verdict') == 'catch' and not grade.get('network_use') and grade['reward'] >= threshold:
+                reward = grade.get('train_reward', grade.get('reward'))
+                if (episode['id'] in eligible and grade.get('verdict') == 'catch' and not grade.get('network_use')
+                        and reward is not None and reward >= args.threshold):
                     kept += 1
                     rows.write(json.dumps(dict(id=episode['id'], source=row_source(header, episode),
-                                               reasoning_effort='low', reward=grade['reward'],
+                                               reasoning_effort='low', reward=reward,
                                                messages=episode['messages'], tools=tools)) + '\n')
     print('kept', kept, 'of', seen, 'sessions')
 

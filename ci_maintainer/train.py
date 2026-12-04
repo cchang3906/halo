@@ -1,6 +1,7 @@
 from functools import partial
 
 from ci_maintainer import environment  # noqa: F401
+from ci_maintainer.monitored_baseline import verify_admission
 from ci_maintainer.network import install_strace
 from halo.trainers.metrics.world_metrics import WorldMetrics
 
@@ -39,7 +40,7 @@ class MonitoredNetworkSteps:
         return super()._build_training_tensors(rollout_results, device, mode, num_padding, reasoning_tokens)
 
 
-def configure_trainer(base_trainer, env_config, async_config, grpo_config):
+def configure_trainer(base_trainer, env_config, async_config, grpo_config, *, dataset=None):
     if env_config.environment_type != "ci_maintainer" or env_config.environment_kwargs.get("network") != "monitored":
         return base_trainer
     if grpo_config.do_eval or grpo_config.eval_on_start or grpo_config.eval_strategy != "no":
@@ -51,6 +52,7 @@ def configure_trainer(base_trainer, env_config, async_config, grpo_config):
             "monitored CI maintainer training requires one rollout round per optimizer step "
             "(steps_per_generation equals gradient_accumulation_steps and num_iterations=1)"
         )
+    verify_admission(dataset)
     install_strace()
 
     class MonitoredMaintainerTrainer(MonitoredNetworkSteps, base_trainer):

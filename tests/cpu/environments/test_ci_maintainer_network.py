@@ -187,6 +187,8 @@ def test_ci_eval_entry_point_refuses_monitored_before_loading_dataset():
 def test_monitored_training_counts_episodes_per_step_in_production_hook(monkeypatch):
     train = import_module("ci_maintainer.train")
     monkeypatch.setattr(train, "install_strace", lambda: None)
+    checked_datasets = []
+    monkeypatch.setattr(train, "verify_admission", checked_datasets.append)
     env = SimpleNamespace(environment_type="ci_maintainer", environment_kwargs={"network": "monitored"})
     rollouts = SimpleNamespace(enable_prefetch=False)
     settings = SimpleNamespace(
@@ -205,7 +207,10 @@ def test_monitored_training_counts_episodes_per_step_in_production_hook(monkeypa
         def _build_training_tensors(self, *args):
             return "continue"
 
-    trainer_class = train.configure_trainer(TestTrainer, env, rollouts, settings)
+    trainer_class = train.configure_trainer(
+        TestTrainer, env, rollouts, settings, dataset=["grpo-monitored-tasks.jsonl"]
+    )
+    assert checked_datasets == [["grpo-monitored-tasks.jsonl"]]
     trainer = trainer_class()
     trainer.model = SimpleNamespace(training=False)
     with pytest.raises(RuntimeError, match="evaluation"):

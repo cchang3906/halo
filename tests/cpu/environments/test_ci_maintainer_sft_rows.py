@@ -39,9 +39,10 @@ def grade(verdict='catch', main=1, speed=0, **flags):
     return dict(verdict=verdict, main=main, clean_caught={'P': bool(main)}, speed=speed, score=main + speed, **flags)
 
 
-def gate(tmp_path, episodes, grades, held=(), covered=(), count=None, header=HEADER):
+def gate(tmp_path, episodes, grades, held=(), covered=(), count=None, header=HEADER, groups=None):
     ids = sorted({e['id'] for e in episodes})
     labels = [{'id': i, 'repo': 'example/' + i, 'held_out': i in held,
+               'group': (groups or {}).get(i, 'test' if i in held else 'sft'),
                'kind': 'covered' if i in covered else 'coverage'} for i in ids]
     futures = [{'id': i, 'answer': json.dumps([{'name': 'P', 'reproduces': 'P', 'files': {'pkg/core.py': 'HIDDEN BODY'},
                 'caught_by_suite': i in covered, 'suite_catches': ['tests.test_api::test_roundtrip'] if i in covered else []}])}
@@ -163,3 +164,11 @@ def test_best_verified_catch_is_kept_when_a_pr_has_multiple_successes(tmp_path):
     rows = gate(tmp_path, [episode('a', 0), episode('a', 1)], [grade(main=0.5), grade(main=1)],
                 count=lambda row: 10 + row['sample_index'])
     assert [r['sample_index'] for r in rows] == [1]
+
+
+def test_only_the_frozen_sft_group_can_export_a_demonstration(tmp_path):
+    ids = ('sft', 'grpo', 'check', 'not_used', 'test')
+    rows = gate(tmp_path, [episode(i) for i in ids], [grade()] * len(ids), held={'test'}, groups={i: i for i in ids})
+    assert [r['id'] for r in rows] == ['sft']
+    with pytest.raises(ValueError, match='frozen group index'):
+        sft_rows.supervised({'id': 'a', 'held_out': False})
