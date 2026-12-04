@@ -16,7 +16,9 @@ from halo.environments.episodes.episode_keys import ANSWER_KEY, CONTEXT_KEY, SAN
 from halo.environments.episodes.episode_scoring import EpisodeGrade
 from halo.environments.episodes.messages import Message, StepOutcome
 from halo.environments.registry import register_environment
+from halo.environments.sandbox.bubblewrap import BubblewrapSandbox
 from halo.environments.sandbox.local import LocalSession, LocalSubprocessSandbox
+from halo.environments.sandbox.modal_sandbox import ModalSandbox
 from halo.environments.sandbox.repl import format_sandbox_repl_output, run_code_via_sandbox
 from halo.environments.sandbox.results import SandboxAgentFault, SandboxInfraError
 from halo.environments.sandbox.workspace import Owner
@@ -149,6 +151,8 @@ def page(content, start_line=1, end_line=None):
 
 class UnprivilegedSandbox(LocalSubprocessSandbox):
     def open_session(self):
+        if os.geteuid() != 0:
+            return super().open_session()
         executor = copy.copy(self)
         with ExitStack() as resources:
             executor.program_owner, lease = lease_uid()
@@ -166,9 +170,16 @@ class UnprivilegedSandbox(LocalSubprocessSandbox):
             return MaintainerSession(workspace, executor, lease, resources.pop_all())
 
     def _wrap_command(self, argv, workdir):
-        uid = self.program_owner.uid
-        return ['setpriv', f'--reuid={uid}', f'--regid={uid}', '--clear-groups', '--no-new-privs',
-                'env', f'LOGNAME=ci-{uid}', f'USER=ci-{uid}', f'GIT_CONFIG_SYSTEM={self.git_config}', *argv]
+        namespace = ['/usr/bin/unshare', '--net']
+        drop = ['/usr/bin/setpriv', '--no-new-privs', '--bounding-set=-all', '--inh-caps=-all', '--ambient-caps=-all']
+        if self.program_owner is None:
+            namespace.extend(['--map-current-user', '--keep-caps'])
+        else:
+            uid = self.program_owner.uid
+            drop.extend([f'--reuid={uid}', f'--regid={uid}', '--clear-groups', '/usr/bin/env',
+                         f'LOGNAME=ci-{uid}', f'USER=ci-{uid}', f'GIT_CONFIG_SYSTEM={self.git_config}'])
+        return [*namespace, '--', '/bin/sh', '-c', '/usr/sbin/ip link set dev lo up && exec "$@"', 'ci-loopback',
+                *drop, *argv]
 
 
 class MaintainerEnvironment(SweEnvironment):
@@ -181,8 +192,11 @@ class MaintainerEnvironment(SweEnvironment):
         super().__init__(code_timeout=code_timeout,
                          system_prompt=system_prompt or SYSTEM_PROMPT.format(max_turns=turns, timeout=round(code_timeout)), **kwargs)
         self.tasks_root, self.code_timeout, self.run_timeout = tasks_root, code_timeout, run_timeout
-        if os.geteuid() == 0 and type(self.sandbox) is LocalSubprocessSandbox:
+        if type(self.sandbox) is LocalSubprocessSandbox:
             self.sandbox = UnprivilegedSandbox(**kwargs.get('sandbox_options') or {})
+        elif not isinstance(self.sandbox, UnprivilegedSandbox) and not (
+                isinstance(self.sandbox, (BubblewrapSandbox, ModalSandbox)) and self.sandbox.isolated):
+            raise ValueError('CI maintainer requires a sandbox with enforced network isolation')
         bash = NativeTool(name='run_bash_command', description=BASH, handler=self._run_bash,
                           parameters=[ToolParameter('command', 'string', 'Shell command to run in the repository')])
         read = NativeTool(name='read_file', description=READ, handler=self._read_file,

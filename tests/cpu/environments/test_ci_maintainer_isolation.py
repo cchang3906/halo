@@ -5,13 +5,17 @@ import shlex
 import signal
 import subprocess
 import sys
+import threading
+from functools import partial
+from http.server import HTTPServer, SimpleHTTPRequestHandler
 
 import pytest
+from openai import OpenAI
 
 from ci_maintainer import environment as maintainer
 from ci_maintainer.environment import MaintainerEnvironment
 
-pytestmark = pytest.mark.skipif(os.geteuid() != 0, reason="session UIDs apply to a privileged Linux worker")
+needs_root = pytest.mark.skipif(os.geteuid() != 0, reason="session UIDs apply to a privileged Linux worker")
 
 
 @pytest.fixture
@@ -30,6 +34,53 @@ def environment(tmp_path):
         env.close()
 
 
+def test_session_and_grader_have_only_loopback_while_model_client_stays_online(environment, tmp_path):
+    task = tmp_path / "tasks/demo"
+    (task / "task.json").write_text("{}")
+    (task / "base-outcomes.json").write_text("{}")
+    (tmp_path / "v1").mkdir()
+    (tmp_path / "v1/models").write_text('{"object":"list","data":[{"id":"local-model","object":"model"}]}')
+    with HTTPServer(("127.0.0.1", 0), partial(SimpleHTTPRequestHandler, directory=tmp_path)) as endpoint:
+        port = endpoint.server_port
+        code = f"""import errno
+import socket
+
+def test_network():
+    assert [name for _, name in socket.if_nameindex()] == ['lo']
+    for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+        with socket.socket(type=kind) as outside:
+            outside.settimeout(1)
+            assert outside.connect_ex(('192.0.2.1', 9)) == errno.ENETUNREACH
+    with socket.socket() as host:
+        assert host.connect_ex(('127.0.0.1', {port})) == errno.ECONNREFUSED
+    with socket.socket() as server:
+        server.bind(('127.0.0.1', 0))
+        server.listen()
+        with socket.create_connection(server.getsockname(), timeout=2) as client, server.accept()[0] as peer:
+            client.sendall(b'local')
+            assert peer.recv(5) == b'local'
+"""
+        with environment._open_workspace("demo") as session:
+            result = session.run(code + "\ntest_network()", language="python", timeout=5)
+            assert result.ok, (result.stdout, result.stderr)
+        grade = environment.grade_saved("demo", {"test_network.py": code}, [])
+        assert grade["verdict"] == "no catch" and grade["red_at_base"] == []
+        endpoint.timeout = 5
+        responder = threading.Thread(target=endpoint.handle_request)
+        responder.start()
+        try:
+            with OpenAI(base_url=f"http://127.0.0.1:{port}/v1", api_key="local-test", max_retries=0, timeout=3) as client:
+                assert client.models.list().data[0].id == "local-model"
+        finally:
+            responder.join()
+
+
+def test_session_refuses_a_backend_with_unverified_network_access():
+    with pytest.raises(ValueError, match="network isolation"):
+        MaintainerEnvironment(sandbox_backend="remote", sandbox_url="http://127.0.0.1:1")
+
+
+@needs_root
 def test_concurrent_sessions_are_private_and_have_working_tools(environment):
     a = environment._open_workspace("demo")
     b = environment._open_workspace("demo")
@@ -60,6 +111,7 @@ def test_concurrent_sessions_are_private_and_have_working_tools(environment):
         b.close()
 
 
+@needs_root
 def test_uid_lease_is_shared_between_workers_and_released(monkeypatch, tmp_path):
     leases = tmp_path / "leases"
     monkeypatch.setattr(maintainer, "UID_LEASES", leases)
@@ -77,6 +129,7 @@ def test_uid_lease_is_shared_between_workers_and_released(monkeypatch, tmp_path)
     assert in_worker() == owner.uid
 
 
+@needs_root
 def test_session_processes_end_before_snapshot_and_on_close(environment, monkeypatch):
     a = environment._open_workspace("demo")
     b = environment._open_workspace("demo")
