@@ -182,7 +182,7 @@ def prepare_checkouts(row, work, *, preserve_parent_tests=False, historical_sha=
     production = [name for name in paths if not test_path(name)]
     if not production or (not preserve_parent_tests and paths != production):
         raise ValueError('pinned merge does not have a source-only diff')
-    patch = cc.sh(*command, '--binary', parent, merge, '--', *production)
+    patch = subprocess.check_output([*command, '--binary', parent, merge, '--', *production])
     cc.sh('git', '-C', git, 'read-tree', parent)
     cc.apply_patch(git, patch, 'merged production diff', cached=True, timeout=60)
     changed = cc.cut_paths(git, parent)

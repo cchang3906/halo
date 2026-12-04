@@ -39,7 +39,7 @@ def checkout_index(git, tree):
 
 def apply_patch(tree, patch, label, cached=False, *, timeout=None):
     result = subprocess.run(['git', '-C', tree, 'apply', '--whitespace=nowarn', *(['--cached'] if cached else []), '-'],
-                            input=patch.encode('utf-8'), capture_output=True, timeout=timeout,
+                            input=patch.encode('utf-8') if isinstance(patch, str) else patch, capture_output=True, timeout=timeout,
                             env=dict(os.environ, GIT_CEILING_DIRECTORIES=str(tree.parent.resolve())))
     if result.returncode:
         raise RuntimeError(f'{label} does not apply')

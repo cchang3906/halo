@@ -71,6 +71,33 @@ def test_hidden_replay_requires_stable_existing_assertion(covered):
 
 
 @pytest.mark.cpu
+def test_prepare_checkouts_preserves_patch_line_endings(covered, tmp_path, monkeypatch):
+    upstream = tmp_path / "upstream"
+    git = covered.cc.sh
+    git("git", "init", upstream)
+    config = tmp_path / "gitconfig"
+    git("git", "config", "--file", config, f"url.{upstream.as_uri()}.insteadOf", "https://github.com/example/mixed")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+    (upstream / ".gitattributes").write_bytes(b"*.py -text\n")
+    before = b"def value():\r\n    return 1\r\n\n"
+    after = before.replace(b"return 1", b"return 2")
+    commits = []
+    for contents in (before, after):
+        (upstream / "value.py").write_bytes(contents)
+        git("git", "-C", upstream, "add", ".")
+        git("git", "-C", upstream, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.org", "commit", "-m", "value")
+        commits.append(git("git", "-C", upstream, "rev-parse", "HEAD").strip())
+    row = covered.source_candidate(candidate("example/mixed", 1, ["value.py"]))
+    row["mergeCommit"] = {"oid": commits[1], "parents": {"nodes": [{"oid": commits[0]}]}}
+    work = tmp_path / "work"
+    work.mkdir()
+    changed, _, _ = covered.prepare_checkouts(row, work)
+    assert changed == ["value.py"]
+    assert (work / "B/value.py").read_bytes() == after
+    assert (work / "P/value.py").read_bytes() == before
+
+
+@pytest.mark.cpu
 def test_review_matches_converter_timing_format(covered, tmp_path):
     xml = tmp_path / "base.xml"
     xml.write_text(
