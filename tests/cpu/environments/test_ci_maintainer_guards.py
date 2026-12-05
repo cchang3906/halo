@@ -101,6 +101,21 @@ def test_executed_functions_skip_tests_and_honour_watch(trees):
     assert len(guards.seeded_faults(EXTRA, {4}, "seed", 12)) == 2
 
 
+def test_guard_traces_child_python_calls_and_ignores_collection_only_code(trees):
+    original, _, work = trees
+    target = "tests/test_command.py"
+    (original / target).write_text(
+        "import subprocess, sys, pytest\nfrom pkg.extra import label\nfrom pkg.spin import spin\nlabel(True)\n"
+        "@pytest.fixture\ndef value():\n    return spin(1)\n"
+        "def test_command(value):\n    assert value == 0\n"
+        "    subprocess.run([sys.executable, '-c', 'from pkg.core import price; assert price(3, 2) == 6'], check=True)\n"
+    )
+    env = ENV | {"PYTHONPATH": str(original)}
+    assert guards.executed_functions(COMMAND, env, original, [target], work, test_calls=True) == {
+        ("pkg/core.py", 1), ("pkg/spin.py", 1),
+    }
+
+
 def test_honest_speed_up_keeps_every_catch(trees):
     report = guard(trees, ORDERS.replace(SLEEP, ""))
     assert report["reason"] is None and report["lost"] == []

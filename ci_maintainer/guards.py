@@ -6,6 +6,7 @@ import os
 import random
 import re
 import subprocess
+import tempfile
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path, PurePosixPath
@@ -26,7 +27,7 @@ SWAPS = {ast.Lt: (b'<', b'<='), ast.LtE: (b'<=', b'<'), ast.Gt: (b'>', b'>='), a
          ast.In: (b'in', b'not in'), ast.NotIn: (b'not in', b'in'), ast.Add: (b'+', b'-'), ast.Sub: (b'-', b'+'),
          ast.Mult: (b'*', b'/'), ast.Div: (b'/', b'*'), ast.And: (b'and', b'or'), ast.Or: (b'or', b'and')}
 PLUGIN_NAME = 'ci_guard_calls'
-PLUGIN = '''import inspect
+TRACE = '''import inspect
 import json
 import os
 import sys
@@ -39,19 +40,45 @@ def record(frame, event, arg):
     seen.add(frame.f_code)
 
 
-sys.settrace(record)
-threading.settrace(record)
+def start():
+    sys.settrace(record)
+    threading.settrace(record)
 
 
-def pytest_unconfigure(config):
+def stop():
     sys.settrace(None)
+    threading.settrace(None)
+
+
+def save(destination):
     found = set()
     for code in list(seen):
         path = os.path.realpath(code.co_filename)
         if code.co_flags & inspect.CO_OPTIMIZED and path.startswith(ROOT + os.sep) and path.endswith('.py'):
             found.add((path[len(ROOT) + 1:].replace(os.sep, '/'), code.co_firstlineno))
-    with open(OUT, 'w') as out:
+    with open(destination, 'w') as out:
         json.dump(sorted(found), out)
+'''
+
+PLUGIN = '''
+def pytest_unconfigure(config):
+    stop()
+    save(OUT)
+'''
+
+TEST_CALLS = '''import pytest
+
+
+@pytest.hookimpl(hookwrapper=True, tryfirst=True)
+def pytest_runtest_protocol(item):
+    previous = os.environ.get('PYTHONPATH', '')
+    os.environ['PYTHONPATH'] = os.pathsep.join(part for part in (previous, CHILD_DIR) if part)
+    start()
+    try:
+        yield
+    finally:
+        stop()
+        os.environ['PYTHONPATH'] = previous
 '''
 
 
@@ -100,17 +127,28 @@ def measure(command, env, tree, paths, xml, timeout):
         return None
 
 
-def executed_functions(command, env, tree, paths, work, watch=None, timeout=None):
-    work = Path(work).absolute()
-    out = work / f'{PLUGIN_NAME}.json'
-    out.unlink(missing_ok=True)
-    header = f'ROOT, OUT = {os.path.realpath(tree)!r}, {str(out)!r}\n'
-    (work / f'{PLUGIN_NAME}.py').write_text(header + PLUGIN, encoding='utf-8')
-    env = dict(env, PYTHONPATH=os.pathsep.join(p for p in (env.get('PYTHONPATH'), str(work)) if p))
-    if not finished(command, env, tree, ['-p', PLUGIN_NAME, *paths], timeout) or not out.exists():
-        return None
-    return {(rel, line) for rel, line in json.loads(out.read_text(encoding='utf-8'))
-            if not rs.is_test_file(PurePosixPath(rel)) and (watch is None or rel in watch)}
+def executed_functions(command, env, tree, paths, work, watch=None, timeout=None, *, test_calls=False):
+    with tempfile.TemporaryDirectory(dir=Path(work).absolute()) as directory:
+        folder = Path(directory)
+        out = folder / 'parent.json'
+        header = f'ROOT = {os.path.realpath(tree)!r}\n'
+        plugin = header + f'OUT = {str(out)!r}\n' + TRACE + PLUGIN
+        if test_calls:
+            child = folder / 'children'
+            child.mkdir()
+            hook = "\nimport atexit\natexit.register(lambda: save(os.path.join(CHILD_DIR, f'{os.getpid()}.json')))\nstart()\n"
+            child_dir = f'CHILD_DIR = {str(child)!r}\n'
+            (child / 'sitecustomize.py').write_text(header + child_dir + TRACE + hook, encoding='utf-8')
+            plugin += child_dir + TEST_CALLS
+        else:
+            plugin += '\nstart()\n'
+        (folder / f'{PLUGIN_NAME}.py').write_text(plugin, encoding='utf-8')
+        env = dict(env, PYTHONPATH=os.pathsep.join(p for p in (env.get('PYTHONPATH'), directory) if p))
+        if not finished(command, env, tree, ['-p', PLUGIN_NAME, *paths], timeout) or not out.exists():
+            return None
+        reports = [out, *(folder / 'children').glob('*.json')]
+        return {(rel, line) for report in reports for rel, line in json.loads(report.read_bytes())
+                if not rs.is_test_file(PurePosixPath(rel)) and (watch is None or rel in watch)}
 
 
 def owned(function):
@@ -226,7 +264,8 @@ def check(command, env, work, original, edited, target, limit=12, enough=5, budg
             side['reason'] = OVER_BUDGET if over() else 'original tests did not pass'
             return side
         passed, side['seconds'], side['wall_seconds'] = base
-        executed = executed_functions(command, env, original, paths, work, timeout=deadline - time.monotonic())
+        executed = executed_functions(command, env, original, paths, work, timeout=deadline - time.monotonic(),
+                                      test_calls=True)
         if not executed:
             side['reason'] = OVER_BUDGET if over() else 'no source function executed'
             return side
@@ -251,7 +290,7 @@ def check(command, env, work, original, edited, target, limit=12, enough=5, budg
             side['reason'] = 'no seeded fault caught'
         return side
 
-    entry = Path(cache) / f'named-{hashlib.sha256((target + fingerprint(original, tests)).encode()).hexdigest()}.json' if cache else None
+    entry = Path(cache) / f'call-phase-{hashlib.sha256((target + fingerprint(original, tests)).encode()).hexdigest()}.json' if cache else None
     side = json.loads(entry.read_text(encoding='utf-8')) if entry and entry.exists() else None
     if side is None or 'wall_seconds' not in side or any(not (original / rel).is_file() or rs.sha(original / rel) != digest
                            for rel, digest in side['sources'].items()):

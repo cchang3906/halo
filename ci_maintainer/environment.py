@@ -13,7 +13,7 @@ from contextlib import ExitStack
 from pathlib import Path
 
 from ci_maintainer.grader import GUARD_BUDGET, VIOLATION_SCORE, unchanged_grade
-from ci_maintainer.network import OFFLINE_ENV, NetworkTrace
+from ci_maintainer.network import ISOLATED_ENV, OFFLINE_ENV, NetworkTrace
 from ci_maintainer.replay_suite import writable_test
 from halo.environments.episodes.episode_keys import ANSWER_KEY, CONTEXT_KEY, SANDBOX_FAULT_KEY, SOLVE_RATE_KEY
 from halo.environments.episodes.episode_scoring import EpisodeGrade
@@ -197,9 +197,9 @@ class UnprivilegedSandbox(LocalSubprocessSandbox):
         return [*namespace, '--', '/bin/sh', '-c', '/usr/sbin/ip link set dev lo up && exec "$@"', 'ci-loopback',
                 *drop, *argv]
 
-    @staticmethod
-    def _child_env(workdir):
-        return {**LocalSubprocessSandbox._child_env(workdir), **OFFLINE_ENV}
+    def _child_env(self, workdir):
+        settings = OFFLINE_ENV if self.network == 'monitored' else ISOLATED_ENV
+        return {**super()._child_env(workdir), **settings}
 
     def _run_in_new_session(self, argv, **kwargs):
         trace = self.network_trace

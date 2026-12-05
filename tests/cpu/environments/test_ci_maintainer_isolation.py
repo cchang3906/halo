@@ -43,9 +43,12 @@ def test_session_and_grader_have_only_loopback_while_model_client_stays_online(e
     with HTTPServer(("127.0.0.1", 0), partial(SimpleHTTPRequestHandler, directory=tmp_path)) as endpoint:
         port = endpoint.server_port
         code = f"""import errno
+import os
 import socket
 
 def test_network():
+    assert not any(key.lower() in ('http_proxy', 'https_proxy', 'all_proxy') for key in os.environ)
+    assert os.environ['HF_HUB_OFFLINE'] == '1'
     assert [name for _, name in socket.if_nameindex()] == ['lo']
     for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
         with socket.socket(type=kind) as outside:

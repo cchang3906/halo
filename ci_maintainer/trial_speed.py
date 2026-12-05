@@ -20,7 +20,7 @@ from xml.etree.ElementTree import ParseError
 
 from . import replay_suite as replay
 from .environment import UnprivilegedSandbox
-from .network import OFFLINE_ENV
+from .network import ISOLATED_ENV
 
 GRADER_FILES = ("grader.py", "guards.py", "replay_suite.py")
 PAIRED_ORDER = ("original", "edited", "edited", "original", "original", "edited")
@@ -366,7 +366,7 @@ def qualify(args, work, grader, result):
         "HOME": str(housing),
         "LANG": "C.UTF-8",
         **facts.get("env", {}),
-        **OFFLINE_ENV,
+        **ISOLATED_ENV,
         "JAX_PLATFORMS": "cpu",
         "PYTHONHASHSEED": "0",
         "PYTHONNOUSERSITE": "1",

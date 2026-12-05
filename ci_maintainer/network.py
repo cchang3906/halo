@@ -8,19 +8,22 @@ from pathlib import Path
 
 _PROXY = "http://127.0.0.1:9"
 _LOOPBACK = "localhost,127.0.0.1,::1"
-OFFLINE_ENV = {
-    "HTTP_PROXY": _PROXY,
-    "HTTPS_PROXY": _PROXY,
-    "ALL_PROXY": _PROXY,
-    "http_proxy": _PROXY,
-    "https_proxy": _PROXY,
-    "all_proxy": _PROXY,
+ISOLATED_ENV = {
     "NO_PROXY": _LOOPBACK,
     "no_proxy": _LOOPBACK,
     "PIP_NO_INDEX": "1",
     "UV_OFFLINE": "1",
     "GIT_ALLOW_PROTOCOL": "file",
     "HF_HUB_OFFLINE": "1",
+}
+OFFLINE_ENV = {
+    **ISOLATED_ENV,
+    "HTTP_PROXY": _PROXY,
+    "HTTPS_PROXY": _PROXY,
+    "ALL_PROXY": _PROXY,
+    "http_proxy": _PROXY,
+    "https_proxy": _PROXY,
+    "all_proxy": _PROXY,
 }
 _INET = re.compile(r"\{sa_family=AF_INET6?\b[^}]*\}?")
 _ADDRESS = re.compile(r'(?:sin_addr=inet_addr\("|inet_pton\(AF_INET6, ")([^"]+)"')
