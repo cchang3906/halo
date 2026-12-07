@@ -6,6 +6,10 @@ from pathlib import Path
 from ci_maintainer import replay_suite
 
 
+def control_hash(item):
+    return hashlib.sha256(json.dumps(item, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
 def source_hashes():
     directory = Path(__file__).parent
     return {name: hashlib.sha256((directory/name).read_bytes().replace(b'\r\n', b'\n')).hexdigest() for name in (
@@ -30,7 +34,8 @@ def freeze(controls, receipts, output, commit):
         result = json.loads((receipts/(key+'.json')).read_bytes())
         if (result['id'], result['stage'], result['category'], result['commit']) != (key, stage, item['category'], commit):
             raise ValueError('receipt identity mismatch '+key)
-        if result['source_sha256'] != source_hashes() or hosts.setdefault(stage, result['runner_kind']) != result['runner_kind']:
+        if (result['control_sha256'] != control_hash(item) or result['source_sha256'] != source_hashes()
+                or hosts.setdefault(stage, result['runner_kind']) != result['runner_kind']):
             raise ValueError('source differs from the sweep '+key)
         if result['passed']:
             if not result['attempts'][-1]['passed']:

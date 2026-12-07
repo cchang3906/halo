@@ -57,6 +57,11 @@ def test_audit_generated_suite_output(checkout, command, modified, denied):
     log = work / 'reports' / 'events.jsonl'
     log.parent.mkdir()
     log.write_text('event')
+    cached = Path('tests/.pytest_cache/v/cache/nodeids')
+    for root in (base, work):
+        (root / cached).parent.mkdir(parents=True)
+        (root / cached).write_text('[]')
+    (work / cached).write_text('["tests/test_solver.py::test_one"]')
     if modified:
         (work / 'tests/test_solver.py').write_text('modified')
     flags = ['--write-audit']
@@ -66,6 +71,7 @@ def test_audit_generated_suite_output(checkout, command, modified, denied):
                             cwd=work, input=Path(replay.__file__).read_bytes(), capture_output=True, check=True)
     assert json.loads(result.stdout)['refused_outside_write'] is denied
     assert not log.parent.exists()
+    assert (work / cached).read_text() == '[]'
     (work / 'lib/solver.py').write_text('changed source')
     result = subprocess.run([sys.executable, '-I', '-S', '-', '--restore-workspace', str(base), 'case', *flags],
                             cwd=work, input=Path(replay.__file__).read_bytes(), capture_output=True, check=True)

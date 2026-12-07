@@ -218,6 +218,10 @@ def restore_workspace(base, work, task_id, suite_artifacts=None):
             remove(dst, new)
             if old:
                 shutil.copy2(src, dst, follow_symlinks=False)
+                if (suite_artifacts is not None and before == after == stat.S_IFREG and new.st_nlink == 1
+                    and rel.parts[-4:-1] == ('.pytest_cache', 'v', 'cache')
+                    and name in ('nodeids', 'lastfailed', 'stepwise')):
+                    suite_artifacts.add(rel.as_posix())
             elif suite_artifacts is not None and after == stat.S_IFREG and new.st_nlink == 1:
                 suite_artifacts.add(rel.as_posix())
             changed.append(rel.as_posix())

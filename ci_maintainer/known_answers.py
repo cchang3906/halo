@@ -16,7 +16,7 @@ from ci_maintainer.choice_report import clean_grade, saved_seconds
 from ci_maintainer.environment import MaintainerEnvironment, UnprivilegedSandbox
 from ci_maintainer.monitored_baseline import check_case, command_for
 from ci_maintainer.reward_probes import play
-from ci_maintainer.sweep_admission import source_hashes
+from ci_maintainer.sweep_admission import control_hash, source_hashes
 from ci_maintainer.trial_speed import archived_scope
 
 
@@ -58,7 +58,7 @@ def test_node(base, key, known):
     raise ValueError('cannot match the recorded pytest node to its file')
 
 
-def hidden_witness(task, facts, future, key, node, network, timeout):
+def hidden_witness(task, facts, future, key, scope, network, timeout):
     with UnprivilegedSandbox(network=network, memory_limit_mb=0).open_session() as session:
         copy = session.run(shlex.join(['cp', '-RP', '--preserve=mode,timestamps', '--', str(task/'B'), 'checkout']),
                            language='bash', timeout=timeout)
@@ -72,7 +72,7 @@ def hidden_witness(task, facts, future, key, node, network, timeout):
                 session.run(shlex.join(['rm', '-f', '--', 'checkout/'+path]), language='bash', timeout=timeout)
             else:
                 session.write_file('checkout/'+path, text)
-        run = session.run(command_for(task, session.workdir, facts, ['-q',node], network, staged=True),
+        run = session.run(command_for(task, session.workdir, facts, scope, network, staged=True),
                           language='bash', timeout=timeout)
         if run.returncode != 1:
             return False
@@ -148,8 +148,7 @@ def check_control(item, root, timeout):
     if covered:
         for f in breaks:
             k = key if key in f['suite_catches'] else sorted(f['suite_catches'])[0]
-            selected = node if k == key and node else test_node(base,k,witnesses)
-            if not hidden_witness(task, facts, f, k, selected, network, timeout):
+            if k not in passed or not hidden_witness(task, facts, f, k, scope, network, timeout):
                 return {'passed':False, 'reason':'existing witness did not fail on hidden version'}
     main = speed = 0.0
     if not covered or item.get('speed_patch') or item.get('gold_patch'):
@@ -183,7 +182,8 @@ def run(args):
         save = args.output/(name+'.json')
         if save.is_file():
             old = json.loads(save.read_bytes())
-            if old['commit'] != commit or old['source_sha256'] != hashes or old['runner_kind'] != args.runner_kind:
+            if (old['commit'] != commit or old['source_sha256'] != hashes or old['runner_kind'] != args.runner_kind
+                    or old['control_sha256'] != control_hash(item)):
                 raise ValueError('incompatible previous sweep')
             return old
         attempts = []
@@ -197,7 +197,8 @@ def run(args):
             if result['passed']:
                 break
         receipt = {'id':name,'stage':item['stage'],'category':item['category'],'commit':commit,
-                   'source_sha256':hashes, 'runner_kind':args.runner_kind, 'kernel':platform.release(),
+                   'source_sha256':hashes, 'control_sha256':control_hash(item),
+                   'runner_kind':args.runner_kind, 'kernel':platform.release(),
                    'passed':attempts[-1]['passed'],'reason':attempts[-1]['reason'],'attempts':attempts}
         temp = save.with_suffix('.partial')
         temp.write_text(json.dumps(receipt)+'\n')
