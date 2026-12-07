@@ -103,6 +103,40 @@ def test_no_edit_recognizes_a_shell_read_of_changed_source_but_not_a_listing():
         assert sft_rows.actions(grade('no change', 0), {'kind': 'covered'}, messages, evidence) == expected
 
 
+def test_covered_training_reward_requires_the_real_witness_and_final_summary():
+    futures = [dict(reproduces=True, files={'pkg/core.py': ''}, caught_by_suite=True,
+                    suite_catches=['tests.test_api::test_roundtrip'])]
+    for messages, expected in (([], 0), (review_messages(), 1), (review_messages(test='test_other'), 0),
+                               (review_messages()[:-1], 0)):
+        report = sft_rows.settle_covered_review({'verdict': 'covered', 'score': 0}, messages, futures)
+        assert (report['train_reward'], report['reviewed_cover'], report['score']) == (expected, bool(expected), 0)
+
+
+def test_expert_export_keeps_only_the_requested_action_under_the_ordinary_prompt(tmp_path):
+    from ci_maintainer.environment import SYSTEM_PROMPT
+
+    task = 'repo-10'
+    messages = [{'role': 'system', 'content': SYSTEM_PROMPT.format(max_turns=30, timeout=180)}, *review_messages()]
+    labels = write_rows(tmp_path / 'labels', [dict(id=task, repo='a/repo', group='sft', held_out=False, kind='covered')])
+    futures = [dict(reproduces=True, files={'pkg/core.py': ''}, caught_by_suite=True, suite_catches=['tests.test_api::test_roundtrip'])]
+    tasks = write_rows(tmp_path / 'tasks', [dict(id=task, prompt=messages[1]['content'], answer=json.dumps(futures))])
+    probes = write_rows(tmp_path / 'probes', [dict(id=task, action='inspected-no-edit', max_turns=30)])
+    folder = tmp_path / task
+    folder.mkdir()
+    result = dict(id=task, action='inspected-no-edit', messages=messages, tools=TOOLS,
+                  success=1, grade=dict(verdict='covered', score=0, train_reward=1, reviewed_cover=True))
+    dest = tmp_path / 'out'
+    for prompt, reviewed, count in ((messages[0]['content'], True, 1), ('Four turns.', True, 0),
+                                    (messages[0]['content'], False, 0)):
+        result['messages'][0]['content'] = prompt
+        result['grade']['reviewed_cover'] = reviewed
+        (folder / 'inspected-no-edit.json').write_text(json.dumps(result))
+        checked = sft_rows.export_experts(probes, tmp_path, labels, tasks, dest, lambda _: 100)
+        assert checked['rows'] == count
+        if count:
+            assert json.loads(dest.read_text())['source'] == 'expert'
+
+
 def test_covered_demonstration_requires_running_and_naming_the_witness_without_source_edits(tmp_path):
     valid = review_messages()
     merely_read = valid[:-3] + valid[-1:]
@@ -127,6 +161,8 @@ def test_legacy_shell_restore_disqualifies_a_source_edit():
     assert not sft_rows.attempted_source_write(history)
     shell['content'] = "Workspace changes undone: 'pkg/core.py', 'tests/test_core.py'\n1 passed"
     assert sft_rows.attempted_source_write(history)
+    shell['content'] = "Workspace changes undone: 'pytest-of-ci-60005/pytest-0/test_cli0/f.py'\n1 passed"
+    assert not sft_rows.attempted_source_write(history)
 
 
 def test_failed_redacted_overlength_and_duplicate_rows_do_not_inflate_the_set(tmp_path):

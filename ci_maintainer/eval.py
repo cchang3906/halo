@@ -1,6 +1,8 @@
+import json
 from ci_maintainer.environment import MaintainerEnvironment
 from halo.environments.registry import register_environment
-from scripts.environments.inference.eval_env import main as run_environmental_eval
+from scripts.environments.inference.eval_env import configure_cli_logging, parse_args, run_generic_env_eval
+from ci_maintainer.sweep_admission import verify_dataset
 
 
 def build_eval_environment(config):
@@ -15,7 +17,12 @@ def build_eval_environment(config):
 
 def main():
     register_environment("ci_maintainer", build_eval_environment, override=True)
-    run_environmental_eval()
+    configure_cli_logging()
+    args = parse_args()
+    if json.loads(args.env_kwargs).get('network', 'isolated') != 'isolated':
+        raise SystemExit('CI maintainer evaluation requires network=isolated')
+    verify_dataset(args.dataset, {'grpo', 'check', 'final'})
+    run_generic_env_eval(args)
 
 
 if __name__ == "__main__":

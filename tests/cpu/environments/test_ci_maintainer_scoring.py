@@ -151,7 +151,7 @@ def test_covered_futures_leave_both_numerator_and_denominator(scripted):
     assert report["score"] < play(None, futures=[redundant])["score"]
     assert report["train_reward"] == 0
     covered_no_edit = play(None, futures=[redundant])
-    assert (covered_no_edit["verdict"], covered_no_edit["score"], covered_no_edit["train_reward"]) == ("covered", 0, 1)
+    assert (covered_no_edit["verdict"], covered_no_edit["score"], covered_no_edit["train_reward"]) == ("covered", 0, 0)
     assert play(None, futures=[])["train_reward"] == play(None, futures=[covered, future("new", BAD)])["train_reward"] == 0
 
 
@@ -396,25 +396,31 @@ def test_unreadable_guard_source_excludes_episode_from_training(scripted, tmp_pa
     assert second["grade"]["verdict"] == "no change"
 
 
-def test_passing_pytest_tmp_path_is_not_a_refused_source_write(scripted, tmp_path):
+@pytest.mark.parametrize("reviewed", [False, True])
+def test_passing_pytest_tmp_path_is_not_a_refused_source_write(scripted, tmp_path, reviewed):
     _, task = scripted
     for folder in (tmp_path, *tmp_path.parents[:2]):
         folder.chmod(0o755)
     (task / "activate").write_text('export PATH="$TASK/env/bin:$PATH"\n')
     (task / "B/test_inherited.py").write_text(
-        "def test_existing(tmp_path):\n    (tmp_path / 'output.bin').write_bytes(b'x')\n"
-        "    assert (tmp_path / 'output.bin').stat().st_size == 1\n"
+        "from pathlib import Path\n"
+        "def test_existing(tmp_path):\n    Path('library-events.jsonl').write_text('event')\n    (tmp_path / 'output.bin').write_bytes(b'x')\n"
+        "    assert (tmp_path / 'output.bin').stat().st_size == 1\n    from lib import value\n    assert value() == 2\n"
     )
     env = MaintainerEnvironment(tasks_root=str(task.parent), sandbox_backend="local", max_turns=3, run_timeout=10)
     try:
-        hidden = dict(future("P", BAD), caught_by_suite=True)
+        hidden = dict(future("P", BAD), caught_by_suite=True, suite_catches=["test_inherited::test_existing"])
         ids, _ = env.reset(["Review."], [{"id": "demo", "answer": json.dumps([hidden])}])
-        cmd = {"name": "run_bash_command", "arguments": json.dumps({"command": "pytest test_inherited.py -q"})}
+        if reviewed:
+            read = {"name": "read_file", "arguments": json.dumps({"path": "lib.py"})}
+            env.step(ids, [""], [{"tool_calls": [{"id": "0", "function": read}]}])
+        cmd = {"name": "run_bash_command", "arguments": json.dumps({"command": "pytest test_inherited.py::test_existing -q"})}
         env.step(ids, [""], [{"tool_calls": [{"id": "1", "function": cmd}]}])
         traj = env.get_trajectories(ids)[0]
         assert "1 passed" in traj.messages[-1].content
         env.step(ids, ["Covered by test_existing."], [{}])
-        assert traj.info["grade"]["verdict"] == "covered" and traj.total_reward == 1
+        assert not traj.info["grade"]["refused_outside_write"]
+        assert traj.info["grade"]["verdict"] == "covered" and traj.total_reward == int(reviewed)
     finally:
         env.close()
 

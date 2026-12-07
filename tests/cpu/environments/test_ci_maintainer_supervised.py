@@ -59,8 +59,21 @@ def test_merged_export_renders_low_before_counting_and_keeps_all_three_epoch_ada
     recipe = Path(sft_rows.__file__).resolve().parents[1] / "examples/sft/gemma4/gemma4-26b-a4b-ci-maintainer-lora.yaml"
     config = yaml.safe_load(recipe.read_text())
     assert config["reasoning_effort_field"] == "reasoning_effort"
+    assert config["test_size"] is None and config["dataset"] == ["/tasks/sft-balanced"]
     assert config["save_strategy"] == "epoch" and "save_steps" not in config
     assert config["save_total_limit"] >= config["num_train_epochs"] == 3
+
+
+def test_merge_keeps_the_combined_demonstration_once_alongside_a_verified_catch(tmp_path):
+    labels = tmp_path / "labels"
+    labels.write_text(json.dumps(dict(id="a", repo="a/r", group="sft", held_out=False)) + "\n")
+    source = tmp_path / "input"
+    rows = [dict(id="a", repo="a/r", source="expert", actions=actions, messages=[], tools=[], size=n)
+            for n, actions in ((5, ["catch"]), (9, ["speed", "catch"]), (7, ["catch", "speed"]))]
+    source.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    dest = tmp_path / "merged"
+    sft_rows.merge_training_rows([source], labels, dest, lambda row: row["size"], None)
+    assert [(row["actions"], row["tokens"]) for row in sft_rows.jsonl(dest)] == [(["catch"], 5), (["catch", "speed"], 7)]
 
 
 def test_structured_public_reasoning_keeps_only_returned_text_once():

@@ -35,7 +35,7 @@ def main():
                 try:
                     refused = info.get('refused_outside_write') or attempted_source_write(episode.get('messages', []))
                     result['grade'] = env.grade_saved(episode['id'], info.get('tests', {}), futures[episode['id']],
-                                                      refused_outside_write=bool(refused))
+                                                      refused_outside_write=bool(refused), messages=episode.get('messages', []))
                 except SandboxInfraError as error:
                     result.update(grade=None, reason=str(error))
             elif rescore:

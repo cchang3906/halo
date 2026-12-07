@@ -339,6 +339,7 @@ def qualify(args, work, grader, result):
     if not expected:
         raise ValueError("the archived outcome map is empty")
     facts = read_json(task / "task.json")
+    replay.check_runtime(environment, facts)
     hidden = args.hidden.read_bytes()
     futures = read_futures(hidden, args.task.name)
     source = args.patch.read_bytes()

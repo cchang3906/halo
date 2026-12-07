@@ -1,12 +1,31 @@
 import argparse
 import hashlib
 import json
+import math
+import random
 from collections import Counter, defaultdict
 from pathlib import Path
 
 TRAIN_GROUPS = ("sft", "grpo", "check")
 NEEDS = {"sft": 70, "grpo": 60, "check": 60}
 CATEGORIES = ("needs_test", "speed", "covered")
+SEALED_CHECK_SPEED = frozenset({
+    "ESSS__oop-ext-37", "andersbogsnes__ml_tooling-752", "nipype__pydra-261",
+    "polkascan__py-scale-codec-72", "scikit-rf__scikit-rf-1256", "unt-libraries__django-invite-66",
+})
+GRPO_GUARD_HOLDS = frozenset({"owkin__PyDESeq2-356", "pydicom__pynetdicom-936"})
+FROZEN_REPOSITORIES = {
+    "datamodel-code-generator/datamodel-code-generator": "koxudaxi/datamodel-code-generator",
+    "scverse/pydeseq2": "owkin/pydeseq2",
+    "simplexlab/torchjd": "torchjd/torchjd",
+    "vega/altair": "altair-viz/altair",
+    "datachain-ai/datachain": "iterative/datachain",
+}
+
+
+def repository_key(name):
+    name = name.lower()
+    return FROZEN_REPOSITORIES.get(name, name)
 
 
 def rank(task):
@@ -17,6 +36,32 @@ def category(label):
     if label["kind"] == "covered":
         return "covered"
     return "speed" if label["verified_speed"] else "needs_test"
+
+
+def runnable_in_group(task_id, group):
+    if group == "check" and task_id in SEALED_CHECK_SPEED:
+        return False
+    return group != "grpo" or task_id not in GRPO_GUARD_HOLDS
+
+
+def balanced_order(categories, seed, block_size=1):
+    pools = {kind: [i for i, value in enumerate(categories) if value == kind] for kind in CATEGORIES}
+    if any(not pool for pool in pools.values()) or sum(map(len, pools.values())) != len(categories):
+        raise ValueError("balanced training requires verified rows for all three categories")
+    quantum = block_size // math.gcd(block_size, len(CATEGORIES))
+    draws = math.ceil(max(map(len, pools.values())) / quantum) * quantum
+    rng = random.Random(seed)
+    streams = []
+    for pool in pools.values():
+        stream = []
+        while len(stream) < draws:
+            rng.shuffle(pool)
+            stream.extend(pool)
+        streams.append(stream[:draws])
+    order = []
+    for triple in zip(*streams, strict=True):
+        order.extend(rng.sample(triple, len(triple)))
+    return order
 
 
 def read_rows(path):
@@ -47,7 +92,7 @@ def take(ids, n):
 def reserve_check(labels, eligible):
     by_repo = defaultdict(list)
     for task in sorted(eligible, key=rank):
-        by_repo[labels[task]["repo"].lower()].append(task)
+        by_repo[repository_key(labels[task]["repo"])].append(task)
     choices = {(0, 0): ()}
     for members in by_repo.values():
         costs = Counter(category(labels[t]) for t in members)
@@ -75,15 +120,15 @@ def initial(labels, sft_rows, slate):
     if len(required) != 41 or not required <= needs:
         raise ValueError("expected 41 original GRPO needs-a-test PRs")
     def repos(tasks):
-        return {labels[t]["repo"].lower() for t in tasks}
+        return {repository_key(labels[t]["repo"]) for t in tasks}
     fixed_repos = repos(rows | required)
-    check = reserve_check(labels, {t for t in (speed | covered) - rows if labels[t]["repo"].lower() not in fixed_repos})
+    check = reserve_check(labels, {t for t in (speed | covered) - rows if repository_key(labels[t]["repo"]) not in fixed_repos})
     protected = repos(check)
     sft = rows | take(covered - check, 5)
     grpo = required | (covered - check - sft) | (speed - check - sft)
-    grpo |= take((t for t in needs - required - sft if labels[t]["repo"].lower() not in protected), 19)
+    grpo |= take((t for t in needs - required - sft if repository_key(labels[t]["repo"]) not in protected), 19)
     used_repos = repos(sft | grpo)
-    check |= take((t for t in needs if labels[t]["repo"].lower() not in used_repos), 60)
+    check |= take((t for t in needs if repository_key(labels[t]["repo"]) not in used_repos), 60)
     result = {t: "test" if r["held_out"] else "not_used" for t, r in labels.items()}
     for group, keys in (("sft", sft), ("grpo", grpo), ("check", check)):
         result.update(dict.fromkeys(keys, group))
@@ -98,7 +143,7 @@ def validate(labels, groups):
             raise ValueError(f"{key} crosses the fixed train/test split")
         if group not in (*TRAIN_GROUPS, "not_used", "test"):
             raise ValueError(f"{key} has an unknown group")
-        repositories[group].add(row["repo"].lower())
+        repositories[group].add(repository_key(row["repo"]))
     if repositories["check"] & (repositories["sft"] | repositories["grpo"]):
         raise ValueError("CHECK shares a repository with SFT or GRPO")
     if repositories["test"] & set.union(set(), *(repositories[g] for g in (*TRAIN_GROUPS, "not_used"))):
@@ -112,17 +157,17 @@ def expand(labels, previous):
     for task, row in labels.items():
         old = previous.get(task)
         if old is not None:
-            if old["repo"].lower() != row["repo"].lower() or old["held_out"] != row["held_out"]:
+            if repository_key(old["repo"]) != repository_key(row["repo"]) or old["held_out"] != row["held_out"]:
                 raise ValueError(f"{task} changed repository or split")
             if category(row) != old["category"] and (old["category"], category(row)) != ("needs_test", "speed"):
                 raise ValueError(f"{task} lost or changed a frozen qualification")
         groups[task] = old["group"] if old is not None else ("test" if row["held_out"] else "not_used")
     validate(labels, groups)
     counts = Counter((group, category(labels[t])) for t, group in groups.items())
-    repos = {g: {labels[t]["repo"].lower() for t in groups if groups[t] == g} for g in TRAIN_GROUPS}
+    repos = {g: {repository_key(labels[t]["repo"]) for t in groups if groups[t] == g} for g in TRAIN_GROUPS}
 
     def compatible(task, group):
-        repo = labels[task]["repo"].lower()
+        repo = repository_key(labels[task]["repo"])
         if group == "check":
             return repo not in repos["sft"] and repo not in repos["grpo"]
         return repo not in repos["check"]
@@ -130,7 +175,7 @@ def expand(labels, previous):
     def assign(task, group):
         groups[task] = group
         counts[group, category(labels[task])] += 1
-        repos[group].add(labels[task]["repo"].lower())
+        repos[group].add(repository_key(labels[task]["repo"]))
 
     order = sorted((t for t, group in groups.items() if group == "not_used"), key=rank)
     for task in order:
@@ -166,9 +211,21 @@ def main():
     ordered = sorted(labels, key=rank)
     index = [dict(labels[t], group=groups[t], category=category(labels[t]),
                   covered_and_speed=labels[t]["kind"] == "covered" and labels[t]["verified_speed"]) for t in ordered]
+    for row in index:
+        if row['id'] in SEALED_CHECK_SPEED:
+            if row['group'] != 'check' or row['category'] != 'speed':
+                raise ValueError(f"{row['id']} changed its sealed CHECK speed assignment")
+            row['sealed_final_speed'] = True
+        if row["group"] == "grpo" and not runnable_in_group(row["id"], row["group"]):
+            row["grpo_hold"] = "uncached_guard_cost"
     write_rows(args.out / "index.jsonl", index)
     for group in (*TRAIN_GROUPS, "not_used", "test"):
-        write_rows(args.out / f"{group}-tasks.jsonl", (tasks[t] for t in ordered if groups[t] == group))
+        write_rows(args.out / f"{group}-tasks.jsonl",
+                   (tasks[t] for t in ordered if groups[t] == group and runnable_in_group(t, group)))
+    final = [r for r in index if (r["group"] == "test" or r.get("sealed_final_speed"))
+             and r.get("verified_for_assigned_category", True)]
+    write_rows(args.out / "final-tasks.jsonl", (tasks[r["id"]] for r in final))
+    write_rows(args.out / "final-speed-tasks.jsonl", (tasks[r["id"]] for r in final if r["category"] == "speed"))
     summary = {g: dict(Counter(r["category"] for r in index if r["group"] == g)) for g in (*TRAIN_GROUPS, "not_used", "test")}
     (args.out / "counts.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
 

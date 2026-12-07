@@ -44,6 +44,34 @@ def cleanup(base, work):
     return json.loads(proc.stdout)
 
 
+@pytest.mark.parametrize(('command', 'modified', 'denied'), [
+    ('pytest tests/test_solver.py::test_one -vv', False, False),
+    ('pytest tests/test_solver.py -q 2>&1', False, False),
+    ('pytest tests/test_solver.py -q', True, True),
+    ('echo side-effect > events.jsonl', False, True),
+    ('pytest tests/test_solver.py; echo extra', False, True),
+    ('pytest --junitxml=events.jsonl tests/test_solver.py', False, True),
+])
+def test_audit_generated_suite_output(checkout, command, modified, denied):
+    base, work = checkout
+    log = work / 'reports' / 'events.jsonl'
+    log.parent.mkdir()
+    log.write_text('event')
+    if modified:
+        (work / 'tests/test_solver.py').write_text('modified')
+    flags = ['--write-audit']
+    if replay.plain_pytest(command):
+        flags.append('--pytest-artifacts')
+    result = subprocess.run([sys.executable, '-I', '-S', '-', '--restore-workspace', str(base), 'case', *flags],
+                            cwd=work, input=Path(replay.__file__).read_bytes(), capture_output=True, check=True)
+    assert json.loads(result.stdout)['refused_outside_write'] is denied
+    assert not log.parent.exists()
+    (work / 'lib/solver.py').write_text('changed source')
+    result = subprocess.run([sys.executable, '-I', '-S', '-', '--restore-workspace', str(base), 'case', *flags],
+                            cwd=work, input=Path(replay.__file__).read_bytes(), capture_output=True, check=True)
+    assert json.loads(result.stdout)['refused_outside_write']
+
+
 def test_shell_keeps_only_test_edits(checkout):
     base, work = checkout
     (work / "lib/solver.py").write_bytes(b"modified\n")

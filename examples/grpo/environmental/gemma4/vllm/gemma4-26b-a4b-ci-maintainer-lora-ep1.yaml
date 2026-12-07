@@ -16,8 +16,9 @@ lora_target_modules:
 - o_proj
 
 environment_type: ci_maintainer
-max_turns: 20
+max_turns: 30
 environment_kwargs:
+  network: monitored
   reasoning_effort: low
   tasks_root: /tasks/tasks
   code_timeout: 180.0
@@ -47,10 +48,10 @@ rollout_max_tokens: 8192
 rollout_max_episode_tokens: 65536
 rollout_reasoning_end_token: "<channel|>"
 
-enable_prefetch: true
+enable_prefetch: false
 
 dataset:
-- /tasks/grpo-tasks.jsonl
+- /tasks/grpo-monitored-tasks.jsonl
 context_fields:
 - id
 max_prompt_length: null
@@ -80,6 +81,7 @@ per_device_eval_batch_size: 1
 eval_rollout_batch_size: 8
 gradient_accumulation_steps: 32
 max_steps: 24
+seed: 0
 learning_rate: 1.0e-05
 lr_scheduler_type: cosine
 warmup_steps: 2

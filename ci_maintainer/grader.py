@@ -58,13 +58,14 @@ def unchanged_grade(futures, refused_write=False):
     breaks = [f for f in futures if f['reproduces']]
     covered = bool(breaks) and all(f.get('caught_by_suite') for f in breaks) and not refused_write
     return {'verdict': 'covered' if covered else 'no change', 'score': 0.0, 'main': 0.0, 'speed': 0.0,
-            'guards': [], 'train_reward': float(covered), 'refused_outside_write': bool(refused_write)}
+            'guards': [], 'train_reward': 0.0, 'refused_outside_write': bool(refused_write)}
 
 
 def grade(spec):
     task, session = Path(spec['task_dir']), Path.cwd()
     base, work = task / 'B', session / '.grade'
     facts = json.loads((task / 'task.json').read_text(encoding='utf-8'))
+    rs.check_runtime(task / 'env', facts)
     reference = json.loads((task / 'base-outcomes.json').read_text(encoding='utf-8'))
     base_files, session_files = set(rs.files(base)), set(rs.files(session))
 

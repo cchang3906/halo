@@ -56,9 +56,42 @@ def test_speed_promotion_refills_existing_group_and_keeps_check_repositories_sep
     assert groups == split.expand(dict(reversed(list(labels.items()))), before)
 
 
-def test_grpo_recipe_uses_all_assigned_prs_without_an_implicit_resplit():
+def test_grpo_recipe_uses_the_manifest_without_an_implicit_resplit():
     root = Path(split.__file__).resolve().parents[1]
     path = root / "examples/grpo/environmental/gemma4/vllm/gemma4-26b-a4b-ci-maintainer-lora-ep1.yaml"
     recipe = yaml.safe_load(path.read_text(encoding="utf-8"))
     assert recipe["dataset"] == ["/tasks/grpo-tasks.jsonl"]
     assert recipe.get("test_size") is None and recipe["eval_strategy"] == "no"
+
+
+def test_guard_cost_holds_stay_assigned_and_verified_but_leave_the_grpo_dataset(tmp_path, monkeypatch):
+    ids = ["pydicom__pynetdicom-936", "owkin__PyDESeq2-356", "other-1"]
+    labels = [dict(id=key, repo=f"org/{key}", held_out=False, kind="strengthen", verified_speed=True)
+              for key in ids]
+    source, previous, empty, output = [tmp_path / name for name in ("labels", "previous", "empty", "output")]
+    split.write_rows(source, labels)
+    split.write_rows(previous, [dict(row, group="grpo", category="speed") for row in labels])
+    split.write_rows(empty, [])
+    monkeypatch.setattr("sys.argv", ["choice_split", *map(str, (source, empty, empty, source, empty, output)),
+                                     "--previous-index", str(previous)])
+    split.main()
+    index = split.by_id(split.read_rows(output / "index.jsonl"))
+    assert all(row["group"] == "grpo" and row["verified_speed"] for row in index.values())
+    assert {k for k, row in index.items() if row.get("grpo_hold")} == set(ids[:2])
+    assert list(split.by_id(split.read_rows(output / "grpo-tasks.jsonl"))) == ["other-1"]
+
+
+def test_repository_transfer_cannot_cross_the_frozen_groups(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(split.__file__).resolve().parent))
+    import covered_cases
+    from rebench_cases import held_out
+
+    for new, old in split.FROZEN_REPOSITORIES.items():
+        assert held_out(new.upper()) == held_out(old)
+        assert covered_cases.pr_key(new, 1) == covered_cases.pr_key(old, 1)
+    labels = {
+        "old": {"repo": "owkin/PyDESeq2", "held_out": False},
+        "new": {"repo": "scverse/PyDESeq2", "held_out": False},
+    }
+    with pytest.raises(ValueError, match="CHECK shares a repository"):
+        split.validate(labels, {"old": "sft", "new": "check"})

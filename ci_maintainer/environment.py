@@ -14,7 +14,8 @@ from pathlib import Path
 
 from ci_maintainer.grader import GUARD_BUDGET, VIOLATION_SCORE, unchanged_grade
 from ci_maintainer.network import ISOLATED_ENV, OFFLINE_ENV, NetworkTrace
-from ci_maintainer.replay_suite import writable_test
+from ci_maintainer.replay_suite import plain_pytest, writable_test
+from ci_maintainer.sft_rows import settle_covered_review
 from halo.environments.episodes.episode_keys import ANSWER_KEY, CONTEXT_KEY, SANDBOX_FAULT_KEY, SOLVE_RATE_KEY
 from halo.environments.episodes.episode_scoring import EpisodeGrade
 from halo.environments.episodes.messages import Message, StepOutcome
@@ -351,13 +352,16 @@ class MaintainerEnvironment(SweEnvironment):
         try:
             output = run_code_via_sandbox(script, session, timeout=self.code_timeout * CPU_SECONDS_PER_SECOND, language='bash')
         finally:
-            notices, refused = self._restore(session, task, task_id)
+            suite = plain_pytest(command)
+            notices, refused = self._restore(session, task, task_id, suite)
             if refused:
                 trajectory.info['refused_outside_write'] = True
-        return f'Workspace changes undone: {", ".join(map(repr, notices))}\n{output}' if notices else output
+        prefix = 'Test artifacts cleared' if suite and not refused else 'Workspace changes undone'
+        return f'{prefix}: {", ".join(map(repr, notices))}\n{output}' if notices else output
 
-    def _restore(self, session, task, task_id):
-        restore = shlex.join([f'{task}/env/bin/python', '-I', '-S', '-', '--restore-workspace', f'{task}/B', task_id, '--write-audit'])
+    def _restore(self, session, task, task_id, suite=False):
+        argv = [f'{task}/env/bin/python', '-I', '-S', '-', '--restore-workspace', f'{task}/B', task_id, '--write-audit']
+        restore = shlex.join(argv + (['--pytest-artifacts'] if suite else []))
         result = session.run(f'exec {restore}', stdin=REPLAY, language='bash', timeout=self.code_timeout)
         if result.agent_fault or result.stderr.startswith('working directory tampered:'):
             raise SandboxAgentFault(result.agent_fault or result.stderr[:300])
@@ -426,6 +430,8 @@ class MaintainerEnvironment(SweEnvironment):
             info['grade'] = report
             if not report['network_use']:
                 return self._invalid_grade(trajectory, str(broke))
+        if report.get('verdict') == 'covered':
+            settle_covered_review(report, [m.to_dict() for m in trajectory.messages], futures)
         info['grade'] = report
         if report.get('network_trace_missing') and not report.get('network_use'):
             return self._invalid_grade(trajectory, 'missing network trace')
@@ -468,12 +474,13 @@ class MaintainerEnvironment(SweEnvironment):
         except (IndexError, ValueError) as broke:
             raise SandboxInfraError(f'the grader gave no report: {result.stdout[-300:] or result.stderr[-300:]}') from broke
 
-    def grade_saved(self, task_id, tests, futures, *, refused_outside_write=False):
+    def grade_saved(self, task_id, tests, futures, *, refused_outside_write=False, messages=()):
         session = self._open_workspace(task_id)
         try:
             for path, content in tests.items():
                 session.write_file(path, content)
-            return self._grade(session, task_id, futures, {'refused_outside_write': refused_outside_write})
+            report = self._grade(session, task_id, futures, {'refused_outside_write': refused_outside_write})
+            return settle_covered_review(report, messages, futures)
         finally:
             session.close()
 
@@ -484,6 +491,7 @@ class MaintainerEnvironment(SweEnvironment):
             metrics[SOLVE_RATE_KEY] = float(grade['train_reward'] > 0)
             metrics.update({f'outcome/{name.replace(" ", "_")}': float(grade['verdict'] == name) for name in OUTCOMES})
             metrics.update({'outcome/network_use': float(bool(grade.get('network_use'))),
+                            'outcome/reviewed_cover': float(grade.get('reviewed_cover') is True),
                             'outcome/main': grade.get('main', 0.0), 'outcome/speed': grade.get('speed', 0.0)})
         return metrics
 

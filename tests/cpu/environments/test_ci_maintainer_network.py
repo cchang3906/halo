@@ -189,6 +189,7 @@ def test_monitored_training_counts_episodes_per_step_in_production_hook(monkeypa
     monkeypatch.setattr(train, "install_strace", lambda: None)
     checked_datasets = []
     monkeypatch.setattr(train, "verify_admission", checked_datasets.append)
+    monkeypatch.setattr(train, "verify_dataset", lambda path, stages: None)
     env = SimpleNamespace(environment_type="ci_maintainer", environment_kwargs={"network": "monitored"})
     rollouts = SimpleNamespace(enable_prefetch=False)
     settings = SimpleNamespace(

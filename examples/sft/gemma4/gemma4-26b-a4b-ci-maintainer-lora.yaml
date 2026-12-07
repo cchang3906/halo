@@ -5,11 +5,11 @@ force_chat_template: true
 attn_implementation: sdpa
 
 dataset:
-- /tasks/sessions.jsonl
+- /tasks/sft-balanced
 conversation_field: messages
 tools_field: tools
 reasoning_effort_field: reasoning_effort
-test_size: 0.05
+test_size: null
 
 expert_parallel_size: 1
 max_length: 32768

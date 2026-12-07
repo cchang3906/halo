@@ -102,7 +102,8 @@ def test_missing_runtime_is_not_reported_as_outbound(tmp_path):
 def test_admission_artifact_filters_original_rows_and_binds_actual_dataset(tmp_path, monkeypatch):
     baseline = import_module("ci_maintainer.monitored_baseline")
     source = tmp_path / "grpo-tasks.jsonl"
-    source.write_text('{"id":"eligible","prompt":"Keep this."}\n{"id":"blocked","prompt":"Drop this."}\n')
+    source.write_text('{"id":"eligible","prompt":"Keep this."}\n{"id":"blocked","prompt":"Drop this."}\n'
+                      '{"id":"owkin__PyDESeq2-356","prompt":"Slow guard."}\n')
     rows = baseline.read_dataset(source)
     passed = {
         "id": "eligible",
@@ -114,11 +115,28 @@ def test_admission_artifact_filters_original_rows_and_binds_actual_dataset(tmp_p
     failed = dict(passed, id="blocked", status="outbound", network_use=["192.0.2.1"])
     output = tmp_path / "gate"
     output.mkdir()
-    baseline.write_admission(output, rows, [passed, failed])
+    held = dict(passed, id="owkin__PyDESeq2-356")
+    reports = [passed, failed, held]
+    assert baseline.admitted(held)
+    baseline.write_admission(output, rows, reports)
     dataset = output / "grpo-monitored-tasks.jsonl"
     assert dataset.read_text() == '{"id":"eligible","prompt":"Keep this."}\n'
+    before_hold = tmp_path / "before-hold"
+    before_hold.mkdir()
+    with monkeypatch.context() as prior:
+        prior.setattr(baseline, "runnable_in_group", lambda *_: True)
+        baseline.write_admission(before_hold, rows, reports)
+    with pytest.raises(ValueError, match="differ from the admitted baseline cases"):
+        baseline.verify_admission([before_hold / baseline.DATASET])
     train = import_module("ci_maintainer.train")
+    isolated = SimpleNamespace(environment_type="ci_maintainer", environment_kwargs={"network": "isolated"})
+    with pytest.raises(ValueError, match="GRPO guard cost hold.*PyDESeq2-356"):
+        train.configure_trainer(object, isolated, None, None, dataset=[str(source)])
+    assert train.configure_trainer(object, isolated, None, None, dataset=str(dataset)) is object
     installed = []
+    from ci_maintainer.sweep_admission import source_hashes
+    dataset.with_suffix('.sweep.json').write_text(json.dumps(dict(
+        stage='grpo', ids=['eligible'], source_sha256=source_hashes(), dataset_sha256=baseline.replay.sha(dataset))))
     monkeypatch.setattr(train, "install_strace", lambda: installed.append(True))
     env = SimpleNamespace(environment_type="ci_maintainer", environment_kwargs={"network": "monitored"})
     rollouts = SimpleNamespace(enable_prefetch=False)

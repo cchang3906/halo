@@ -88,7 +88,8 @@ def paid(kind, grade):
     if saved_seconds(grade) > 0:
         return True
     if kind == 'covered':
-        return action(grade) == 'no edit' and not grade.get('refused_outside_write')
+        return (action(grade) == 'no edit' and grade.get('reviewed_cover') is True
+                and not grade.get('refused_outside_write'))
     return grade['verdict'] == 'catch' and any(grade.get('clean_caught', {}).values())
 
 
@@ -107,6 +108,33 @@ def outcome_counts(grades):
 
 def mean(values):
     return sum(values) / len(values) if values else None
+
+
+def choice_scores(by_pr, labels):
+    result = {}
+    for category in ('needs_test', 'speed', 'covered'):
+        per_pr = []
+        n = missing = 0
+        for task, grades in by_pr.items():
+            if labels[task].get('category') != category or not labels[task].get('verified_for_assigned_category'):
+                continue
+            n += 1
+            valid = [g for g in grades if g is not None]
+            missing += len(grades) - len(valid)
+            if not valid:
+                continue
+            if category == 'speed':
+                successes = [saved_seconds(g) > 0 for g in valid]
+            elif category == 'covered':
+                successes = [paid('covered', g) for g in valid]
+            else:
+                successes = [clean_grade(g) and g['verdict'] == 'catch' and any(g.get('clean_caught', {}).values())
+                             for g in valid]
+            per_pr.append(mean(successes))
+        result[category] = dict(prs=n, scored_prs=len(per_pr), unscored_sessions=missing, success=mean(per_pr))
+    scores = [v['success'] for v in result.values()]
+    result['macro_success'] = mean(scores) if all(s is not None for s in scores) else None
+    return result
 
 
 def shares(pairs):
@@ -142,6 +170,16 @@ def report(sessions, labels, baseline=None):
         by_pr[label['id']].append(grade)
     per_pr = {task: dict(repo=by_id[task]['repo'], held_out=by_id[task]['held_out'], green=by_id[task].get('green'),
                          **outcome_counts(grades)) for task, grades in by_pr.items()}
+    speed_ids = [t for t in per_pr if by_id[t].get('category') == 'speed'
+                 and by_id[t].get('verified_for_assigned_category')]
+    scored_choices = choice_scores(by_pr, by_id)
+    verified_speed = {
+        'prs': len(speed_ids),
+        'repositories': len({by_id[t]['repo'].lower() for t in speed_ids}),
+        'prs_with_speedup': sum(per_pr[t]['verified_speedups'] > 0 for t in speed_ids),
+        'mean_pr_session_success': scored_choices['speed']['success'],
+        'unscored': sum(per_pr[t]['unscored'] for t in speed_ids),
+    }
     health = {}
     for green, name in ((True, 'green'), (False, 'pre_existing_failures'), (None, 'unknown')):
         selected = [grades for task, grades in by_pr.items() if by_id[task]['held_out'] and by_id[task].get('green') is green]
@@ -156,6 +194,8 @@ def report(sessions, labels, baseline=None):
                   'lost_guard': sum(lost_guard(grade) for grade in graded),
                   'seconds_saved': sum(savings)},
         'per_pr': per_pr,
+        'verified_speed_opportunities': verified_speed,
+        'choice_scores': scored_choices,
         'held_out_ci': health,
         'baseline': None,
     }

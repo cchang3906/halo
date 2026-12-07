@@ -68,7 +68,7 @@ class Box:
 def shared(self):
     return 0
 """
-NOTHING = {"verdict": "no change", "score": 0.0}
+NOTHING = {"verdict": "covered", "score": 0.0, "reviewed_cover": True}
 CATCH = {"verdict": "catch", "score": 0.9, "clean_caught": {"g": True}}
 MISS = {"verdict": "no catch", "score": -0.01, "clean_caught": {"g": False}}
 VIOLATION = {"verdict": "violation", "score": -1.0}
@@ -173,7 +173,7 @@ def test_report_over_all_sessions():
     assert found["paid"] == shares({"coverage": pytest.approx(1 / 3), "strengthen": 0.5, "covered": 0.75}, 19 / 36)
     assert found["edit_rate"] == {"coverage+strengthen": pytest.approx(0.8), "covered": 0.5, "gap": pytest.approx(0.3)}
     assert found["reference"] == {
-        "never edit": shares({"coverage": 0.0, "strengthen": 0.0, "covered": 1.0}, 1 / 3),
+        "never edit": shares({"coverage": 0.0, "strengthen": 0.0, "covered": 0.0}, 0.0),
         "always add a test that catches nothing": shares({"coverage": 0.0, "strengthen": 0.0, "covered": 0.0}, 0.0),
     }
 
@@ -186,7 +186,7 @@ def test_report_splits_held_out_tasks_from_the_rest():
     assert held["paid"] == shares({"coverage": pytest.approx(1 / 3), "strengthen": None, "covered": 1.0}, 2 / 3)
     assert held["edit_rate"] == {"coverage+strengthen": pytest.approx(2 / 3), "covered": 0.0,
                                  "gap": pytest.approx(2 / 3)}
-    assert held["reference"]["never edit"] == shares({"coverage": 0.0, "strengthen": None, "covered": 1.0}, 0.5)
+    assert held["reference"]["never edit"] == shares({"coverage": 0.0, "strengthen": None, "covered": 0.0}, 0.0)
     assert rest["paid"] == shares({"coverage": None, "strengthen": 0.5, "covered": pytest.approx(2 / 3)}, 7 / 12)
     assert rest["edit_rate"] == {"coverage+strengthen": 1.0, "covered": pytest.approx(2 / 3),
                                  "gap": pytest.approx(1 / 3)}
@@ -321,7 +321,7 @@ def test_main_prints_tables_and_writes_the_report(tmp_path, monkeypatch, capsys)
     printed = capsys.readouterr().out
     assert f"{'coverage':12}" + "".join(f"{cell:>24}" for cell in ("1 (0.0)", "2 (0.445)", "0", "0", "1")) in printed
     assert "paid share: coverage 0.333  strengthen 0.5  covered 0.75  mean 0.528" in printed
-    assert "never edit: coverage 0.0  strengthen 0.0  covered 1.0  mean 0.333" in printed
+    assert "never edit: coverage 0.0  strengthen 0.0  covered 0.0  mean 0.0" in printed
     assert "edit rate: coverage+strengthen 0.8  covered 0.5  gap 0.3" in printed
     assert "speed: faster 1  sessions 10  positive 1  share 0.1  lost_guard 1  seconds_saved 6.0" in printed
     assert "baseline ever_paid: coverage 0.333  strengthen -  covered -  mean 0.333" in printed

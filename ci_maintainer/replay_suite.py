@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -33,6 +34,38 @@ def writable_test(name):
     return (is_test_file(rel) and not rel.is_absolute() and not PureWindowsPath(name).drive
             and '\\' not in name and '\0' not in name and '..' not in rel.parts
             and '.git' not in rel.parts and rel.parts[0] not in RESERVED)
+
+
+def plain_pytest(command):
+    if not isinstance(command, str):
+        return False
+    command = command.strip().removesuffix('2>&1').rstrip()
+    if not command or re.search(r'[\n\r;&|<>$`\\]', command):
+        return False
+    try:
+        args = shlex.split(command)
+    except ValueError:
+        return False
+    while args and (re.fullmatch(r'DJANGO_SETTINGS_MODULE=[\w.]+', args[0]) or
+                    (re.fullmatch(r'PYTHONPATH=[\w./:]+', args[0]) and
+                     all(p and not p.startswith('/') and '..' not in PurePosixPath(p).parts
+                         for p in args[0][11:].split(':')))):
+        args.pop(0)
+    if args[:3] in (['python', '-m', 'pytest'], ['python3', '-m', 'pytest']):
+        args = args[2:]
+    if not args or args.pop(0) != 'pytest':
+        return False
+    while args:
+        arg = args.pop(0)
+        if arg in ('-q', '-v', '-vv', '-s', '-x', '--verbose', '--disable-warnings', '--collect-only', '--tb=short'):
+            continue
+        if arg in ('-k', '-m') and args and re.fullmatch(r'[\w .()-]+', args[0]):
+            args.pop(0)
+            continue
+        if (arg.startswith(('/', '-')) or '..' in PurePosixPath(arg).parts
+                or not re.fullmatch(r'[\w./:\[\],-]+', arg)):
+            return False
+    return True
 
 
 def edit_mismatch(text, old):
@@ -110,7 +143,7 @@ def apply_test_edit(base, name, old, new):
     return None
 
 
-def restore_workspace(base, work, task_id):
+def restore_workspace(base, work, task_id, suite_artifacts=None):
     if not base.is_dir() or base == work or base in work.parents or work in base.parents:
         raise ValueError('workspace restoration requires a separate, existing base checkout')
     changed = []
@@ -164,6 +197,8 @@ def restore_workspace(base, work, task_id):
                 if old is None and not any(dst.iterdir()):
                     dst.rmdir()
                     changed.append(rel.as_posix())
+                    if suite_artifacts is not None:
+                        suite_artifacts.add(rel.as_posix())
                 else:
                     if old and after == stat.S_IFDIR and live_mode not in (mode, mode | 0o700):
                         changed.append(rel.as_posix())
@@ -183,6 +218,8 @@ def restore_workspace(base, work, task_id):
             remove(dst, new)
             if old:
                 shutil.copy2(src, dst, follow_symlinks=False)
+            elif suite_artifacts is not None and after == stat.S_IFREG and new.st_nlink == 1:
+                suite_artifacts.add(rel.as_posix())
             changed.append(rel.as_posix())
 
     visit(Path(), {p.name: p.lstat() for p in base.iterdir()})
@@ -206,6 +243,12 @@ def outcomes(xml):
         if key not in result or RANK[kind] > RANK[result[key]]:
             result[key] = kind
     return result
+
+
+def check_runtime(environment, facts):
+    if facts.get('requires_readonly_environment'):
+        if os.name != 'posix' or os.geteuid() == 0 or not (os.statvfs(environment).f_flag & os.ST_RDONLY):
+            raise ValueError('this task requires an unprivileged process and a read-only environment mount')
 
 
 def pytest_launch(python, tree, env):
@@ -284,15 +327,22 @@ if __name__ == '__main__':
         if sys.argv[0] != '-' or not sys.flags.isolated:
             sys.exit('Workspace restoration runs only through the isolated sandbox input.')
         base = Path(sys.argv[2]).resolve(strict=True)
-        paths = restore_workspace(base, Path.cwd(), sys.argv[3])
+        artifacts = set()
+        suite = '--pytest-artifacts' in sys.argv[4:]
+        paths = restore_workspace(base, Path.cwd(), sys.argv[3], artifacts if suite else None)
         restored = [p for p in paths
                     if not p.startswith('.') or (base / p.split('/')[0]).exists()]
         notices = restored[:8] + ([f'({len(restored) - 8} more)'] if len(restored) > 8 else [])
         if '--write-audit' in sys.argv[4:]:
+            if artifacts:
+                submitted = {p for p in files(Path.cwd()) if writable_test(p.as_posix())}
+                inherited = {p for p in files(base) if writable_test(p.as_posix())}
+                if submitted != inherited or any(not filecmp.cmp(base / p, p, shallow=False) for p in submitted):
+                    artifacts.clear()
             refused = any(not writable_test(p) and (
                 (base / p).exists() or not ({'__pycache__', '.pytest_cache'} & set(Path(p).parts)
                                             or Path(p).name == '.coverage' or Path(p).name.startswith('.coverage.')))
-                          for p in paths)
+                          for p in paths if p not in artifacts)
             response = {'notices': notices, 'refused_outside_write': refused}
         else:
             response = notices

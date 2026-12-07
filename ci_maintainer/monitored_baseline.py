@@ -10,9 +10,10 @@ from pathlib import Path
 from xml.etree.ElementTree import ParseError
 
 from ci_maintainer import replay_suite as replay
+from ci_maintainer.choice_split import runnable_in_group
 from ci_maintainer.environment import UnprivilegedSandbox
 from ci_maintainer.grader import junit_target
-from ci_maintainer.network import OFFLINE_ENV
+from ci_maintainer.network import ISOLATED_ENV, OFFLINE_ENV
 from halo.environments.sandbox.results import SandboxAgentFault, SandboxInfraError
 
 DATASET = "grpo-monitored-tasks.jsonl"
@@ -20,13 +21,13 @@ REPORT = "monitored-baseline.jsonl"
 ADMISSION = "grpo-monitored-admission.json"
 
 
-def command_for(task, workdir, facts, suite):
+def command_for(task, workdir, facts, suite, network="monitored", *, staged=False):
     tree = Path(workdir) / "checkout"
     env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         **facts.get("env", {}),
         "JAX_PLATFORMS": "cpu",
-        **OFFLINE_ENV,
+        **(OFFLINE_ENV if network == "monitored" else ISOLATED_ENV),
     }
     if facts.get("source_dir"):
         env["REPLAY_PRE"] = "{tree}/" + facts["source_dir"]
@@ -39,7 +40,8 @@ def command_for(task, workdir, facts, suite):
         *suite,
         f"--junitxml={Path(workdir) / 'outcomes.xml'}",
     ]
-    return f"{copy} && cd {shlex.quote(str(tree))} && exec {shlex.join(argv)}"
+    run = f"cd {shlex.quote(str(tree))} && exec {shlex.join(argv)}"
+    return run if staged else f"{copy} && {run}"
 
 
 def status_mismatches(base, archived, observed):
@@ -63,7 +65,7 @@ def status_mismatches(base, archived, observed):
     ]
 
 
-def check_case(task, scope, timeout):
+def check_case(task, scope, timeout, network="monitored"):
     task = task.absolute()
     report = {
         "id": task.name,
@@ -114,8 +116,8 @@ def check_case(task, scope, timeout):
     session = result = content = None
     error = None
     try:
-        with UnprivilegedSandbox(network="monitored", memory_limit_mb=0).open_session() as session:
-            result = session.run(command_for(task, session.workdir, facts, suite), language="bash", timeout=timeout)
+        with UnprivilegedSandbox(network=network, memory_limit_mb=0).open_session() as session:
+            result = session.run(command_for(task, session.workdir, facts, suite, network), language="bash", timeout=timeout)
             content = session.read_file("outcomes.xml")
     except (OSError, ValueError, SandboxAgentFault, SandboxInfraError) as failure:
         error = str(failure)
@@ -123,7 +125,7 @@ def check_case(task, scope, timeout):
     report.update(
         seconds=round(time.monotonic() - started, 3),
         network_use=sorted(trace.destinations) if trace else [],
-        network_trace_missing=trace is None or trace.missing or not trace.commands,
+        network_trace_missing=network == "monitored" and (trace is None or trace.missing or not trace.commands),
         pytest_exit=result.returncode if result is not None else None,
     )
     if content is not None:
@@ -180,6 +182,10 @@ def admitted(report):
     )
 
 
+def approved_ids(reports):
+    return [report["id"] for report in reports if admitted(report) and runnable_in_group(report["id"], "grpo")]
+
+
 def write_admission(output, rows, reports):
     if [case_id for case_id, _ in rows] != [report["id"] for report in reports]:
         raise ValueError("baseline reports must cover every GRPO input row in order")
@@ -187,7 +193,7 @@ def write_admission(output, rows, reports):
     with report_path.open("x", encoding="utf-8", newline="\n") as stream:
         for report in reports:
             stream.write(json.dumps(report) + "\n")
-    approved = [report["id"] for report in reports if admitted(report)]
+    approved = approved_ids(reports)
     approved_set = set(approved)
     with filtered.open("xb") as stream:
         for case_id, line in rows:
@@ -218,7 +224,7 @@ def verify_admission(sources):
         if replay.sha(dataset) != manifest["dataset_sha256"] or replay.sha(report_path) != manifest["report_sha256"]:
             raise ValueError("SHA-256 mismatch in the monitored GRPO admission artifacts")
         reports = [json.loads(line) for line in report_path.read_bytes().splitlines() if line.strip()]
-        approved = [report["id"] for report in reports if admitted(report)]
+        approved = approved_ids(reports)
         if (
             len({report["id"] for report in reports}) != len(reports)
             or [case_id for case_id, _ in read_dataset(dataset)] != approved
