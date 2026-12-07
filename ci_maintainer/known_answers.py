@@ -1,6 +1,7 @@
 import argparse
 import io
 import json
+import platform
 import shlex
 import shutil
 import subprocess
@@ -88,7 +89,21 @@ def check_control(item, root, timeout):
     network = 'monitored' if stage == 'grpo' else 'isolated'
     facts = json.loads((task/'task.json').read_bytes())
     reference = json.loads((task/'base-outcomes.json').read_bytes())
-    scope = item.get('scope') or ['-q','-p','no:cacheprovider','--continue-on-collection-errors',*archived_scope(base, reference)]
+    scope = item.get('scope')
+    if not scope:
+        named = [k for k in reference if not k.startswith('::')]
+        try:
+            paths = set(archived_scope(base, named))
+        except ValueError:
+            paths = {k.split('.',1)[0].split('::',1)[0] for k in named}
+            if not paths or any(not p or not (base/p).is_dir() for p in paths):
+                paths = {'.'}
+        for key in reference.keys() - set(named):
+            name = key[2:].replace('.', '/')
+            match = next((p for p in [name, name+'.py'] if (base/p).exists()), None)
+            paths.add(match or (name.split('/')[0] if (base/name.split('/')[0]).is_dir() else '.'))
+        paths = {p for p in paths if not any(other != p and Path(other) in Path(p).parents for other in paths)}
+        scope = ['-q','-p','no:cacheprovider','--continue-on-collection-errors',*sorted(paths)]
     baseline = check_case(task, {'pytest_args':scope, 'source':'frozen suite'}, timeout, network)
     if baseline['status'] != 'passed':
         return {'passed':False, 'reason':'visible suite: '+baseline['status'], 'baseline':baseline}
@@ -153,7 +168,7 @@ def check_control(item, root, timeout):
                 (kind == 'speed' or item.get('speed_patch')) and saved_seconds(grade) <= 0):
             return {'passed':False,'reason':'historical answer or speed control failed','gold':grade}
     return {'passed':True, 'reason':'passed', 'archived_tests':len(reference), 'review_reward':reviewed['train_reward'],
-            'known_main':main, 'known_speed':speed}
+            'known_main':main, 'known_speed':speed, 'baseline':baseline}
 
 
 def run(args):
@@ -168,7 +183,7 @@ def run(args):
         save = args.output/(name+'.json')
         if save.is_file():
             old = json.loads(save.read_bytes())
-            if old['commit'] != commit or old['source_sha256'] != hashes:
+            if old['commit'] != commit or old['source_sha256'] != hashes or old['runner_kind'] != args.runner_kind:
                 raise ValueError('incompatible previous sweep')
             return old
         attempts = []
@@ -182,7 +197,7 @@ def run(args):
             if result['passed']:
                 break
         receipt = {'id':name,'stage':item['stage'],'category':item['category'],'commit':commit,
-                   'source_sha256':hashes,
+                   'source_sha256':hashes, 'runner_kind':args.runner_kind, 'kernel':platform.release(),
                    'passed':attempts[-1]['passed'],'reason':attempts[-1]['reason'],'attempts':attempts}
         temp = save.with_suffix('.partial')
         temp.write_text(json.dumps(receipt)+'\n')
@@ -199,6 +214,7 @@ if __name__ == '__main__':
     parser.add_argument('tasks_root', type=Path)
     parser.add_argument('output', type=Path)
     parser.add_argument('--commit', required=True)
+    parser.add_argument('--runner-kind', required=True, choices=('azure-cpu','hf-job'))
     parser.add_argument('--workers', type=int, default=8)
     parser.add_argument('--timeout', type=float, default=600)
     run(parser.parse_args())

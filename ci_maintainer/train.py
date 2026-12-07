@@ -165,7 +165,7 @@ def configure_trainer(base_trainer, env_config, async_config, grpo_config, *, da
             "(steps_per_generation equals gradient_accumulation_steps and num_iterations=1)"
         )
     verify_admission(dataset)
-    verify_dataset(dataset if isinstance(dataset, (str, Path)) else dataset[0], {'grpo'})
+    verify_dataset(dataset if isinstance(dataset, (str, Path)) else dataset[0], {'grpo'}, runner_kind='hf-job')
     install_strace()
 
     class MonitoredMaintainerTrainer(MonitoredNetworkSteps, ChoiceTraining, base_trainer):

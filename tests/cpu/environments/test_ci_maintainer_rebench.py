@@ -89,6 +89,14 @@ def write_cases(tmp_path, rows, *args):
     return [json.loads(line) for line in dest.read_text(encoding="utf-8").splitlines()]
 
 
+def test_writer_deduplicates_a_transferred_pr(tmp_path, history):
+    row, _ = history
+    identities = [("owkin/PyDESeq2", 1), ("scverse/PyDESeq2", 1), ("scverse/PyDESeq2", 2)]
+    records = [dict(row, repo=repo, instance_id=f"{repo.replace('/', '__')}-{number}") for repo, number in identities]
+    selected = write_cases(tmp_path, records, "--max-per-repo", "3")
+    assert sorted(case["id"].rsplit("-", 1)[1] for case in selected) == ["1", "2"]
+
+
 def test_writer_filters_and_freeze(tmp_path, history):
     row, _ = history
     valid = [dict(row, repo=f"group/repo{r}", instance_id=f"group__repo{r}-{i}") for r in range(5) for i in range(5)]
@@ -581,6 +589,17 @@ def test_task_kind_uses_visible_calls_and_fails_on_missing_trace(tmp_path, histo
         label()
     task["answer"] = json.dumps([dict(json.loads(task["answer"])[0], caught_by_suite=True)])
     assert label()["kind"] == "covered"
+
+
+def test_task_package_keeps_the_required_runtime_condition(tmp_path, history, convert):
+    row, _ = history
+    case, = write_cases(tmp_path, [row])
+    out, _, packer = convert(case)
+    spec = json.loads((out / "task.json").read_text())
+    (out / "task.json").write_text(json.dumps(dict(spec, requires_readonly_environment=True)))
+    packer.pack(out, tmp_path / "store")
+    target = tmp_path / "store/tasks" / case["id"] / "task.json"
+    assert json.loads(target.read_text())["requires_readonly_environment"] is True
 
 
 def test_review_files_survive_restore_comment_and_harmless_overlay(tmp_path, history, convert, monkeypatch):

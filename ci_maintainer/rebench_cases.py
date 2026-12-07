@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import replay_suite as rs
+from choice_split import repository_key
 
 try:
     from pyarrow.parquet import ParquetFile
@@ -64,7 +65,7 @@ def node_id(value):
 
 
 def held_out(repo):
-    return int(hashlib.sha256(repo.lower().encode()).hexdigest(), 16) % 5 == 0
+    return int(hashlib.sha256(repository_key(repo).encode()).hexdigest(), 16) % 5 == 0
 
 
 def folder_id(instance):
@@ -167,10 +168,14 @@ def select(args, out):
     counts, per_repo = Counter(), Counter()
     for row in read_rows(args.rows, out.resolve()):
         instance = row['instance_id']
-        if instance in seen:
+        prefix, _, number = instance.rpartition('-')
+        identity = instance
+        if number.isdecimal() and prefix.lower() == row['repo'].lower().replace('/', '__'):
+            identity = (repository_key(row['repo']), number)
+        if identity in seen:
             counts['duplicate instance'] += 1
             continue
-        seen.add(instance)
+        seen.add(identity)
         try:
             case = as_case(row, args, allowed)
         except ValueError as error:
@@ -182,7 +187,7 @@ def select(args, out):
     for _, _, case in sorted(candidates):
         if len(selected) == args.limit:
             break
-        repo = case['repo'].casefold()
+        repo = repository_key(case['repo'])
         if per_repo[repo] >= args.max_per_repo:
             counts['repository cap'] += 1
             continue

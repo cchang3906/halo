@@ -26,7 +26,7 @@ def test_frozen_launcher_accepts_only_passed_tasks_and_a_second_failure_is_requi
     for item in inputs:
         key=item['row']['id']
         ok = key == 'pass'
-        receipt = dict(id=key,category='needs_test',stage='sft',commit='abc',source_sha256=sweep_admission.source_hashes(),
+        receipt = dict(id=key,category='needs_test',stage='sft',runner_kind='azure-cpu',commit='abc',source_sha256=sweep_admission.source_hashes(),
                        passed=ok,reason='passed' if ok else 'archive mismatch',attempts=[{'passed':ok}])
         (receipts/(key+'.json')).write_text(json.dumps(receipt))
     with pytest.raises(ValueError,match='two failed'):

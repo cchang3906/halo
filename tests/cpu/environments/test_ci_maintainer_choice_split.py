@@ -60,7 +60,8 @@ def test_grpo_recipe_uses_the_manifest_without_an_implicit_resplit():
     root = Path(split.__file__).resolve().parents[1]
     path = root / "examples/grpo/environmental/gemma4/vllm/gemma4-26b-a4b-ci-maintainer-lora-ep1.yaml"
     recipe = yaml.safe_load(path.read_text(encoding="utf-8"))
-    assert recipe["dataset"] == ["/tasks/grpo-tasks.jsonl"]
+    assert recipe["dataset"] == ["/tasks/grpo-monitored-tasks.jsonl"]
+    assert recipe["environment_kwargs"]["network"] == "monitored" and not recipe["enable_prefetch"]
     assert recipe.get("test_size") is None and recipe["eval_strategy"] == "no"
 
 

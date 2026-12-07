@@ -136,7 +136,7 @@ def test_admission_artifact_filters_original_rows_and_binds_actual_dataset(tmp_p
     installed = []
     from ci_maintainer.sweep_admission import source_hashes
     dataset.with_suffix('.sweep.json').write_text(json.dumps(dict(
-        stage='grpo', ids=['eligible'], source_sha256=source_hashes(), dataset_sha256=baseline.replay.sha(dataset))))
+        stage='grpo', runner_kind='hf-job', ids=['eligible'], source_sha256=source_hashes(), dataset_sha256=baseline.replay.sha(dataset))))
     monkeypatch.setattr(train, "install_strace", lambda: installed.append(True))
     env = SimpleNamespace(environment_type="ci_maintainer", environment_kwargs={"network": "monitored"})
     rollouts = SimpleNamespace(enable_prefetch=False)

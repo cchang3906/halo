@@ -22,6 +22,7 @@ import guards
 import pack_tasks as pt
 import rebench_batch as rb
 import replay_suite as rs
+from choice_split import repository_key
 from rebench_cases import ANCILLARY, PLAIN_FILES, folder_id, held_out
 
 LICENSES = {'MIT', 'Apache-2.0', 'BSD-3-Clause', 'BSD-2-Clause', 'ISC', '0BSD', 'BSL-1.0'}
@@ -78,7 +79,7 @@ def source_candidate(record):
 
 
 def pr_key(repo, number):
-    return f'{repo.lower()}#{number}'
+    return f'{repository_key(repo)}#{number}'
 
 
 def rank(seed, key):
@@ -359,7 +360,7 @@ def build_case(row, config, out):
                                                 future)
         finally:
             environment.close()
-        if (no_edit['score'] != 0 or no_edit['verdict'] != 'covered' or no_edit['train_reward'] != 1
+        if (no_edit['score'] != 0 or no_edit['verdict'] != 'covered' or no_edit['train_reward'] != 0
                 or redundant['verdict'] != 'no catch' or redundant['main'] != 0 or redundant['train_reward'] != 0
                 or redundant['score'] >= 0 or any(redundant['lost_catches'].values())):
             raise ValueError('covered task controls differ from expected behavior')
