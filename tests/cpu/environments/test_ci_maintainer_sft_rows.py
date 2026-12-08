@@ -208,3 +208,32 @@ def test_only_the_frozen_sft_group_can_export_a_demonstration(tmp_path):
     assert [r['id'] for r in rows] == ['sft']
     with pytest.raises(ValueError, match='frozen group index'):
         sft_rows.supervised({'id': 'a', 'held_out': False})
+
+
+@pytest.mark.parametrize("summary,expected", [
+    ("9 passed in 0.3s",True), ("9 passed, 1 skipped",False), ("9 passed, 1 xfailed",False),
+    ("9 passed, 1 xpassed",False), ("9 passed, 1 deselected",False), ("9 passed, 1 error",False),
+    ("9 passed, 1 failed",False), ("no tests ran",False),
+])
+def test_named_covering_witness_by_clean_whole_file(summary, expected):
+    messages=review_messages()
+    messages[-3]["tool_calls"][0]["function"]["arguments"]=json.dumps({"command":"pytest tests/test_api.py -q"})
+    messages[-2]["content"]=summary
+    assert sft_rows.reviewed_cover(messages, {"pkg/core.py"}, {"tests.test_api::test_roundtrip"}) is expected
+    messages[-1]["content"]="Covered."
+    assert not sft_rows.reviewed_cover(messages, {"pkg/core.py"}, {"tests.test_api::test_roundtrip"})
+
+
+def test_reading_changed_lines_on_a_later_page_of_the_packed_diff():
+    messages = review_messages(scope='.ci/last-commit.diff')
+    messages[2]['content'] = '[lines 12-15 of 20]\n-    return x\n+    return x + 1'
+    assert sft_rows.reviewed_cover(messages, {'pkg/core.py'}, {'tests.test_api::test_roundtrip'})
+    messages[2]['content'] = '[lines 1-2 of 20]\n--- a/pkg/core.py\n+++ b/pkg/core.py'
+    assert not sft_rows.reviewed_cover(messages, {'pkg/core.py'}, {'tests.test_api::test_roundtrip'})
+
+
+def test_verbose_witness_counts_even_when_another_test_is_skipped():
+    args = ['pytest', 'tests/test_api.py', '-vv']
+    content = 'tests/test_api.py::test_roundtrip PASSED [50%]\n1 passed, 1 skipped'
+    assert sft_rows.pytest_witness(args, content, 'tests.test_api::test_roundtrip')
+    assert not sft_rows.pytest_witness(args, content, 'tests.test_api::test_other')

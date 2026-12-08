@@ -31,7 +31,7 @@ elif not grade['tests']:
     grade['verdict'] = 'no change'
 else:
     futures = spec['breaking'] + spec['harmless']
-    args = ['-q', '-p', 'no:cacheprovider', *grade['tests']]
+    args = ['--rootdir=.', '-q', '-p', 'no:cacheprovider', *grade['tests']]
     runs = {f: rs.main(session, task / f, python, out / f, spec['package'], args) for f in futures}
     if len(runs) == 1:
         runs['again'] = rs.main(session, task / futures[0], python, out / 'again', spec['package'], args)

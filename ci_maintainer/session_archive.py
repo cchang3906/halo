@@ -10,7 +10,7 @@ TOOL_ARGUMENTS = {
     'list_files': {'directory': str},
     'read_file': {'path': str, 'start_line': int, 'end_line': int},
     'write_file': {'path': str, 'content': str},
-    'edit_file': {'path': str, 'old_string': str, 'new_string': str},
+    'edit_file': {'path': str, 'old_string': str, 'insert_before': str, 'new_string': str},
     'run_bash_command': {'command': str},
 }
 STATS = {'generations': int, 'tool_calls': int, 'completion_tokens': int, 'length_capped': bool, 'empty_turns': int}
@@ -53,6 +53,7 @@ def clean_messages(messages, redact):
             continue
         record = typed_fields(message, {
             'role': str, 'content': str, 'name': str, 'tool_call_id': str, 'thinking_cap': int, 'reasoning_tokens': int,
+            'truncated': bool, 'calls_rejected': bool, 'finish_reason': str,
         }, redact)
         if message['role'] == 'assistant':
             record.update(typed_fields(message, {'reasoning_content': str}, redact))

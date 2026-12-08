@@ -1,0 +1,173 @@
+import argparse
+import json
+from collections import Counter, defaultdict
+from itertools import islice
+from pathlib import Path
+
+from ci_maintainer.choice_split import balanced_order, repository_key
+from ci_maintainer.sft_rows import attempted_source_write, jsonl, supervised
+from ci_maintainer.sweep_admission import verify_dataset
+
+
+def session_turns(session, measure):
+    messages = session['messages']
+    history = []
+    previous_carried_text_and_call = False
+    for i, message in enumerate(messages):
+        visible = {k: message[k] for k in ('role', 'content', 'name', 'tool_call_id', 'tool_calls') if message.get(k) is not None}
+        if message['role'] == 'assistant':
+            calls = message.get('tool_calls') or []
+            replies = []
+            for following in islice(messages, i + 1, None):
+                if following['role'] != 'tool':
+                    break
+                replies.append(following)
+            returned = {m.get('tool_call_id'): m.get('content') or '' for m in replies}
+            tool_error = any(returned.get(c.get('id'), '').lstrip().startswith(('Error:', 'Tool call refused')) for c in calls)
+            cap = message.get('thinking_cap')
+            capped = cap is not None and message.get('reasoning_tokens') is not None and message['reasoning_tokens'] >= cap
+            thought = message.get('reasoning_content') or message.get('reasoning')
+            completed = (all(c.get('id') in returned for c in calls) if calls else
+                         bool(message.get('content')) and i == len(messages) - 1)
+            if (not previous_carried_text_and_call and completed
+                    and not capped and not tool_error and not message.get('truncated')
+                    and message.get('finish_reason') != 'length' and not message.get('cut_tool_calls')
+                    and not message.get('calls_rejected') and not message.get('refused_call_ids')
+                    and not attempted_source_write([message, *replies])):
+                candidate = [*history, dict(visible, reasoning_content=thought) if thought else visible]
+                tokens = measure(candidate, session['tools'])
+                if tokens is not None and tokens <= 32768:
+                    yield dict(id=f"{session['id']}:{session['seed']}:{i}", task_id=session['id'], seed=session['seed'],
+                               turn=i, source=session['source'], reasoning_effort='low', messages=candidate,
+                               tools=session['tools'], tokens=tokens)
+            previous_carried_text_and_call = bool(message.get('content') and calls)
+        history.append(visible)
+
+
+def timing_before_edit(session):
+    for m in session['messages']:
+        for call in m.get('tool_calls') or []:
+            f = call['function']
+            if f['name'] in ('write_file','edit_file'):
+                return False
+            args = f.get('arguments') or {}
+            args = json.loads(args) if isinstance(args,str) else args
+            if f['name'] in ('read_file','run_bash_command') and '.ci/test-timings.txt' in str(args):
+                return True
+    return False
+
+
+def select_sessions(sessions, categories):
+    groups = defaultdict(list)
+    seen = set()
+    for s in sessions:
+        task = s['id']
+        if (task,s['seed']) in seen:
+            raise ValueError(f'duplicate session for {task} at seed {s["seed"]}')
+        seen.add((task,s['seed']))
+        g = s['grade']
+        end = s['messages'][-1]
+        if (not s['done'] or s['truncated'] or end['role'] != 'assistant' or not end.get('content')
+                or end.get('tool_calls') or g.get('restored_files') or g.get('network_use') != []
+                or g.get('network_trace_missing') is not False
+                or g['verdict'] not in ('catch','no catch','covered') or g['train_reward'] <= 0):
+            continue
+        kind = categories[task]
+        if {'needs_test':g['verdict']=='catch' and g.get('main',0)>0, 'covered':g['verdict']=='covered' and g.get('reviewed_cover'),
+            'speed':g.get('speed',0)>0}[kind]:
+            groups[task].append(s)
+    result = []
+    for task, group in sorted(groups.items()):
+        kind = categories[task]
+        group.sort(key=lambda s: (-s['grade']['train_reward'], -(kind=='speed' and timing_before_edit(s)),
+                                  s.get('stats',{}).get('completion_tokens',float('inf')), s['seed']))
+        result.extend(group[:1 if kind=='needs_test' else 2])
+    return result
+
+
+def turn_counter(model):
+    from transformers import AutoConfig, AutoTokenizer, GenerationConfig
+    from halo.data.chat_render import render_conversation, tokenize_rendered, tokenize_training_conversation
+    from halo.data.turn_markers import resolve_eos_token_ids
+
+    tokenizer = AutoTokenizer.from_pretrained(model, local_files_only=True)
+    tokenizer.chat_template = (Path(__file__).resolve().parents[1]/'jinja-templates/gemma4/gemma4-reasoning-effort.jinja').read_text(encoding='utf-8')
+    eos = resolve_eos_token_ids(tokenizer, AutoConfig.from_pretrained(model,local_files_only=True),
+                                GenerationConfig.from_pretrained(model,local_files_only=True))
+    fields = dict(conversation_field='messages', tools_field='tools', reasoning_effort_field='reasoning_effort')
+    def measure(messages, tools):
+        row = dict(tools=tools, reasoning_effort='low')
+        prompt = render_conversation(tokenizer,messages[:-1],row,add_generation_prompt=True,**fields)
+        prefix = tokenize_rendered(tokenizer,prompt,for_generation=True)['input_ids']
+        tokens = tokenize_training_conversation(tokenizer,messages,row,eos,**fields)['input_ids']
+        if (not messages[-1].get('reasoning_content') and messages[-2]['role'] == 'tool'
+                and prompt.endswith('<|channel>thought\n')):
+            prefix = tokenize_rendered(tokenizer,prompt.removesuffix('<|channel>thought\n'),for_generation=True)['input_ids']
+        return len(tokens) if tokens[:len(prefix)] == prefix else None
+    return measure
+
+
+def main():
+    from datasets import Dataset, DatasetDict, load_from_disk
+    from ci_maintainer.environment import MaintainerEnvironment
+    from ci_maintainer.session_archive import hidden_literals
+    parser = argparse.ArgumentParser()
+    for name in ('sessions','manifest','index','previous_dataset','output'):
+        parser.add_argument(name,type=Path)
+    parser.add_argument('--model',default='google/gemma-4-26B-A4B-it')
+    parser.add_argument('--seed',type=int,default=0)
+    args = parser.parse_args()
+    verify_dataset(args.manifest,{'sft'},network='monitored')
+    tasks = {r['id']:r for r in jsonl(args.manifest)}
+    labels = {r['id']:r for r in jsonl(args.index)}
+    pin = json.loads(args.manifest.with_suffix('.sweep.json').read_bytes())['commit']
+    held = {repository_key(r) for r in load_from_disk(str(args.previous_dataset))['test']['repo']}
+    grpo = {repository_key(r['repo']) for r in labels.values() if r['group']=='grpo'}
+    if held & grpo:
+        raise ValueError('validation and GRPO repositories overlap')
+    env = MaintainerEnvironment(network='monitored',sandbox_backend='local',reasoning_effort='low',max_turns=30)
+    try:
+        prompt, tools = env.system_prompt, env.get_tools_schema()
+    finally:
+        env.close()
+    eligible = []
+    for s in jsonl(args.sessions):
+        k = s['id']
+        if (k not in tasks or not supervised(labels[k]) or s['commit']!=pin or s['network']!='monitored'
+                or s['reasoning_effort']!='low' or s['tools']!=tools or s['messages'][0]!={'role':'system','content':prompt}):
+            raise ValueError(f'{k}: session does not match the frozen SFT sweep and harness')
+        text = json.dumps(s['messages'],ensure_ascii=False)
+        if '[REDACTED]' in text or any(json.dumps(h,ensure_ascii=False)[1:-1] in text for h in hidden_literals(tasks[k]['answer'])):
+            continue
+        eligible.append(s)
+    measure = turn_counter(args.model)
+    categories = {k:labels[k]['category'] for k in tasks}
+    pools = {'train':[], 'test':[]}
+    for s in select_sessions(eligible,categories):
+        k = s['id']
+        if repository_key(labels[k]['repo']) in grpo:
+            continue
+        rows = list(session_turns(s,measure))
+        repo = labels[k]['repo']
+        for row in rows:
+            row.update(repo=repo,category=categories[k],tools=json.dumps(row['tools'],ensure_ascii=False))
+        if rows:
+            pools['test' if repository_key(repo) in held else 'train'].append(rows)
+    training = pools['train']
+    order = balanced_order([part[0]['category'] for part in training],args.seed)
+    copies = max(Counter(order).values())
+    if copies > 3:
+        raise ValueError(f'{dict(Counter(g[0]["category"] for g in training))}: balancing would show a session {copies} times')
+    if not pools['test']:
+        raise ValueError('no validation sessions')
+    samples = {'train':[r for i in order for r in training[i]],'test':[r for part in pools['test'] for r in part]}
+    from datasets import Features, Value
+    features = Features({k:Value('string' if k not in ('seed','turn','tokens') else 'int64') for k in
+                         ('id','task_id','seed','turn','source','reasoning_effort','messages','tools','tokens','repo','category')})
+    dataset = DatasetDict({k:Dataset.from_list([dict(r,messages=json.dumps(r['messages'],ensure_ascii=False)) for r in part],
+                                                features=features) for k,part in samples.items()})
+    dataset.save_to_disk(str(args.output))
+
+
+if __name__ == '__main__':
+    main()

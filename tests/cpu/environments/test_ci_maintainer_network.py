@@ -150,17 +150,20 @@ def test_trace_counts_ipv4_and_ipv6_destinations_in_dns_calls(tmp_path):
     assert "192.0.2.1" in audit.destinations and audit.missing
 
 
-def test_ci_eval_refuses_monitored_network_and_enforces_low(monkeypatch):
+def test_ci_eval_uses_monitored_network_and_enforces_low(monkeypatch):
     eval_module = import_module("ci_maintainer.eval")
     with pytest.raises(SystemExit, match="network"):
-        eval_module.build_eval_environment({"network": "monitored"})
+        eval_module.build_eval_environment({"network": "open"})
     with pytest.raises(SystemExit, match="reasoning_effort"):
         eval_module.build_eval_environment({"reasoning_effort": "high"})
     monkeypatch.setattr(eval_module, "MaintainerEnvironment", lambda **options: options)
     assert eval_module.build_eval_environment({})["reasoning_effort"] == "low"
+    assert eval_module.build_eval_environment({})["network"] == "monitored"
+    assert eval_module.build_eval_environment({"network": "monitored"})["network"] == "monitored"
+    assert eval_module.build_eval_environment({"network": "isolated"})["network"] == "isolated"
 
 
-def test_ci_eval_entry_point_refuses_monitored_before_loading_dataset():
+def test_ci_eval_entry_point_checks_sweep_for_monitored_dataset():
     result = subprocess.run(
         [
             sys.executable,
@@ -181,7 +184,7 @@ def test_ci_eval_entry_point_refuses_monitored_before_loading_dataset():
         text=True,
         timeout=45,
     )
-    assert result.returncode != 0 and "CI maintainer evaluation requires network=isolated" in result.stderr
+    assert result.returncode != 0 and "/no-dataset.sweep.json" in result.stderr
 
 
 def test_monitored_training_counts_episodes_per_step_in_production_hook(monkeypatch):

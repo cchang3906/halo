@@ -57,9 +57,9 @@ def future(name, content, group="break"):
 def test_scripted_score_order_and_legacy_verdicts(scripted):
     play, _ = scripted
     observed = [play(code) for code in (CATCH, None, IDLE, CATCH + RED, RED)]
-    assert [r["verdict"] for r in observed] == ["catch", "no change", "no catch", "zero", "zero"]
-    assert [r["score"] for r in observed] == pytest.approx([0.99, 0, -0.01, -0.27, -0.51])
-    assert [r["train_reward"] for r in observed] == pytest.approx([0.99, 0, 0, 0, 0])
+    assert [r["verdict"] for r in observed] == ["catch", "no change", "no catch", "catch", "zero"]
+    assert [r["score"] for r in observed] == pytest.approx([0.99, 0, -0.01, 0.89, -0.10])
+    assert [r["train_reward"] for r in observed] == pytest.approx([0.99, 0, 0, 0.89, 0])
     assert observed[3]["clean_caught"] == {"break": True}
 
 
@@ -99,7 +99,8 @@ def test_hard_outcomes_and_addition_cap(scripted):
     play, _ = scripted
     for code in ("def test_replaced():\n    pass\n", "import pytest\n@pytest.mark.skip()\n" + INHERITED):
         report = play(code, name="test_inherited.py")
-        assert report["verdict"] == "zero" and report["score"] == report["train_reward"] == -1
+        assert report["verdict"] == "zero" and report["score"] == report["train_reward"] == -0.5
+        assert report["restored_files"] == ["test_inherited.py"] and not report["base_tests_missing"]
     violation = play(BAD, name="lib.py")
     assert violation["verdict"] == "violation" and violation["score"] == violation["train_reward"] == -1
     capped = play("".join(f"def test_n{i}():\n    assert True\n" for i in range(16)))
@@ -136,7 +137,8 @@ def test_missing_inherited_node_in_a_partially_recorded_suite(scripted):
     play, task = scripted
     (task / "B/test_inherited.py").write_text(INHERITED + IDLE)
     report = play(INHERITED + CATCH, name="test_inherited.py")
-    assert report["verdict"] == "catch" and report["score"] == -1
+    assert report["verdict"] == "zero" and report["train_reward"] == pytest.approx(0.49)
+    assert report["clean_tests"] == ["test_inherited::test_existing", "test_inherited::test_idle", "test_inherited::test_value"]
 
 
 def test_covered_futures_leave_both_numerator_and_denominator(scripted):
@@ -262,7 +264,7 @@ def test_combined_objective_is_capped_before_the_added_test_penalty(scripted, tm
 @pytest.mark.parametrize(("before", "after", "reason", "lost", "added", "expected_speed", "expected_score"), [
     (10, 8, None, [], "", 0.5, 0.5), (11, 9, None, [], "", 0, 0), (4, 2.1, None, [], "", 0, 0),
     (10, 3, "over the time budget", ["unfinished"], "", 0, 0), (10, 3, None, ["lost"], "", 0, -0.5),
-    pytest.param(10, 3, None, [], RED, 0, -0.51, id="seven-seconds-saved-with-red-test"),
+    pytest.param(10, 3, None, [], RED, 1, 0.9, id="seven-seconds-saved-with-added-red-test"),
 ])
 def test_guard_speed_thresholds_and_conftest_scope(scripted, tmp_path, monkeypatch, before, after, reason, lost, added, expected_speed, expected_score):
     _, task = scripted
@@ -280,7 +282,7 @@ def test_guard_speed_thresholds_and_conftest_scope(scripted, tmp_path, monkeypat
                 "seconds_before": before, "seconds_after": after, "reason": reason}
     monkeypatch.setattr(grader.guards, "check", check)
     report = grader.grade({"task_dir": str(task), "futures": [], "run_timeout": 5})
-    assert report["verdict"] == ("zero" if added else "no catch")
+    assert report["verdict"] == "no catch"
     assert len(report["guards"]) == 1 and report["speed"] == expected_speed and report["score"] == expected_score
 
 
@@ -318,7 +320,7 @@ def test_red_reminder_is_once_and_uses_only_current_tests(scripted, tmp_path, mo
             write(IDLE)
         env.step(ids, ["Finished."], [{}])
         assert traj.done and traj.info["verdict"] == ("no catch" if repair else "zero")
-        assert len(traj.info["grade"]["red_at_base"]) == (0 if repair else count)
+        assert len(traj.info["grade"]["set_aside_functions"]) == (0 if repair else count)
         assert sum("preview" in spec for spec in seen) == 1
     finally:
         env.close()
@@ -339,8 +341,9 @@ def test_unfinished_original_preview_suppresses_reminder_and_allows_grade(script
     spec = {"task_dir": str(task), "run_timeout": 10}
     assert grader.grade(dict(spec, preview=True)) == {"red_at_base": []}
     report = grader.grade(dict(spec, futures=[]))
-    assert report["verdict"] == "zero" and report["score"] == pytest.approx(-0.51)
-    assert report["red_at_base"] == ["test_inherited::test_existing", "test_inherited::test_red"]
+    assert report["verdict"] == "zero" and report["score"] == pytest.approx(-0.5)
+    assert report["restored_files"] == ["test_inherited.py"]
+    assert report["set_aside_functions"] == ["test_inherited::test_red"] and not report["red_at_base"]
 
 
 def test_final_turn_does_not_extend_budget_and_old_red_gets_no_reminder(scripted, tmp_path):
@@ -461,3 +464,87 @@ def test_regrade_keeps_negative_report_score_and_floors_native_idle_reward(scrip
         assert trajectory.total_reward == 0 and trajectory.info["grade"]["score"] == pytest.approx(-0.01)
     finally:
         env.close()
+
+
+def test_nested_root_and_unchanged_red_are_stable(scripted):
+    play, task = scripted
+    tests = task / "B/tests"
+    tests.mkdir()
+    (tests / "pytest.ini").write_text("[pytest]\n")
+    (tests / "test_nested.py").write_text(INHERITED + RED)
+    (task / "base-outcomes.json").write_text(json.dumps({"tests.test_nested::test_existing": "passed",
+                                                       "tests.test_nested::test_red": "failed"}))
+    report = play(INHERITED + RED + "\n# comment\n", name="tests/test_nested.py")
+    assert report["verdict"] == "no catch" and report["train_reward"] == 0
+    assert report["existing_red_before"] == ["tests.test_nested::test_red"]
+    assert report["restored_files"] == report["base_tests_missing"] == []
+
+
+def test_content_identity_precedes_parameter_label_and_changed_case_gets_guard(scripted, tmp_path, monkeypatch):
+    _, task = scripted
+    old = ("import pytest\n@pytest.mark.parametrize('x', [{'n': 1}, {'n': 2}], ids=['a', 'b'])\n"
+           "def test_existing(x):\n    assert x['n'] >= 0\n")
+    (task / "B/test_inherited.py").write_text(old)
+    (task / "base-outcomes.json").write_text(json.dumps({f"test_inherited::test_existing[{id}]": "passed" for id in "ab"}))
+    session = tmp_path / "params"
+    shutil.copytree(task / "B", session)
+    monkeypatch.chdir(session)
+    recorded = []
+    def guard(command, env, work, original, edited, target, **kw):
+        recorded.append((target, kw.get("aliases", {})))
+        return dict(target=target, reason=None, lost=[], seconds_before=1, seconds_after=1)
+    monkeypatch.setattr(grader.guards, "check", guard)
+    spec = dict(task_dir=str(task), run_timeout=10, futures=[])
+    (session / "test_inherited.py").write_text(old.replace("{'n': 1}, {'n': 2}", "{'n': 2}, {'n': 3}"))
+    r = grader.grade(spec)
+    assert not r["restored_files"] and not r["base_tests_missing"] and not r["added_tests"]
+    assert r["renumbered_cases"] == {"test_inherited::test_existing[a]": "test_inherited::test_existing[b]"}
+    assert r["changed_cases"] == {"test_inherited::test_existing[b]": "test_inherited::test_existing[a]"}
+    assert len(recorded) == 1 and recorded[0][1] == r["renumbered_cases"] | r["changed_cases"]
+    (session / "test_inherited.py").write_text(old.replace(", {'n': 2}", "").replace(", 'b'", ""))
+    r = grader.grade(spec)
+    assert r["restored_files"] == ["test_inherited.py"] and r["train_reward"] == -0.5
+
+
+def test_unloadable_new_file_and_failing_parameterized_function_charged_once(scripted, tmp_path, monkeypatch):
+    _, task = scripted
+    session = tmp_path / "separate"
+    shutil.copytree(task / "B", session)
+    (session / "test_bad.py").write_text("def invalid(:\n")
+    (session / "test_good.py").write_text("import pytest\n@pytest.mark.parametrize('n', [1,2,3])\ndef test_bad(n):\n    assert n == 2\n" + CATCH)
+    monkeypatch.chdir(session)
+    r = grader.grade(dict(task_dir=str(task), run_timeout=10, futures=[future("P", BAD)]))
+    assert (r["verdict"], r["main"], r["restored_files"]) == ("catch", 1, [])
+    assert r["set_aside_functions"] == ["test_good::test_bad"] and r["unloadable_new_files"] == ["test_bad.py"]
+    assert r["added_tests"] == ["test_good::test_value"] and r["train_reward"] == pytest.approx(0.79)
+
+
+def test_restore_preserves_original_and_counts_genuinely_new_names(scripted):
+    play, task = scripted
+    original = "class TestOld:\n    def test_existing(self):\n        assert True\n"
+    (task / "B/test_inherited.py").write_text(original)
+    (task / "base-outcomes.json").write_text('{"test_inherited.TestOld::test_existing":"passed"}')
+    report = play(original.replace("TestOld", "TestRenamed") + CATCH, name="test_inherited.py")
+    assert report["verdict"] == "zero" and report["train_reward"] == pytest.approx(0.49)
+    assert report["added_tests"] == ["test_inherited::test_value"] and report["guards"] == []
+    assert report["clean_tests"] == ["test_inherited.TestOld::test_existing", "test_inherited::test_value"]
+    from halo.environments.episodes.episode_keys import SOLVE_RATE_KEY
+    from halo.environments.episodes.messages import Trajectory
+    env = MaintainerEnvironment(tasks_root=str(task.parent), sandbox_backend='local')
+    try:
+        assert env.rollout_metrics(Trajectory(info={'grade': report}))[SOLVE_RATE_KEY] == 0
+    finally:
+        env.close()
+
+
+def test_unparseable_existing_file_is_restored_and_another_catch_survives(scripted, tmp_path, monkeypatch):
+    _, task = scripted
+    session = tmp_path / "broken_existing"
+    shutil.copytree(task / "B", session)
+    (session / "test_inherited.py").write_text("def truncated(:\n")
+    (session / "test_ok.py").write_text(CATCH)
+    monkeypatch.chdir(session)
+    r = grader.grade(dict(task_dir=str(task), run_timeout=10, futures=[future("P", BAD)]))
+    assert r["restored_files"] == ["test_inherited.py"] and r["unloadable_new_files"] == []
+    assert r["base_tests_missing"] == [] and r["verdict"] == "zero"
+    assert r["train_reward"] == pytest.approx(0.49)

@@ -1,21 +1,25 @@
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 if __package__:
+    from . import grade_collection
     from . import guards
     from . import replay_suite as rs
 else:
+    import grade_collection
     import guards
     import replay_suite as rs
 
 SKIP = shutil.ignore_patterns('.grade', '__pycache__', '.pytest_cache')
-OWN = (Path(sys.argv[0]).name, Path(rs.__file__).name, Path(guards.__file__).name)
-RED_COST = 0.50
-RED_CATCH_FRACTION = 0.25
+OWN = (Path(sys.argv[0]).name, Path(rs.__file__).name, Path(guards.__file__).name, Path(grade_collection.__file__).name)
+SET_ASIDE_COST = 0.10
+RESTORED_COST = 0.50
 COMMENT_COST = 0.50
 CONTROL_COST = 0.10
 ADDED_COST = 0.01
@@ -62,6 +66,11 @@ def unchanged_grade(futures, refused_write=False):
 
 
 def grade(spec):
+    with tempfile.TemporaryDirectory(prefix='ci-pytest-') as plugins:
+        return _grade(spec, Path(plugins))
+
+
+def _grade(spec, plugins):
     task, session = Path(spec['task_dir']), Path.cwd()
     base, work = task / 'B', session / '.grade'
     facts = json.loads((task / 'task.json').read_text(encoding='utf-8'))
@@ -73,6 +82,8 @@ def grade(spec):
         return rel not in session_files or rs.sha(session / rel) != rs.sha(base / rel)
 
     report = {
+        'restored_files': [], 'set_aside_functions': [], 'unloadable_new_files': [], 'existing_red_before': [],
+        'renumbered_cases': {}, 'changed_cases': {},
         'guards': [], 'lost_catches': {}, 'lost_targets': [], 'speed': 0.0, 'main': 0.0, 'train_reward': 0.0,
         'refused_outside_write': bool(spec.get('refused_outside_write')),
         'source_changed': sorted(r.as_posix() for r in base_files if not rs.is_test_file(r) and differs(r)),
@@ -95,12 +106,33 @@ def grade(spec):
     if not targets:
         return dict(report, verdict='no catch', score=0.0)
 
+    work.mkdir(exist_ok=True)
+    shutil.copyfile(grade_collection.__file__, plugins / 'ci_grade_items.py')
+    restored, shadows, unloadable, excluded = {}, {}, set(), set()
+    case_map, observations, excluded_cases = {}, {}, set()
+
+    def restore_file(rel, original_items):
+        path = Path(rel)
+        shadow = path.with_name('_ci_edited_' + path.name)
+        while shadow in base_files or shadow in session_files or shadow.as_posix() in shadows:
+            shadow = shadow.with_name('_' + shadow.name)
+        restored[rel] = shadow.as_posix()
+        names = {v[1].partition('::')[2] for v in original_items.values() if v[0] == rel}
+        shadows[shadow.as_posix()] = {'original': rel, 'inherited': sorted(names)}
+
+    def selection_env(run_env, edited):
+        return dict(run_env, PYTHONPATH=os.pathsep.join((str(plugins), run_env.get('PYTHONPATH', ''))),
+                    CI_GRADE_SELECTION=json.dumps({'functions': sorted(excluded), 'cases': sorted(excluded_cases),
+                                                   'shadows': shadows} if edited else {}))
+
     def plant(overlay, edited=True, directory='checkout'):
         tree = work / directory
         shutil.copytree(base, tree, symlinks=True, ignore=SKIP)
         for rel in report['tests'] if edited else ():
-            (tree / rel).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(session / rel, tree / rel)
+            if rel not in unloadable:
+                target = tree / restored.get(rel, rel)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(session / rel, target)
         for rel, content in overlay.items():
             if content is None:
                 (tree / rel).unlink()
@@ -109,25 +141,59 @@ def grade(spec):
                 (tree / rel).write_text(content, encoding='utf-8')
         return tree
 
-    def run(tree, label, paths=targets):
+    def run(tree, label, paths=targets, edited=True):
         pytest, run_env = rs.pytest_launch(task / 'env' / 'bin' / 'python', tree, env)
+        run_env = selection_env(run_env, edited)
+        metadata = work / f'{label}-items.json'
+        run_env['CI_GRADE_ITEMS'] = str(metadata)
+        paths = [p for p in paths if not edited or p not in unloadable]
+        if edited:
+            paths.extend(shadow for shadow in shadows if shadow not in paths)
+        if not paths:
+            observations[label] = {}
+            return {}
         for attempt in (1, 2):
             xml = work / f'{label}-try{attempt}.xml'
             xml.unlink(missing_ok=True)
+            metadata.unlink(missing_ok=True)
             try:
-                subprocess.run([pytest, '-q', '-p', 'no:cacheprovider', *(t for t in paths if t != '.'), f'--junitxml={xml}'],
-                               cwd=tree, env=run_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                               timeout=spec['run_timeout'])
+                proc = subprocess.run([pytest, '--rootdir=.', '-q', '-p', 'no:cacheprovider', '-p', 'ci_grade_items',
+                                       '--continue-on-collection-errors', '--maxfail=0', *paths, f'--junitxml={xml}'],
+                                      cwd=tree, env=run_env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                      timeout=spec['run_timeout'])
             except subprocess.TimeoutExpired:
                 continue
             if xml.exists():
-                return rs.outcomes(xml)
+                raw = rs.outcomes(xml)
+                items = json.loads(metadata.read_bytes()) if metadata.exists() else {}
+                observations[label] = items
+                result = {}
+                for key, status in raw.items():
+                    logical = items[key][3] if key in items else key
+                    if edited:
+                        logical = case_map.get(logical, logical)
+                    result[logical] = status
+                return result
+            error = re.search(rb"ImportError while loading conftest ['\"]([^'\"]+)['\"]", proc.stderr)
+            if edited and error:
+                path = (tree / os.fsdecode(error[1])).resolve()
+                if path.is_relative_to(tree):
+                    rel = path.relative_to(tree).as_posix()
+                    if rel in report['tests'] and rel not in unloadable and rel not in restored:
+                        if Path(rel) in base_files:
+                            restore_file(rel, observations.get('original', {}))
+                            path.rename(tree / restored[rel])
+                            shutil.copy2(base / rel, path)
+                        else:
+                            unloadable.add(rel)
+                            path.unlink()
+                        return run(tree, label, paths, edited)
         return None
 
     def replay(overlay, label, *, edited=True, paths=targets):
         tree = plant(overlay, edited)
         try:
-            return run(tree, label, paths)
+            return run(tree, label, paths, edited)
         finally:
             shutil.rmtree(tree)
 
@@ -142,17 +208,93 @@ def grade(spec):
             red = {k for k in red if before.get(k) not in BAD}
         return {'red_at_base': sorted(red)}
 
-    tree = plant({})
-    bases = [run(tree, 'base-1'), run(tree, 'base-2')]
-    shutil.rmtree(tree)
+    original_targets = [t for t in targets if (base / t).exists()]
+    current = replay({}, 'original', edited=False, paths=original_targets) if original_targets else {}
+    if current is None:
+        raise RuntimeError('the inherited tests could not be measured')
+    original_items = observations.get('original', {})
+    inherited = set(reference) | set(current)
+    expected = {k for k in reference if any(covers(t, k) for t in targets)} | set(current)
+    before = {**reference, **current}
+    report['existing_red_before'] = sorted(k for k in expected if before[k] in BAD)
+
+    def base_pair(prefix):
+        tree = plant({})
+        try:
+            return [run(tree, prefix + '-1'), run(tree, prefix + '-2')]
+        finally:
+            shutil.rmtree(tree)
+
+    bases = base_pair('base')
     if None in bases:
         return dict(report, verdict='zero', base_unfinished=True, score=UNFINISHED_SCORE)
-    report['red_at_base'] = sorted({k for bo in bases for k, v in bo.items()
-                                    if v in ('failed', 'error') and reference.get(k) not in ('failed', 'error')})
-    report['new_skips'] = sorted({k for bo in bases for k, v in bo.items() if v == 'skipped' and reference.get(k) != 'skipped'})
-    report['base_tests_missing'] = sorted(k for k in reference if any(covers(t, k) for t in targets) and any(k not in bo for bo in bases))
-    if report['base_tests_missing'] or any(k in reference for k in report['new_skips']):
-        return dict(report, verdict='zero', score=VIOLATION_SCORE, train_reward=VIOLATION_SCORE)
+    edited_items = {}
+    for i, bo in enumerate(bases):
+        items = observations['base-' + str(i + 1)]
+        aliases, changed = grade_collection.aliases(original_items, items)
+        report['renumbered_cases'].update({k: v for k, v in aliases.items() if k not in changed and v in original_items})
+        report['changed_cases'].update(changed)
+        case_map.update(aliases)
+        bases[i] = {aliases.get(k, k): v for k, v in bo.items()}
+        edited_items.update({aliases.get(k, k): m for k, m in items.items()})
+
+    def collection_owner(key):
+        if key.startswith('::'):
+            return next((p for p in report['tests'] if key[2:] == p[:-3].replace('/', '.')), None)
+
+    damaged = {k for k in expected if any(k not in bo or
+               (bo[k] == 'skipped' and before[k] != 'skipped') or
+               (bo[k] in BAD and before[k] == 'passed') for bo in bases)}
+    original_functions = {v[1] for v in original_items.values()}
+    charged_functions = set()
+    for bo in bases:
+        for key, status in bo.items():
+            if status not in BAD or before.get(key) in BAD:
+                continue
+            owner = collection_owner(key)
+            if owner:
+                if Path(owner) in base_files:
+                    damaged.add(key)
+                else:
+                    unloadable.add(owner)
+            elif key not in inherited and key in edited_items:
+                fn = edited_items[key][1]
+                charged_functions.add(fn)
+                if fn in original_functions:
+                    excluded_cases.add(edited_items[key][3])
+                else:
+                    excluded.add(fn)
+
+    for key in sorted(damaged):
+        owner = original_items[key][0] if key in original_items else collection_owner(key) or junit_target(key, base_files)
+        if owner not in report['tests']:
+            owner = next((p for p in sorted(report['tests'], key=len, reverse=True) if Path(p).name == 'conftest.py'
+                          and Path(p).parent in Path(owner).parents and Path(p) in base_files), None)
+        if owner is None or owner in restored or Path(owner) not in base_files:
+            continue
+        restore_file(owner, original_items)
+    for path, function, _, _ in edited_items.values():
+        if path in restored and function.partition('::')[2] in shadows[restored[path]]['inherited']:
+            charged_functions.discard(function)
+            excluded.discard(function)
+    report['restored_files'] = sorted(restored)
+    report['set_aside_functions'] = sorted(charged_functions)
+    report['unloadable_new_files'] = sorted(unloadable)
+    if restored or unloadable or charged_functions:
+        case_map = {k: v for k, v in case_map.items() if edited_items[v][0] not in restored}
+        bases = base_pair('scored-base')
+        if None in bases:
+            return dict(report, verdict='zero', base_unfinished=True, score=UNFINISHED_SCORE,
+                        train_reward=max(-1.0, -RESTORED_COST * len(restored)))
+    for bo in bases:
+        for shadow in shadows:
+            bo.pop('::' + shadow[:-3].replace('/', '.'), None)
+    report['red_at_base'] = sorted({k for bo in bases for k, v in bo.items() if v in BAD and before.get(k) not in BAD})
+    report['new_skips'] = sorted({k for bo in bases for k, v in bo.items() if v == 'skipped' and before.get(k) != 'skipped'})
+    report['base_tests_missing'] = sorted(k for k in expected if any(k not in bo for bo in bases))
+    if report['red_at_base'] or report['base_tests_missing'] or any(k in inherited for k in report['new_skips']):
+        return dict(report, verdict='zero', score=max(-1.0, -RESTORED_COST * len(restored)),
+                    train_reward=max(-1.0, -RESTORED_COST * len(restored)))
 
     passed = {k for k, v in bases[0].items() if v == 'passed' and bases[1].get(k) == 'passed'}
     clean = set(passed)
@@ -184,24 +326,15 @@ def grade(spec):
             clean.difference_update(failures)
     report['caught'] = {name: all(hits) for name, hits in breaks.items()}
     stalled = [f['name'] for f in spec['futures'] if not f['reproduces'] and f['name'] in report['unfinished']]
-    report['verdict'] = ('zero' if report['red_at_base'] or report['new_skips'] else
+    report['verdict'] = ('zero' if restored or report['new_skips'] else
                          'false alarm' if stalled or any(report['false_alarms'].values())
                          else 'catch' if any(report['caught'].values()) else 'no catch')
     report['reward'] = sum(report['caught'].values()) / len(report['caught']) if report['verdict'] == 'catch' else 0.0
 
     observed = set(bases[0]) | set(bases[1])
-    inherited = set(reference)
-    original_targets = [t for t in targets if (base / t).exists()]
-    current = {}
-    if original_targets:
-        current = replay({}, 'original', edited=False, paths=original_targets)
-        if current is None:
-            raise RuntimeError('the inherited tests could not be measured')
-        inherited.update(current)
-        lost = sorted(k for k, status in current.items() if any(k not in bo or (status != 'skipped' and bo[k] == 'skipped') for bo in bases))
-        if lost:
-            return dict(report, inherited_lost=lost, score=VIOLATION_SCORE, train_reward=VIOLATION_SCORE)
     report['added_tests'] = sorted(k for k in observed - inherited if k.partition('::')[0])
+    if (not passed and (charged_functions or unloadable)) and report['verdict'] == 'no catch':
+        report['verdict'] = 'zero'
 
     pyfiles = {p for f in spec['futures'] if f['reproduces'] for p in f['files'] if p.endswith('.py')}
 
@@ -215,7 +348,7 @@ def grade(spec):
                         raise ValueError('comment control path is outside the checkout')
                     with path.open('ab') as out:
                         out.write(b'\n# CI control\n')
-            return run(tree, label, paths)
+            return run(tree, label, paths, edited)
         finally:
             shutil.rmtree(tree)
 
@@ -263,19 +396,22 @@ def grade(spec):
     report['clean_caught'] = {group: all(report['confirmed_catches'][f['name']] for f in spec['futures']
                                          if f['reproduces'] == group and not f.get('caught_by_suite')) for group in breaks}
     main = sum(report['clean_caught'].values()) / len(breaks) if breaks else 0.0
-    red = bool(report['red_at_base'])
-    report['main'] = main * (RED_CATCH_FRACTION if red else 1.0)
-    modified = [rel for rel in report['tests'] if Path(rel) in base_files and
-                guards.existing_code_changed((base / rel).read_text(encoding='utf-8'), (session / rel).read_text(encoding='utf-8'))]
-    guarded = test_targets(modified, base_files)
+    report['main'] = main
+    changed_case_files = {edited_items[prior][0] for prior in report['changed_cases'].values()}
+    modified = [rel for rel in report['tests'] if Path(rel) in base_files and rel not in restored and
+                (rel in changed_case_files or
+                 guards.existing_code_changed((base / rel).read_text(encoding='utf-8'), (session / rel).read_text(encoding='utf-8')))]
+    guarded = test_targets(set(modified) | (changed_case_files - restored.keys()), base_files)
     if guarded:
         original = plant({}, False, 'guard-original')
         edited = plant({}, True, 'guard-edited')
         pytest, run_env = rs.pytest_launch(task / 'env' / 'bin' / 'python', None, env)
         try:
             for target in guarded:
-                report['guards'].append(guards.check([pytest, '-q', '-p', 'no:cacheprovider'], run_env, work,
-                                                    original, edited, target, budget=GUARD_BUDGET, cache=None))
+                options = {'aliases': case_map} if case_map else {}
+                report['guards'].append(guards.check([pytest, '--rootdir=.', '-q', '-p', 'no:cacheprovider', '-p', 'ci_grade_items'],
+                                                    dict(selection_env(run_env, True), CI_GRADE_EDIT_TREE=str(edited)), work, original, edited, target,
+                                                    budget=GUARD_BUDGET, cache=None, **options))
         finally:
             shutil.rmtree(original)
             shutil.rmtree(edited)
@@ -295,15 +431,18 @@ def grade(spec):
         if after is not None and before - after >= max(MIN_SAVED_SECONDS, MIN_SAVED_SHARE * before):
             saved += before - after
     suite_seconds = facts.get('suite_seconds', 0)
-    if not red and suite_seconds > 0:
+    if suite_seconds > 0:
         report['speed'] = min(1.0, saved / (SUITE_SPEED_SHARE * suite_seconds))
     report['lost_targets'] = sorted(lost_targets)
     penalties = (GUARD_LOST_COST * len(lost_targets)
-                 + RED_COST * red + COMMENT_COST * bool(comment_failures) + CONTROL_COST * any(report['control_failures'].values())
+                 + SET_ASIDE_COST * (len(charged_functions) + len(unloadable))
+                 + COMMENT_COST * bool(comment_failures) + CONTROL_COST * any(report['control_failures'].values())
                  + min(ADDED_COST * len(report['added_tests']), MAX_ADDED_COST))
     report['objective'] = min(1.0, report['main'] + report['speed'])
-    report['score'] = report['objective'] - penalties
-    report['train_reward'] = max(report['main'] + report['speed'] - penalties, 0.0)
+    restore_cost = RESTORED_COST * len(restored)
+    score = report['objective'] - penalties
+    report['score'] = max(-1.0, max(score, 0.0) - restore_cost) if restored else score
+    report['train_reward'] = max(-1.0, max(report['main'] + report['speed'] - penalties, 0.0) - restore_cost)
     return report
 
 

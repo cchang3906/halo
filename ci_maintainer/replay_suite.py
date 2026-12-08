@@ -1,5 +1,7 @@
+import ast
 import filecmp
 import hashlib
+import io
 import json
 import os
 import re
@@ -10,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tokenize
 import xml.etree.ElementTree as ET
 from collections import Counter
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -17,7 +20,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 RANK = {'passed': 0, 'skipped': 1, 'failed': 2, 'error': 3}
 LINE_ENDING = r'(?:\r\n|(?<!\r)\n|\r(?!\n))'
 CONFIG_NAMES = ('pyproject.toml', 'pytest.ini', 'tox.ini', 'setup.cfg', 'noxfile.py')
-RESERVED = ('main.py', 'main.sh', 'replay_suite.py', 'guards.py', '.session', '.grade')
+RESERVED = ('main.py', 'main.sh', 'replay_suite.py', 'guards.py', 'grade_collection.py', '.session', '.grade')
 PATHS = ('import os, sys; '
          'sys.path[1:1] = [p.replace("{tree}", os.getcwd()) for p in os.environ.get("REPLAY_PRE", "").split(os.pathsep) if p]; '
          'sys.path += [p for p in os.environ.get("REPLAY_POST", "").split(os.pathsep) if p]; ')
@@ -100,11 +103,11 @@ def edit_mismatch(text, old):
     return f'{detail} At file {location(text, offset)}, found {found}.'
 
 
-def apply_test_edit(base, name, old, new):
+def apply_test_edit(base, name, old, new, insert_before=None):
     if not writable_test(name):
         return f'Write refused: {name!r} is outside the allowed test files.'
     path = Path(name)
-    if old is None:
+    if old is None and insert_before is None:
         original = base / path
         if os.path.lexists(original):
             entry = 'a link' if original.is_symlink() else 'already present'
@@ -122,19 +125,48 @@ def apply_test_edit(base, name, old, new):
         return f'Edit refused: {name!r} must be a regular file with a single link.'
     with os.fdopen(fd, 'rb') as source:
         text = source.read().decode('utf-8', errors='surrogateescape')
-    needle = re.escape(old) if '\r' in old else LINE_ENDING.join(map(re.escape, old.split('\n')))
-    matches = re.finditer('(?=(' + needle + '))', text)
-    first = next(matches, None)
-    count = int(first is not None) + sum(1 for _ in matches)
-    if count == 0:
-        return f'Edit refused: {name!r} has 0 matches for old_string. {edit_mismatch(text, old)}'
-    if count != 1:
-        return f'Edit refused: {name!r} has {count} matches for old_string. Supply a unique excerpt.'
+    if insert_before is not None:
+        if old is not None:
+            return 'Supply exactly one of old_string or insert_before.'
+        encoded = text.encode('utf-8', errors='surrogateescape')
+        try:
+            tree = ast.parse(encoded)
+        except (SyntaxError, ValueError, UnicodeError):
+            return f'Edit refused: {name!r} cannot be parsed to locate insert_before.'
+        matches = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                   and n.name == insert_before]
+        if len(matches) != 1:
+            return f'Edit refused: {name!r} has {len(matches)} declarations named {insert_before!r}.'
+        node = matches[0]
+        line = node.lineno
+        if node.decorator_list:
+            first = node.decorator_list[0].lineno
+            start_of_statement = True
+            for token in tokenize.tokenize(io.BytesIO(encoded.replace(b'\r\n', b'\n').replace(b'\r', b'\n')).readline):
+                if token.start[0] > first:
+                    break
+                if start_of_statement and token.string == '@':
+                    line = token.start[0]
+                if token.type == tokenize.NEWLINE:
+                    start_of_statement = True
+                elif token.type not in (tokenize.ENCODING, tokenize.INDENT, tokenize.DEDENT, tokenize.NL, tokenize.COMMENT):
+                    start_of_statement = False
+        offsets = [int(text.startswith('\ufeff')), *(m.end() for m in re.finditer(LINE_ENDING, text))]
+        start = end = offsets[line - 1]
+    else:
+        needle = re.escape(old) if '\r' in old else LINE_ENDING.join(map(re.escape, old.split('\n')))
+        matches = re.finditer('(?=(' + needle + '))', text)
+        first = next(matches, None)
+        count = int(first is not None) + sum(1 for _ in matches)
+        if count == 0:
+            return f'Edit refused: {name!r} has 0 matches for old_string. {edit_mismatch(text, old)}'
+        if count != 1:
+            return f'Edit refused: {name!r} has {count} matches for old_string. Supply a unique excerpt.'
+        start, end = first.span(1)
     if '\n' in new and '\r' not in new:
-        ending = re.search(LINE_ENDING, first[1]) or re.search(LINE_ENDING, text)
+        ending = re.search(LINE_ENDING, text[start:end]) or re.search(LINE_ENDING, text)
         if ending:
             new = new.replace('\n', ending[0])
-    start, end = first.span(1)
     with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
         updated = Path(tmp) / 'replacement'
         updated.write_bytes((text[:start] + new + text[end:]).encode('utf-8', errors='surrogateescape'))

@@ -236,3 +236,35 @@ def test_under_root_commands_and_restore_run_as_an_unprivileged_user(episode, tm
     assert "hidden break" not in reply and "lib/solver.py" in reply
     assert (test, source) == ("first test\nsecond\n", "original\n")
     assert SANDBOX_FAULT_KEY not in trajectory.info
+
+
+def test_insert_before_keeps_decorators_and_original_bytes(episode, tmp_path, monkeypatch):
+    step, task, _ = episode
+    path = "test_insert.py"
+    original = b"# coding: utf-8\r\n@decorator(\r\n    1)\r\nasync def test_old():\r\n    pass\r\n"
+    (task / "B" / path).write_bytes(original)
+    good, content = step(("edit_file", {"path":path, "insert_before":"test_old", "new_string":"def test_new():\n    pass\n\n"}),
+                         ("read_file", {"path":path}))
+    assert "Successfully edited" in good and "test_new" in content
+    from ci_maintainer import replay_suite
+    monkeypatch.chdir(tmp_path)
+    file = tmp_path / path
+    file.write_bytes(original)
+    assert replay_suite.apply_test_edit(task/"B", path, None, "def test_new():\n    pass\n\n", "test_old") is None
+    assert file.read_bytes() == original.replace(b"@decorator", b"def test_new():\r\n    pass\r\n\r\n@decorator", 1)
+    wrapped = b"# coding: latin-1\n# \xe9\n@(\n decorator\n)\nclass Case:\n    pass\n"
+    file.write_bytes(wrapped)
+    assert replay_suite.apply_test_edit(task/"B", path, None, "value = 1\n", "Case") is None
+    assert file.read_bytes() == wrapped.replace(b"@(\n", b"value = 1\n@(\n", 1)
+
+
+def test_insert_before_rejects_both_neither_missing_ambiguous_and_source(episode):
+    step, task, _ = episode
+    path="test_names.py"
+    (task/"B"/path).write_text("class A:\n    def test_same(self): pass\nclass B:\n    def test_same(self): pass\n")
+    args={"path":path,"new_string":"pass\n"}
+    seen=step(*[("edit_file",args | entry) for entry in (
+        {"old_string":"class A:", "insert_before":"A"},{},{"insert_before":"nowhere"},{"insert_before":"test_same"},
+        {"path":"lib/solver.py","insert_before":"f"})])
+    assert all("exactly one" in x for x in seen[:2])
+    assert "0 declarations" in seen[2] and "2 declarations" in seen[3] and "outside" in seen[4]

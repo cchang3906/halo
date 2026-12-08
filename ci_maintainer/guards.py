@@ -211,7 +211,7 @@ def fingerprint(tree, rels):
     return hashlib.sha256(''.join(f'{rel.as_posix()} {rs.sha(tree / rel)}\n' for rel in rels).encode()).hexdigest()
 
 
-def check(command, env, work, original, edited, target, limit=12, enough=5, budget=MAX_BUDGET, cache=None):
+def check(command, env, work, original, edited, target, limit=12, enough=5, budget=MAX_BUDGET, cache=None, aliases=None):
     work, original, edited = Path(work).absolute(), Path(original), Path(edited)
     env = dict(env, PYTHONDONTWRITEBYTECODE='1')
     paths = [target] if target != '.' else []
@@ -225,6 +225,9 @@ def check(command, env, work, original, edited, target, limit=12, enough=5, budg
     def over():
         return time.monotonic() >= deadline
 
+    def canonical(tree, outcomes):
+        return {aliases.get(k, k): v for k, v in outcomes.items()} if aliases and tree == edited else outcomes
+
     def clean(tree, label):
         runs = []
         for attempt in (1, 2):
@@ -235,7 +238,7 @@ def check(command, env, work, original, edited, target, limit=12, enough=5, budg
             if tree == original:
                 scale(min(item[2] for item in runs))
         passed = {k for k, v in runs[0][0].items() if v == 'passed' and runs[1][0].get(k) == 'passed'}
-        return passed, min(sum(r[1].values()) for r in runs), min(r[2] for r in runs)
+        return set(canonical(tree, dict.fromkeys(passed))), min(sum(r[1].values()) for r in runs), min(r[2] for r in runs)
 
     def caught(tree, fault, passed, wall):
         path = tree / fault['file']
@@ -248,7 +251,7 @@ def check(command, env, work, original, edited, target, limit=12, enough=5, budg
             path.write_bytes(data)
         if after is None:
             return None
-        outcomes = after[0]
+        outcomes = canonical(tree, after[0])
         failures = sorted(k for k in passed if outcomes.get(k) in BAD)
         if failures or all(outcomes.get(k) == 'passed' for k in passed):
             return failures

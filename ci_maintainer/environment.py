@@ -34,6 +34,7 @@ HERE = Path(__file__).resolve().parent
 GRADER = (HERE / 'grader.py').read_text(encoding='utf-8')
 REPLAY = (HERE / 'replay_suite.py').read_text(encoding='utf-8')
 GUARDS = (HERE / 'guards.py').read_text(encoding='utf-8')
+GRADE_COLLECTION = (HERE / 'grade_collection.py').read_text(encoding='utf-8')
 OUTCOMES = ('catch', 'covered', 'violation', 'no change', 'zero', 'false alarm', 'no catch')
 CPU_SECONDS_PER_SECOND = 4
 SYSTEM_PROMPT = '''You maintain the tests for a Python repository. Your review starts after a push or pull request passes its CI checks.
@@ -62,6 +63,10 @@ REMINDER_TEST_LIMIT = 20
 UID_BASE = 60_001
 UID_LIMIT = 61_184
 UID_LEASES = Path('/run/halo-ci-maintainer-uids')
+
+
+def successful_grade(report):
+    return report['train_reward'] > 0 and not report.get('restored_files')
 
 
 def owned_processes(uid, stop=False):
@@ -266,11 +271,12 @@ class MaintainerEnvironment(SweEnvironment):
                           parameters=[ToolParameter('path', 'string', 'Relative path of the file to read'),
                                       ToolParameter('start_line', 'integer', 'First line to show, counted from 1', required=False),
                                       ToolParameter('end_line', 'integer', 'Last line to show', required=False)])
-        edit = NativeTool(name='edit_file', description='Replace one exact, unique excerpt in a test file.',
+        edit = NativeTool(name='edit_file', description='Replace a unique excerpt or insert before a named declaration in a test file.',
                           handler=self._edit_file,
                           parameters=[ToolParameter('path', 'string', 'Relative path of the test file'),
-                                      ToolParameter('old_string', 'string', 'Text to match, including whitespace'),
-                                      ToolParameter('new_string', 'string', 'Replacement text, or an empty string to remove the match')])
+                                      ToolParameter('old_string', 'string', 'Text to match, including whitespace', required=False),
+                                      ToolParameter('new_string', 'string', 'Text to insert or use as the replacement'),
+                                      ToolParameter('insert_before', 'string', 'Unique function or class name to insert before its decorators', required=False)])
         file_tools = build_session_file_tools(self._active_session)
         write = file_tools.get('write_file')
         write.handler = self._write_file
@@ -317,16 +323,18 @@ class MaintainerEnvironment(SweEnvironment):
         session.write_file(path, content)
         return f'Successfully wrote {len(content)} bytes to {path}'
 
-    def _edit_file(self, path, old_string, new_string):
-        self._change_test_file(path, old_string, new_string)
+    def _edit_file(self, path, old_string=None, new_string=None, insert_before=None):
+        if (old_string is None) == (insert_before is None) or not isinstance(new_string, str):
+            raise ToolCallRefused('Supply new_string and exactly one of old_string or insert_before.')
+        self._change_test_file(path, old_string, new_string, insert_before)
         return f'Successfully edited {path}'
 
-    def _change_test_file(self, path, old, new):
+    def _change_test_file(self, path, old, new, insert_before=None):
         trajectory = self.active_trajectory()
         session = self._session_for(trajectory)
         task = self._task(trajectory)
         command = shlex.join([f'{task}/env/bin/python', '-I', '-S', '-c', REPLAY, '--test-file-edit', f'{task}/B'])
-        result = session.run('exec ' + command, stdin=json.dumps([path, old, new]), language='bash', timeout=self.code_timeout)
+        result = session.run('exec ' + command, stdin=json.dumps([path, old, new, insert_before]), language='bash', timeout=self.code_timeout)
         reply = format_sandbox_repl_output(result, self.code_timeout)
         if not result.ok:
             raise SandboxInfraError(f'The file tool could not finish: {reply}')
@@ -465,7 +473,7 @@ class MaintainerEnvironment(SweEnvironment):
 
     def _run_grader(self, session, spec, timeout):
         result = session.run(GRADER, stdin=json.dumps(spec), timeout=timeout, language='python',
-                             files={'replay_suite.py': REPLAY, 'guards.py': GUARDS})
+                             files={'replay_suite.py': REPLAY, 'guards.py': GUARDS, 'grade_collection.py': GRADE_COLLECTION})
         if not result.ok:
             reason = 'timed out' if result.timed_out else result.error or result.stderr[-300:] or f'exit code {result.returncode}'
             raise SandboxInfraError(f'the grader did not finish: {reason}')
@@ -488,7 +496,7 @@ class MaintainerEnvironment(SweEnvironment):
         metrics = super().rollout_metrics(trajectory)
         grade = trajectory.info.get('grade')
         if grade is not None and 'train_reward' in grade and not trajectory.info.get('episode_invalid'):
-            metrics[SOLVE_RATE_KEY] = float(grade['train_reward'] > 0)
+            metrics[SOLVE_RATE_KEY] = float(successful_grade(grade))
             metrics.update({f'outcome/{name.replace(" ", "_")}': float(grade['verdict'] == name) for name in OUTCOMES})
             metrics.update({'outcome/network_use': float(bool(grade.get('network_use'))),
                             'outcome/reviewed_cover': float(grade.get('reviewed_cover') is True),

@@ -113,8 +113,8 @@ def pytest_witness(words, content, key):
         pattern = rf'(?m)^\s*(?:\./)?{re.escape(path)}::{re.escape(node)}\s+PASSED\b'
         if re.search(pattern, content):
             return True
-        if selected in (node, node.partition('[')[0]) and not re.search(
-                r'\b\d+ (?:skipped|failed|errors?|xfailed|xpassed|deselected)\b', content):
+        if (not selected or selected in (node, node.partition('[')[0])) and not re.search(
+                r'\b\d+ (?:skipped|failed|errors?|xfailed|xpassed|deselected)\b|^\s*(?:FAILED|ERROR)\s', content, re.M):
             return True
     return False
 
@@ -155,7 +155,10 @@ def reviewed_cover(messages, changed, catches):
         else:
             continue
         paths = {Path(path).as_posix().removeprefix('./') for path in paths}
+        paged_diff = (call['name'] == 'read_file' and paths == {'.ci/last-commit.diff'} and
+                      re.search(r'(?m)^(?:\+(?!\+\+)|-(?!--))[^\n]*\S', content))
         reviewed_change |= ((reads_contents and bool(paths & changed))
+                            or bool(paged_diff)
                             or ('\n@@' in content and any(f'diff --git a/{p} b/{p}' in content for p in changed)))
         for key in catches:
             _, _, node = key.partition('::')

@@ -26,7 +26,7 @@ def test_frozen_launcher_accepts_only_passed_tasks_and_a_second_failure_is_requi
     for item in inputs:
         key=item['row']['id']
         ok = key == 'pass'
-        receipt = dict(id=key,category='needs_test',stage='sft',runner_kind='azure-cpu',commit='abc',source_sha256=sweep_admission.source_hashes(),
+        receipt = dict(id=key,category='needs_test',stage='sft',runner_kind='azure-cpu',network='monitored',commit='abc',source_sha256=sweep_admission.source_hashes(),
                        control_sha256=sweep_admission.control_hash(item),passed=ok,
                        reason='passed' if ok else 'archive mismatch',attempts=[{'passed':ok}])
         (receipts/(key+'.json')).write_text(json.dumps(receipt))
@@ -36,8 +36,52 @@ def test_frozen_launcher_accepts_only_passed_tasks_and_a_second_failure_is_requi
     (receipts/'drop.json').write_text(json.dumps(receipt))
     assert sweep_admission.freeze(controls,receipts,out,'abc') == {'sft':1}
     assert sweep_admission.verify_dataset(out/'sft-tasks.jsonl',{'sft'}) == {'pass'}
+    assert sweep_admission.verify_dataset(out/'sft-tasks.jsonl',{'sft'},network='monitored') == {'pass'}
+    with pytest.raises(ValueError,match='dataset or grader'):
+        sweep_admission.verify_dataset(out/'sft-tasks.jsonl',{'sft'},network='isolated')
     with pytest.raises(ValueError,match='dataset or grader'):
         sweep_admission.verify_dataset(out/'sft-tasks.jsonl',{'check'})
     (out/'sft-tasks.jsonl').write_text('{"id":"drop"}\n')
     with pytest.raises(ValueError,match='dataset or grader'):
         sweep_admission.verify_dataset(out/'sft-tasks.jsonl',{'sft'})
+
+
+def test_comment_sweep_runs_each_file_alone_and_reports_original_red(tmp_path):
+    for name in ("test_a.py","test_b.py"):
+        (tmp_path/name).write_bytes(b"def test_old(): pass\r\n")
+    class Grader:
+        def grade_saved(self, task, files, futures):
+            name, = files
+            assert task == "sample" and files[name].encode() == (tmp_path/name).read_bytes() + b"\n# CI sweep control\n"
+            restored = [name] if name == "test_b.py" else []
+            return dict(verdict="zero" if restored else "no catch", train_reward=-0.5 if restored else 0,
+                        restored_files=restored, existing_red_before=["test_a::test_red"])
+    results = known_answers.comment_controls(Grader(), "sample", tmp_path, [], ["test_b.py", "test_a.py"])
+    assert results["test_a.py"]["passed"] and not results["test_b.py"]["passed"]
+    assert results["test_a.py"]["existing_red_before"] == ["test_a::test_red"]
+
+
+def test_comment_and_red_results_survive_a_failed_review(tmp_path, monkeypatch):
+    task = tmp_path/'sample'
+    base = task/'B'
+    base.mkdir(parents=True)
+    (base/'test_a.py').write_text('def test_a(): pass')
+    (base/'a.py').write_text('value = 1')
+    (task/'task.json').write_text('{}')
+    (task/'base-outcomes.json').write_text('{"test_a::test_a":"passed","test_a::test_red":"failed"}')
+    item = {'row':{'id':'sample','answer':'[{"reproduces":true,"files":{"a.py":"value = 0"}}]'},
+            'stage':'sft','category':'needs_test','scope':['test_a.py'],'gold_patch':'test fixture',
+            'witnesses':{'test_a::test_a':'test_a.py'}}
+    monkeypatch.setattr(known_answers,'test_snapshot',lambda *a:{'test_a.py':'def test_a(): pass'})
+    monkeypatch.setattr(known_answers,'check_case',lambda *a:{'status':'passed'})
+    monkeypatch.setattr(known_answers,'play',lambda *a:{'grade':{'train_reward':1,'verdict':'covered'}})
+    class Env:
+        def __init__(self, **kw): pass
+        def grade_saved(self, *a):
+            return dict(verdict='no catch',train_reward=0,existing_red_before=['test_a::test_red'])
+        def close(self): pass
+    monkeypatch.setattr(known_answers,'MaintainerEnvironment',Env)
+    out = known_answers.check_control(item,tmp_path,5)
+    assert not out['passed'] and out['reason'] == 'review reward or write flag'
+    assert out['comment_controls']['test_a.py']['passed']
+    assert out['existing_red_before'] == ['test_a::test_red']

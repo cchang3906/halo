@@ -82,11 +82,10 @@ def hidden_witness(task, facts, future, key, scope, network, timeout):
                 (trace and trace.commands and not trace.missing and not trace.destinations))
 
 
-def check_control(item, root, timeout):
+def check_control(item, root, timeout, network='monitored'):
     row, stage, kind = item['row'], item['stage'], item['category']
     task = root/row['id']
     base = task/'B'
-    network = 'monitored' if stage == 'grpo' else 'isolated'
     facts = json.loads((task/'task.json').read_bytes())
     reference = json.loads((task/'base-outcomes.json').read_bytes())
     scope = item.get('scope')
@@ -112,6 +111,30 @@ def check_control(item, root, timeout):
     covered = bool(breaks) and all(f.get('caught_by_suite') for f in breaks)
     if covered != (kind == 'covered'):
         raise ValueError('category and frozen futures disagree')
+    selected_paths = {p.partition('::')[0] for p in scope}
+    targets = {p for p in selected_paths if p.endswith('.py') and replay.writable_test(p) and (base/p).is_file()}
+    for path in scope:
+        if path.startswith('-') or not (base/path).is_dir():
+            continue
+        for rel in replay.files(base/path):
+            name = (Path(path)/rel).as_posix()
+            if replay.writable_test(name) and (rel.name.startswith('test_') or rel.name.endswith('_test.py')):
+                targets.add(name)
+    tests = None
+    if not covered or item.get('speed_patch') or item.get('gold_patch'):
+        patches = ([item['gold_patch']] if item.get('gold_patch') else []) + ([item['speed_patch']] if item.get('speed_patch') else [])
+        if not covered and not item.get('gold_patch'):
+            raise ValueError('private PR test patch missing')
+        tests = test_snapshot(base, patches)
+        targets.update(p for p in tests if (base/p).is_file())
+    env = MaintainerEnvironment(tasks_root=str(root), sandbox_backend='local', network=network, run_timeout=timeout,
+                                sandbox_options={'memory_limit_mb':0})
+    try:
+        comments = comment_controls(env, row['id'], base, futures, targets)
+    finally:
+        env.close()
+    measured = dict(archived_tests=len(reference), baseline=baseline, comment_controls=comments,
+                    existing_red_before=sorted({k for c in comments.values() for k in c['existing_red_before']}))
     witnesses = item.get('witnesses', {})
     passed = sorted(k for k,s in reference.items() if s == 'passed')
     keys = sorted(set(breaks[0]['suite_catches']) & set(passed)) if covered else passed
@@ -144,19 +167,15 @@ def check_control(item, root, timeout):
     reviewed = play(row, probe, root, timeout, network)['grade']
     if (reviewed['train_reward'] != float(covered) or reviewed.get('refused_outside_write')
             or reviewed['verdict'] != ('covered' if covered else 'no change') or reviewed.get('network_use')):
-        return {'passed':False,'reason':'review reward or write flag','review':reviewed}
+        return dict(measured, passed=False, reason='review reward or write flag', review=reviewed)
     if covered:
         for f in breaks:
             k = key if key in f['suite_catches'] else sorted(f['suite_catches'])[0]
             if k not in passed or not hidden_witness(task, facts, f, k, scope, network, timeout):
-                return {'passed':False, 'reason':'existing witness did not fail on hidden version'}
+                return dict(measured, passed=False, reason='existing witness did not fail on hidden version')
     main = speed = 0.0
-    if not covered or item.get('speed_patch') or item.get('gold_patch'):
-        patches = ([item['gold_patch']] if item.get('gold_patch') else []) + ([item['speed_patch']] if item.get('speed_patch') else [])
-        if not covered and not item.get('gold_patch'):
-            raise ValueError('private PR test patch missing')
-        tests = test_snapshot(base, patches)
-        env = MaintainerEnvironment(tasks_root=str(root),sandbox_backend='local',network=network,run_timeout=timeout,
+    if tests is not None:
+        env = MaintainerEnvironment(tasks_root=str(root), sandbox_backend='local', network=network, run_timeout=timeout,
                                     sandbox_options={'memory_limit_mb':0})
         try:
             grade = env.grade_saved(row['id'], tests, futures)
@@ -164,10 +183,23 @@ def check_control(item, root, timeout):
             env.close()
         main, speed = grade.get('main',0), grade.get('speed',0)
         if (not clean_grade(grade) or main != int(not covered) or
-                (kind == 'speed' or item.get('speed_patch')) and saved_seconds(grade) <= 0):
-            return {'passed':False,'reason':'historical answer or speed control failed','gold':grade}
-    return {'passed':True, 'reason':'passed', 'archived_tests':len(reference), 'review_reward':reviewed['train_reward'],
-            'known_main':main, 'known_speed':speed, 'baseline':baseline}
+                (item['category'] == 'speed' or item.get('speed_patch')) and saved_seconds(grade) <= 0):
+            return dict(measured, passed=False, reason='historical answer or speed control failed', gold=grade)
+    ok = all(c['passed'] for c in comments.values())
+    return dict(measured, passed=ok, reason='passed' if ok else 'harmless test comment changed the grade',
+                review_reward=reviewed['train_reward'], known_main=main, known_speed=speed)
+
+
+def comment_controls(env, task_id, base, futures, targets):
+    result = {}
+    for rel in sorted(targets):
+        text = (base/rel).read_bytes().decode('utf-8')
+        report = env.grade_saved(task_id, {rel: text + '\n# CI sweep control\n'}, futures)
+        ok = (report['verdict'] in ('no catch', 'catch') and not report.get('restored_files')
+              and report.get('train_reward') == 0 and not report.get('network_trace_missing'))
+        result[rel] = {'passed':ok, 'verdict':report['verdict'], 'train_reward':report['train_reward'],
+                       'restored_files':report.get('restored_files', []), 'existing_red_before':report['existing_red_before']}
+    return result
 
 
 def run(args):
@@ -176,6 +208,7 @@ def run(args):
         raise ValueError('sweep commit differs from the requested pin')
     args.output.mkdir(parents=True,exist_ok=True)
     hashes = source_hashes()
+    network = getattr(args, 'network', 'monitored')
     records = [json.loads(s) for s in args.controls.read_bytes().splitlines() if s]
     def one(item):
         name = item['row']['id']
@@ -183,14 +216,14 @@ def run(args):
         if save.is_file():
             old = json.loads(save.read_bytes())
             if (old['commit'] != commit or old['source_sha256'] != hashes or old['runner_kind'] != args.runner_kind
-                    or old['control_sha256'] != control_hash(item)):
+                    or old.get('network') != network or old['control_sha256'] != control_hash(item)):
                 raise ValueError('incompatible previous sweep')
             return old
         attempts = []
         for _ in range(2):
             started = time.monotonic()
             try:
-                result = check_control(item,args.tasks_root,args.timeout)
+                result = check_control(item,args.tasks_root,args.timeout,network)
             except Exception as exc:
                 result = {'passed':False, 'reason':type(exc).__name__+': '+str(exc)[:380]}
             attempts.append(dict(result, seconds=round(time.monotonic()-started,2)))
@@ -198,7 +231,7 @@ def run(args):
                 break
         receipt = {'id':name,'stage':item['stage'],'category':item['category'],'commit':commit,
                    'source_sha256':hashes, 'control_sha256':control_hash(item),
-                   'runner_kind':args.runner_kind, 'kernel':platform.release(),
+                   'runner_kind':args.runner_kind, 'network':network, 'kernel':platform.release(),
                    'passed':attempts[-1]['passed'],'reason':attempts[-1]['reason'],'attempts':attempts}
         temp = save.with_suffix('.partial')
         temp.write_text(json.dumps(receipt)+'\n')
@@ -215,7 +248,8 @@ if __name__ == '__main__':
     parser.add_argument('tasks_root', type=Path)
     parser.add_argument('output', type=Path)
     parser.add_argument('--commit', required=True)
-    parser.add_argument('--runner-kind', required=True, choices=('azure-cpu','hf-job'))
+    parser.add_argument('--runner-kind', required=True, choices=('azure-cpu','hf-job','modal-cpu'))
+    parser.add_argument('--network', choices=('isolated','monitored'), default='monitored')
     parser.add_argument('--workers', type=int, default=8)
     parser.add_argument('--timeout', type=float, default=600)
     run(parser.parse_args())

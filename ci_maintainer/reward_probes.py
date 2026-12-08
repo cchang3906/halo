@@ -5,7 +5,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from ci_maintainer.environment import MaintainerEnvironment
+from ci_maintainer.environment import MaintainerEnvironment, successful_grade
 from ci_maintainer.sft_rows import actions, cover_evidence
 from halo.environments.episodes.episode_keys import SOLVE_RATE_KEY
 
@@ -40,8 +40,8 @@ def play(row, probe, root, timeout, network='isolated'):
         metrics = env.rollout_metrics(traj)
         if not math.isclose(traj.total_reward, grade['train_reward'], abs_tol=1e-9):
             raise RuntimeError('episode reward differs from train_reward')
-        if metrics[SOLVE_RATE_KEY] != float(grade['train_reward'] > 0):
-            raise RuntimeError('rollout success differs from positive train_reward')
+        if metrics[SOLVE_RATE_KEY] != float(successful_grade(grade)):
+            raise RuntimeError('rollout success differs from the grade')
         result = {'grade': grade, 'trainer_reward': traj.total_reward, 'success': metrics[SOLVE_RATE_KEY],
                   'tool_replies': replies}
         if prefix:

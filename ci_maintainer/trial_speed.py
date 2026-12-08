@@ -150,7 +150,9 @@ def pinned_grader(repo, commit, work):
     folder = work / "pinned"
     folder.mkdir()
     digests = {}
-    for name in GRADER_FILES:
+    collector = subprocess.check_output(["git", "-C", repo, "ls-tree", "--name-only", commit, "ci_maintainer/grade_collection.py"])
+    files = (*GRADER_FILES, "grade_collection.py") if collector else GRADER_FILES
+    for name in files:
         source = subprocess.check_output(["git", "-C", repo, "cat-file", "blob", f"{commit}:ci_maintainer/{name}"])
         (folder / name).write_bytes(source)
         digests[name] = hashlib.sha256(source).hexdigest()
@@ -162,7 +164,7 @@ def pinned_grader(repo, commit, work):
     try:
         yield importlib.import_module(f"{name}.grader"), digests
     finally:
-        for module in (*[f"{name}.{Path(file).stem}" for file in GRADER_FILES], name):
+        for module in (*[f"{name}.{Path(file).stem}" for file in files], name):
             sys.modules.pop(module, None)
 
 
@@ -226,6 +228,7 @@ def run_pytest(plan, tree, paths, label, timeout):
     pytest, env = replay.pytest_launch(plan["python"], tree, plan["env"])
     command = [
         pytest,
+        "--rootdir=.",
         "-q",
         "-p",
         "no:cacheprovider",
@@ -287,7 +290,7 @@ def independent_witnesses(grader, plan, trees, grade, work):
             target_work.mkdir()
             replay_reports.append(
                 guards.check(
-                    [pytest, "-q", "-p", "no:cacheprovider"],
+                    [pytest, "--rootdir=.", "-q", "-p", "no:cacheprovider"],
                     env,
                     target_work,
                     trees["original"],
