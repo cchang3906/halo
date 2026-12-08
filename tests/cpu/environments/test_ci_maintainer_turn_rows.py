@@ -60,12 +60,18 @@ def test_missing_network_evidence_cannot_select_a_session():
     assert select_sessions([s], {'p':'needs_test'}) == []
 
 
-def test_exact_first_turn_needs_no_reasoning_and_read_errors_skip_only_the_request():
+@pytest.mark.parametrize(('tool', 'reply', 'expected'), [
+    ('read_file', 'Error: File not found: gone.py', [1, 3]),
+    ('run_bash_command', 'Error: pytest exited 1', [1, 3]),
+    ('write_file', 'Tool call refused: missing argument', [3]),
+    ('edit_file', 'Error: no match', [3]),
+])
+def test_exact_first_turn_needs_no_reasoning_and_only_write_errors_drop_the_request(tool, reply, expected):
     from ci_maintainer.turn_rows import session_turns
     s = sample(1)
     s['messages'][-1].pop('reasoning_content')
     assert [r['turn'] for r in session_turns(s,lambda m,t:32)] == [1]
-    call=dict(id='r',type='function',function=dict(name='read_file',arguments='{"path":"gone.py"}'))
+    call=dict(id='r',type='function',function=dict(name=tool,arguments='{"path":"test_example.py"}'))
     s['messages'][1:1]=[dict(role='assistant',tool_calls=[call],reasoning_content='Inspect it.'),
-                        dict(role='tool',tool_call_id='r',content='Error: File not found: gone.py')]
-    assert [r['turn'] for r in session_turns(s,lambda m,t:32)] == [3]
+                        dict(role='tool',tool_call_id='r',content=reply)]
+    assert [r['turn'] for r in session_turns(s,lambda m,t:32)] == expected

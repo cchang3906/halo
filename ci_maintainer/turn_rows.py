@@ -23,14 +23,18 @@ def session_turns(session, measure):
                     break
                 replies.append(following)
             returned = {m.get('tool_call_id'): m.get('content') or '' for m in replies}
-            tool_error = any(returned.get(c.get('id'), '').lstrip().startswith(('Error:', 'Tool call refused')) for c in calls)
+            write_error = any(
+                c['function']['name'] in ('write_file', 'edit_file')
+                and returned.get(c.get('id'), '').lstrip().startswith(('Error:', 'Tool call refused'))
+                for c in calls
+            )
             cap = message.get('thinking_cap')
             capped = cap is not None and message.get('reasoning_tokens') is not None and message['reasoning_tokens'] >= cap
             thought = message.get('reasoning_content') or message.get('reasoning')
             completed = (all(c.get('id') in returned for c in calls) if calls else
                          bool(message.get('content')) and i == len(messages) - 1)
             if (not previous_carried_text_and_call and completed
-                    and not capped and not tool_error and not message.get('truncated')
+                    and not capped and not write_error and not message.get('truncated')
                     and message.get('finish_reason') != 'length' and not message.get('cut_tool_calls')
                     and not message.get('calls_rejected') and not message.get('refused_call_ids')
                     and not attempted_source_write([message, *replies])):

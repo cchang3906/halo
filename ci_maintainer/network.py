@@ -28,6 +28,15 @@ OFFLINE_ENV = {
 _INET = re.compile(r"\{sa_family=AF_INET6?\b[^}]*\}?")
 _ADDRESS = re.compile(r'(?:sin_addr=inet_addr\("|inet_pton\(AF_INET6, ")([^"]+)"')
 _COMPLETE = re.compile(r"^(\d+)\s+--- SIGUSR1 \{si_signo=SIGUSR1, si_code=SI_USER, si_pid=\1, si_uid=0\} ---$")
+_DENIED = re.compile(r"\)\s+= -1 (?:EACCES|EPERM|ENETUNREACH|EHOSTUNREACH|ECONNREFUSED|EAFNOSUPPORT|EADDRNOTAVAIL)(?: \([^()\n]*\))?$")
+
+
+def host_resolvers():
+    try:
+        lines = Path("/etc/resolv.conf").read_text().splitlines()
+    except OSError:
+        return set()
+    return {parts[1] for line in lines if (parts := line.split()) and parts[0] == "nameserver" and len(parts) >= 2}
 
 
 def install_strace():
@@ -49,6 +58,8 @@ def install_strace():
 class NetworkTrace:
     def __init__(self):
         self.destinations = set()
+        self.private_services = set()
+        self.resolvers = host_resolvers()
         self.commands = 0
         self.missing = False
 
@@ -86,8 +97,15 @@ class NetworkTrace:
                             tracer_ok = False
                             continue
                         address = ipaddress.ip_address(match[1])
-                        if not (getattr(address, "ipv4_mapped", None) or address).is_loopback:
+                        address = getattr(address, "ipv4_mapped", None) or address
+                        if address.is_global and not address.is_multicast:
                             self.destinations.add(str(address))
+                        elif not (address.is_loopback or address.is_unspecified or address.is_multicast or _DENIED.search(line)
+                                  or str(address) in self.resolvers and "port=htons(53)" in sockaddr):
+                            self.private_services.add(str(address))
         except (OSError, ValueError):
             tracer_ok = False
         self.missing |= not (tracer_ok and complete)
+        if self.private_services:
+            from halo.environments.sandbox.results import SandboxInfraError
+            raise SandboxInfraError("private-service guard: " + ", ".join(sorted(self.private_services)))

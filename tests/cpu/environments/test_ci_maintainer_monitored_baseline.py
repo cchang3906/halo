@@ -83,12 +83,12 @@ def test_connection_rejects_an_exact_match(tmp_path):
     with socket.socket() as probe:
         probe.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b"lo")
         probe.settimeout(0.1)
-        probe.connect_ex(("192.0.2.1", 9))
+        probe.connect_ex(("1.1.1.1", 9))
 """
     )
     result = baseline.check_case(make_task(tmp_path, code), SCOPE, timeout=20)
     assert result["status"] == "outbound" and result["exact_archive_match"]
-    assert result["network_trace_missing"] is False and result["network_use"] == ["192.0.2.1"]
+    assert result["network_trace_missing"] is False and result["network_use"] == ["1.1.1.1"]
 
 
 def test_missing_runtime_is_not_reported_as_outbound(tmp_path):
