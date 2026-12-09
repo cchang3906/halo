@@ -33,6 +33,12 @@ def read(path):
 
 def archives(state, cases, *, include_unscored=False):
     plan = read(state / "plan.json")
+    if plan.get("phase") == "topup":
+        by_id = {case["session_id"]: case for case in cases}
+        order = [case["session_id"] for case in plan["tasks"]]
+        if len(by_id) != len(cases) or len(order) != len(cases) or set(order) != by_id.keys():
+            raise ValueError("invalid collection contract")
+        cases = [by_id[key] for key in order]
     if plan["tasks"] != cases or plan["model"] != NEBIUS:
         raise ValueError("invalid collection contract")
     paths = {p.name: p for p in (state / "results/deepseek").glob("*.json.gz")}

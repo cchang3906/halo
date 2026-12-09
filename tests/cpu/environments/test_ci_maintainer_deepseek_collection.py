@@ -514,6 +514,28 @@ def test_observed_cost_and_distinct_session_export(release):
     assert not (release / "duplicate.jsonl").exists()
 
 
+def test_topup_export_accepts_reordering_only(release):
+    state, cases, _, _ = trial_receipts(release)
+    path = state / "plan.json"
+    plan = receipts.read(path)
+    save(path, dict(plan, phase="topup"))
+    reordered = list(reversed(cases))
+    output = release / "topup.jsonl"
+    assert receipts.export_sessions(output, [(state, reordered)]) == len(cases)
+    assert [r["session_id"] for r in protocol.read_rows(output)] == [c["session_id"] for c in cases]
+    for invalid in (reordered[:-1], [*reordered[:-1], reordered[0]],
+                    [dict(reordered[0], attempt=99), *reordered[1:]]):
+        with pytest.raises(ValueError, match="invalid collection contract"):
+            list(receipts.archives(state, invalid))
+    duplicate = [*cases, cases[0]]
+    save(path, dict(plan, phase="topup", tasks=duplicate))
+    with pytest.raises(ValueError, match="invalid collection contract"):
+        list(receipts.archives(state, duplicate))
+    save(path, plan)
+    with pytest.raises(ValueError, match="invalid collection contract"):
+        list(receipts.archives(state, reordered))
+
+
 def test_two_runtime_pins_export_together_but_cannot_be_substituted(release):
     state, cases, _, _ = trial_receipts(release)
     groups = []
