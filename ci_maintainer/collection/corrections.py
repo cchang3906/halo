@@ -12,11 +12,12 @@ def replay_prefix(messages, stopped_before=None):
         if message["role"] != "assistant":
             continue
         calls = message.get("tool_calls") or []
-        if (len(turns) == 14 or (not calls and message.get("content"))
-                or any(c["function"]["name"] in ("edit_file", "write_file") for c in calls)):
+        if len(turns) == 14:
             return turns
-        if message.get("truncated") or message.get("finish_reason") in ("length", "abort"):
+        if message.get("truncated") or message.get("cut_tool_calls") or message.get("finish_reason") in ("length", "abort"):
             raise ValueError("incomplete student turn in the replay prefix")
+        if (not calls and message.get("content")) or any(c["function"]["name"] in ("edit_file", "write_file") for c in calls):
+            return turns
         turns.append([{"id": c["id"], "type": "function", "function": {
             "name": c["function"]["name"], "arguments": c["function"]["arguments"]}} for c in calls])
     if len(turns) != 14 and stopped_before not in {"edit_file", "write_file", "closing_message"}:
