@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import httpx
 import pytest
 
 from ci_maintainer import deepseek_collection as collection
@@ -86,7 +87,7 @@ def test_full_counts_matching_trial_inside_quotas(release):
     assert all(sum(s["id"] == row["id"] for s in all_slots) == collection.REPEATS[row["kind"]] for row in all_slots)
     assert {k: v["runner_kind"] for k, v in sweep.items()} == collection.HOSTS
     budget = collection.trial_budget(release)
-    assert budget["nebius_cap_nusd"] == 11_975_354_080 and budget["timeout_seconds"] == 115 * 60
+    assert budget["nebius_cap_nusd"] == 11_975_354_080 and budget["timeout_seconds"] == 114 * 60
     assert budget["compute_cap_nusd"] + 4 * hosts.HF_MINUTE_NUSD <= 2_000_000_000
 
 
@@ -175,8 +176,8 @@ def test_missing_tool_reasoning_is_kept_and_next_request_runs(tmp_path):
     assert second["reasoning_status"] == "present" and budget.new_id == 2 and not budget.held
 
 
-@pytest.mark.parametrize("fault", ["model", "tier", "usage"])
-def test_other_provider_failures_still_stop_dispatch(tmp_path, fault):
+@pytest.mark.parametrize("fault", ["model", "tier", "usage", "body"])
+def test_invalid_provider_reply_only_ends_its_session(tmp_path, fault):
     data = reply("thought", [])
     if fault == "model":
         data["model"] = "wrong-model"
@@ -184,13 +185,64 @@ def test_other_provider_failures_still_stop_dispatch(tmp_path, fault):
         data["service_tier"] = "other"
     if fault == "usage":
         data["usage"].pop("prompt_tokens")
-    budget, turn = run_provider_turn(tmp_path, iter([data]))
+    if fault == "body":
+        data = []
+    budget, turn = run_provider_turn(tmp_path, iter([data, reply("ok", [])]))
     trace = {}
     with pytest.raises((protocol.RequestError, ValueError)):
         asyncio.run(turn(trace))
-    assert budget.stopped
-    with pytest.raises(protocol.BudgetStop):
-        asyncio.run(turn({}))
+    assert not budget.held and not budget.stopped
+    assert budget.unknown_nusd == protocol.request_bound(32)
+    assert asyncio.run(turn({})).finish_reason == "stop"
+    assert protocol.NebiusBudget(budget.path).stats() == budget.stats()
+
+
+def test_unreadable_json_keeps_the_next_session_runnable(tmp_path):
+    responses = iter([httpx.Response(200, content=b"truncated"), httpx.Response(200, json=reply("ok", []))])
+    async def post(*args, **kwargs):
+        return next(responses)
+    budget = protocol.NebiusBudget(tmp_path / "ledger.jsonl")
+    limits = SimpleNamespace(max_tokens=32, request_timeout=1)
+    client = SimpleNamespace(post=post)
+    with pytest.raises(ValueError):
+        asyncio.run(protocol.provider_turn(client, [], [], limits, 1, budget, "a/1", {}, None))
+    gen = SimpleNamespace(reasoning="", finish_reason="stop", tokens=7, tool_calls=[])
+    assert asyncio.run(protocol.provider_turn(client, [], [], limits, 1, budget, "b/1", {}, lambda *_: gen)) is gen
+    assert budget.unknown_nusd == protocol.request_bound(32) and not budget.held
+
+
+@pytest.mark.parametrize("failure", ["connect", "rate", "busy", "read", "overload", "zero_usage", "billed_error"])
+def test_transient_retry_is_bounded_and_audited(tmp_path, failure):
+    attempts = []
+    async def post(path, *, json, timeout):
+        attempts.append(json)
+        if len(attempts) == 1:
+            if failure == "connect":
+                raise httpx.ConnectError("offline")
+            if failure == "read":
+                raise httpx.ReadTimeout("lost response")
+            status = {"rate": 429, "busy": 529}.get(failure, 503)
+            data = {}
+            if failure in {"zero_usage", "billed_error"}:
+                data["usage"] = {"prompt_tokens": 0 if failure == "zero_usage" else 12, "completion_tokens": 0}
+            if failure == "billed_error":
+                data["model"] = protocol.NEBIUS
+            return httpx.Response(status, headers={"retry-after": "0"}, json=data)
+        return httpx.Response(200, json=reply("ok", []))
+
+    budget = protocol.NebiusBudget(tmp_path / "ledger.jsonl")
+    limits = SimpleNamespace(max_tokens=32, request_timeout=1)
+    trace = {}
+    gen = SimpleNamespace(reasoning="", finish_reason="stop", tokens=7, tool_calls=[])
+    assert asyncio.run(protocol.provider_turn(SimpleNamespace(post=post), [], [], limits, 1, budget,
+                                              "slot/1", trace, lambda *_: gen)) is gen
+    assert len(attempts) == 2 and attempts[0] == attempts[1]
+    assert trace["retry_of"] == 1 and trace["ledger_request"] == 2
+    assert not budget.held
+    assert budget.unknown_nusd == (protocol.request_bound(32) if failure in {"read", "overload"} else 0)
+    accrued = 12 * protocol.INPUT_RATE if failure == "billed_error" else 0
+    assert budget.settled == protocol.usage_cost(reply("ok", [])["usage"], 32) + accrued
+    assert protocol.NebiusBudget(budget.path).stats() == budget.stats()
 
 
 @pytest.mark.parametrize("http_error", [False, True])
@@ -199,22 +251,22 @@ def test_transport_failure_keeps_cost_bound_and_other_session_can_finish(tmp_pat
     class Client:
         async def post(self, *args, **kwargs):
             if http_error:
-                return SimpleNamespace(is_success=False, status_code=503, json=lambda: {})
+                return httpx.Response(503, headers={"retry-after": "0"}, json={})
             raise TimeoutError("no reply")
     limits = SimpleNamespace(max_tokens=32, request_timeout=1)
     with pytest.raises((protocol.RequestError, TimeoutError)):
         asyncio.run(protocol.provider_turn(Client(), [], [], limits, 1, budget, "session-a/1", {}, None))
-    assert not budget.stopped and not budget.held and budget.unknown_nusd == protocol.request_bound(32)
+    assert not budget.stopped and not budget.held and budget.unknown_nusd == 2 * protocol.request_bound(32)
     serial = asyncio.run(budget.reserve("session-b/1", 32))
     asyncio.run(budget.settle(serial, {"prompt_tokens": 10, "completion_tokens": 3}, 32))
-    assert budget.settled > 0 and budget.committed == budget.settled + protocol.request_bound(32)
+    assert budget.settled > 0 and budget.committed == budget.settled + 2 * protocol.request_bound(32)
     assert protocol.NebiusBudget(budget.path).stats() == budget.stats()
     budget.cap = budget.committed
     with pytest.raises(protocol.BudgetStop):
         asyncio.run(asyncio.wait_for(budget.reserve("session-c/1", 32), 0.5))
 
 
-def trial_receipts(root):
+def trial_receipts(root, retries=0):
     tasks, _, sweeps, _ = collection.schedule(root, "trial")
     cases, sweep = tasks["sft"], sweeps["sft"]
     state = root / "deepseek-collection/trial-sft"
@@ -228,15 +280,21 @@ def trial_receipts(root):
          "finished_at": "2026-12-08T00:20:01+00:00", "minute_nusd": hosts.HF_MINUTE_NUSD})
     budget = protocol.NebiusBudget(results / "nebius-ledger.jsonl", plan["nebius_cap_nusd"])
     usage = {"prompt_tokens": 12001, "completion_tokens": 125}
-    for case in cases:
-        serial = asyncio.run(budget.reserve(case["session_id"] + "/1", 8192))
+    for index, case in enumerate(cases):
+        key = case["session_id"] + "/1"
+        retry = {}
+        if index < retries:
+            first = asyncio.run(budget.reserve(key, 8192))
+            asyncio.run(budget.release(first, "http_429"))
+            retry["retry_of"] = first
+        serial = asyncio.run(budget.reserve(key, 8192))
         asyncio.run(budget.settle(serial, usage, 8192))
         entry = dict(**case, commit=plan["commit"], collector_sha256="worker", source=protocol.NEBIUS,
                      model=protocol.NEBIUS, runner_kind="hf-job", network="monitored", admission_stage="sft",
                      scored=True, reasoning_valid=True, request_failures=0, blocked_requests=0,
                      turn_stats=[{"turn": 1, "max_tokens": 8192, "usage": usage, "request_dispatched": True, "ledger_request": serial,
                          "provider_model": protocol.NEBIUS, "provider_tool_calls": 1, "reasoning_present": False,
-                         "reasoning_status": "missing_tool_call"}])
+                         "reasoning_status": "missing_tool_call", **retry}])
         (results / "deepseek" / (case["session_id"] + ".json.gz")).write_bytes(gzip.compress(protocol.encoded(entry)))
     summary = {"valid": True, "scheduled": 30, "started": 30, "scored": 30, "failed_requests": 0, "blocked_requests": 0,
                    "provider_budget": budget.stats()}
@@ -262,6 +320,48 @@ def test_observed_cost_and_distinct_session_export(release):
     with pytest.raises(ValueError, match="duplicate session"):
         receipts.export_sessions(release / "duplicate.jsonl", [(state, cases), (state, cases)])
     assert not (release / "duplicate.jsonl").exists()
+
+
+def test_old_provider_marker_does_not_poison_valid_archives(release, capsys):
+    state, cases, sweep, _ = trial_receipts(release)
+    save(state / "results/provider-invalid.json", {"serial": 31})
+    assert receipts.export_sessions(state / "sessions.jsonl", [(state, cases)]) == 30
+    path = state / "results/deepseek" / (cases[-1]["session_id"] + ".json.gz")
+    entry = json.loads(gzip.decompress(path.read_bytes()))
+    entry["turn_stats"][0]["provider_model"] = "other"
+    path.write_bytes(gzip.compress(protocol.encoded(entry)))
+    assert receipts.export_sessions(state / "others.jsonl", [(state, cases)]) == 29
+    assert cases[-1]["session_id"] in capsys.readouterr().err
+    with pytest.raises(ValueError, match="provider"):
+        receipts.measured_trial(state, cases, sweep, required=True)
+
+
+def test_four_rejected_requests_leave_all_thirty_receipts_eligible(release):
+    state, cases, sweep, usage = trial_receipts(release, retries=4)
+    measured = receipts.measured_trial(state, cases, sweep, required=True)
+    assert measured["nebius_nusd"] == 30 * protocol.usage_cost(usage, 8192)
+    assert measured["nebius_unknown_max_nusd"] == 0
+    assert receipts.export_sessions(state / "all.jsonl", [(state, cases)]) == 30
+    path = state / "results/deepseek" / (cases[0]["session_id"] + ".json.gz")
+    entry = json.loads(gzip.decompress(path.read_bytes()))
+    entry["turn_stats"][0].pop("retry_of")
+    path.write_bytes(gzip.compress(protocol.encoded(entry)))
+    with pytest.raises(ValueError, match="reservation mismatch"):
+        receipts.measured_trial(state, cases, sweep, required=True)
+
+
+def test_timeout_uses_host_runtime_and_accounts_for_teardown(release):
+    state, cases, sweep, _ = trial_receipts(release)
+    meter = state / "meter.json"
+    data = dict(receipts.read(meter), status="TIMEOUT", finished_at="2026-12-08T01:55:01+00:00")
+    save(meter, dict(data, running_seconds=114 * 60 + 1))
+    measured = receipts.measured_trial(state, cases, sweep, required=True)
+    assert measured["hf_minutes"] == 115 and measured["hf_wall_seconds"] == 115 * 60 + 1
+    save(meter, dict(data, finished_at="2026-12-08T01:54:01+00:00"))
+    assert receipts.measured_trial(state, cases, sweep, required=True)["hf_minutes"] == 115
+    save(meter, dict(data, running_seconds=115 * 60 + 1))
+    with pytest.raises(ValueError, match="cap"):
+        receipts.measured_trial(state, cases, sweep, required=True)
 
 
 @pytest.mark.parametrize("change", ["invalid", "wrong_job", "missing_archive", "unsettled", "mismatched_tokens"])

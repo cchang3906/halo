@@ -2,6 +2,7 @@ import gzip
 import json
 import math
 import os
+import sys
 import tempfile
 from datetime import datetime
 from decimal import Decimal
@@ -32,7 +33,7 @@ def read(path):
 
 def archives(state, cases, *, include_unscored=False):
     plan = read(state / "plan.json")
-    if plan["tasks"] != cases or plan["model"] != NEBIUS or (state / "results/provider-invalid.json").exists():
+    if plan["tasks"] != cases or plan["model"] != NEBIUS:
         raise ValueError("invalid collection contract")
     paths = {p.name: p for p in (state / "results/deepseek").glob("*.json.gz")}
     if paths.keys() - {case["session_id"] + ".json.gz" for case in cases}:
@@ -50,6 +51,19 @@ def archives(state, cases, *, include_unscored=False):
         if entry["scored"] and (not entry["reasoning_valid"] or not entry["turn_stats"]
                                 or entry["request_failures"] or entry["blocked_requests"]):
             raise ValueError(f"{case['session_id']} has an inconsistent grade")
+        if entry["scored"]:
+            try:
+                for turn in entry["turn_stats"]:
+                    if (turn["provider_model"] != NEBIUS or turn.get("service_tier") not in (None, "default")
+                            or not turn["request_dispatched"] or "request_error" in turn):
+                        raise ValueError("invalid provider turn")
+                    usage_cost(turn["usage"], turn["max_tokens"])
+            except (KeyError, TypeError, ValueError, AttributeError) as error:
+                reason = f"{case['session_id']} has an invalid provider turn"
+                if include_unscored:
+                    raise ValueError(reason) from error
+                sys.stderr.write(f"Excluded: {reason}\n")
+                continue
         if entry["scored"] or include_unscored:
             yield entry
 
@@ -94,8 +108,12 @@ def measured_trial(state, cases, sweep, *, required):
             or meter["group"] != plan["group"]):
         raise ValueError("the HF job receipt does not identify the completed trial")
     seconds = (datetime.fromisoformat(meter["finished_at"]) - datetime.fromisoformat(meter["started_at"])).total_seconds()
-    minutes = math.ceil(seconds / 60)
-    if seconds <= 0 or minutes * 60 > plan["timeout_seconds"] or minutes * meter["minute_nusd"] > plan["compute_cap_nusd"]:
+    running = meter.get("running_seconds")
+    if running is not None and (type(running) is not int or not 0 < running <= math.ceil(seconds)):
+        raise ValueError("invalid HF running duration")
+    minutes = math.ceil((running if running is not None else seconds) / 60)
+    if (seconds <= 0 or (not timed_out and minutes * 60 > plan["timeout_seconds"])
+            or minutes * meter["minute_nusd"] > plan["compute_cap_nusd"]):
         raise ValueError("the measured HF job duration is outside the trial cap")
     requests = {}
     entries = list(archives(state, cases, include_unscored=True))
@@ -110,6 +128,7 @@ def measured_trial(state, cases, sweep, *, required):
                 or complete["group"] != plan["group"] or complete["arms"] != {"deepseek": summary}
                 or (summary["scheduled"], summary["started"], summary["scored"]) != (30, len(entries), scored)):
             raise ValueError("trial summary differs from the session archives")
+    retries = {}
     for entry in entries:
         for turn in entry["turn_stats"]:
             if not turn["request_dispatched"] or "request_error" in turn:
@@ -122,6 +141,11 @@ def measured_trial(state, cases, sweep, *, required):
                     or status != turn["reasoning_status"] or serial in requests):
                 raise ValueError("invalid provider reply or duplicate trial request")
             requests[serial] = (f"{entry['session_id']}/{turn['turn']}", turn["max_tokens"], turn["usage"])
+            if "retry_of" in turn:
+                first = turn["retry_of"]
+                if first in retries or first >= serial:
+                    raise ValueError("invalid trial retry")
+                retries[first] = requests[serial][:2]
     ledger_path = results / "nebius-ledger.jsonl"
     budget = NebiusBudget(ledger_path, plan["nebius_cap_nusd"])
     if (not requests or (budget.held and not timed_out)
@@ -130,7 +154,7 @@ def measured_trial(state, cases, sweep, *, required):
         raise ValueError("the Nebius trial ledger is incomplete")
     expected_ids = {case["session_id"] for case in cases}
     archived_ids = {entry["session_id"] for entry in entries if entry["scored"]}
-    reserved, settled, unknown = {}, set(), set()
+    reserved, settled, failed = {}, set(), set()
     for event in read_rows(ledger_path):
         serial = event["serial"]
         if event["event"] == "reserve":
@@ -139,21 +163,23 @@ def measured_trial(state, cases, sweep, *, required):
             if (serial in reserved or session_id not in expected_ids or not turn_number.isdecimal()
                     or event["bound_nusd"] != request_bound(limit)
                     or (serial in requests and requests[serial][:2] != (key, limit))
-                    or (session_id in archived_ids and serial not in requests)):
+                    or (serial in retries and retries[serial] != (key, limit))
+                    or (session_id in archived_ids and serial not in requests and serial not in retries)):
                 raise ValueError("trial request reservation mismatch")
             reserved[serial] = limit
-        elif event["event"] == "unknown":
-            if serial in requests or serial not in reserved or serial in settled or serial in unknown:
+        elif event["event"] in {"unknown", "release"}:
+            if serial in requests or serial not in reserved or serial in settled or serial in failed:
                 raise ValueError("invalid unresolved trial request")
-            unknown.add(serial)
+            failed.add(serial)
         else:
-            if (serial not in reserved or serial in settled or serial in unknown
+            if (serial not in reserved or serial in settled or serial in failed
                     or (serial in requests and requests[serial][2] != event["usage"])
                     or event["charge_nusd"] != usage_cost(event["usage"], reserved[serial])):
                 raise ValueError("trial charge does not match the provider-reported usage")
             settled.add(serial)
-    if not requests.keys() <= settled or budget.settled <= 0:
+    if (not requests.keys() <= settled or not retries.keys() <= (failed | settled)
+            or retries.keys() & requests.keys() or budget.settled <= 0):
         raise ValueError("the trial lacks a settled charge for every provider request")
     return {"sessions": scored, "scheduled": len(cases), "nebius_nusd": budget.settled,
-                "nebius_unknown_max_nusd": budget.committed - budget.settled, "hf_minutes": minutes,
+                "nebius_unknown_max_nusd": budget.committed - budget.settled, "hf_minutes": minutes, "hf_wall_seconds": seconds,
                 "hf_compute_nusd": minutes * meter["minute_nusd"], "hf_job_id": job["id"]}

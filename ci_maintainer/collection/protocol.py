@@ -5,6 +5,11 @@ import os
 from contextlib import suppress
 from pathlib import Path
 
+try:
+    import httpx
+except ImportError:
+    httpx = None
+
 GEMMA = "google/gemma-4-26B-A4B-it"
 GEMMA_REVISION = "4d7ae4984b7db7de8f8457170b3f1a419ee76d52"
 NEBIUS = "deepseek-ai/DeepSeek-V4-Pro-0813"
@@ -86,36 +91,78 @@ class RequestError(RuntimeError):
     pass
 
 
+class ProviderHTTPError(RequestError):
+    def __init__(self, status, known, retry_after, data):
+        super().__init__(f"HTTP {status}; mentioned parameters: {', '.join(known)}")
+        self.status = status
+        self.retry_after = int(retry_after) if retry_after.isdecimal() else 1
+        self.usage = data.get("usage")
+        route = data.get("model")
+        standard = data.get("service_tier") in (None, "default")
+        zero_usage = isinstance(self.usage, dict) and self.usage.get("prompt_tokens") == self.usage.get("completion_tokens") == 0
+        self.can_price = zero_usage or (route == NEBIUS and standard)
+        self.rejected = (status in (429, 529) and route in (None, NEBIUS) and standard
+                         and not data.get("choices") and self.usage is None)
+
+
 async def request(client, path, body, timeout):
     response = await client.post(path, json=body, timeout=timeout)
     if not response.is_success:
-        error_details = {}
+        data = {}
         with suppress(ValueError):
-            error_details = response.json().get("error") or {}
+            data = response.json()
+        if not isinstance(data, dict):
+            data = {}
+        error_details = data.get("error")
         if not isinstance(error_details, dict):
             error_details = {}
         explanation = str(error_details.get("message", ""))
         known = [key for key in ("reasoning_content", "reasoning_effort", "thinking_token_budget", "max_completion_tokens",
                                 "context length", "rate limit", "seed") if key in explanation.lower()]
-        raise RequestError(f"HTTP {response.status_code}; mentioned parameters: {', '.join(known)}")
+        raise ProviderHTTPError(response.status_code, known, response.headers.get("retry-after", ""), data)
     return response.json()
 
 
 async def provider_turn(client, messages, tools, limits, seed, budget, key, trace, parse):
+    if httpx is None:
+        raise ImportError("live collection requires httpx")
     body = nebius_body(messages, tools, limits.max_tokens, seed)
-    serial = await budget.reserve(key, limits.max_tokens)
-    trace.update(request_dispatched=True, ledger_request=serial)
+    for attempt in range(2):
+        serial = await budget.reserve(key, limits.max_tokens)
+        if attempt:
+            trace["retry_of"] = trace["ledger_request"]
+        trace.update(request_dispatched=True, ledger_request=serial)
+        try:
+            response = await request(client, "/v1/chat/completions", body, limits.request_timeout)
+            break
+        except (ProviderHTTPError, httpx.TransportError, TimeoutError) as exc:
+            status = exc.status if isinstance(exc, ProviderHTTPError) else None
+            if isinstance(exc, ProviderHTTPError) and exc.can_price and exc.usage is not None:
+                try:
+                    await budget.settle(serial, exc.usage, limits.max_tokens)
+                except (ValueError, AttributeError):
+                    await budget.unknown(serial)
+            elif isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)):
+                await budget.release(serial, "not_sent")
+            elif isinstance(exc, ProviderHTTPError) and exc.rejected:
+                await budget.release(serial, f"http_{status}")
+            else:
+                await budget.unknown(serial)
+            if attempt or status not in (None, 429, 500, 502, 503, 504, 529):
+                raise
+            trace["retry_reason"] = f"HTTP {status}" if status else type(exc).__name__
+            await asyncio.sleep(exc.retry_after if isinstance(exc, ProviderHTTPError) else 1)
+        except (Exception, asyncio.CancelledError):
+            await budget.unknown(serial)
+            raise
     try:
-        response = await request(client, "/v1/chat/completions", body, limits.request_timeout)
-    except (Exception, asyncio.CancelledError):
-        await budget.unknown(serial)
-        raise
-    try:
+        if not isinstance(response, dict):
+            raise RequestError("unreadable provider reply")
         if response.get("service_tier") not in (None, "default"):
             raise RequestError("Nebius returned a different tier")
-        cost = await budget.settle(serial, response.get("usage") or {}, limits.max_tokens) / 1e9
         if response.get("model") != NEBIUS:
             raise RequestError("Nebius returned a different model")
+        cost = await budget.settle(serial, response.get("usage") or {}, limits.max_tokens) / 1e9
         gen = parse(response, limits)
         raw = response["choices"][0]
         usage = response.get("usage") or {}
@@ -129,8 +176,9 @@ async def provider_turn(client, messages, tools, limits, seed, budget, key, trac
         if type(usage.get("completion_tokens")) is not int or type(usage.get("prompt_tokens")) is not int:
             raise RequestError("provider response did not report usage")
         trace["reasoning_status"] = reasoning_status(trace["reasoning_present"], gen.tool_calls)
-    except Exception:
-        await budget.stop()
+    except (Exception, asyncio.CancelledError):
+        if serial in budget.held:
+            await budget.unknown(serial)
         raise
     if gen.finish_reason == "abort":
         raise RequestError("provider aborted generation")
@@ -158,6 +206,10 @@ class NebiusBudget:
                 self.new_id = max(self.new_id, serial)
                 if item["event"] == "reserve":
                     self.held[serial] = item["bound_nusd"]
+                elif item["event"] == "release":
+                    if item["reason"] not in {"not_sent", "http_429", "http_529"}:
+                        raise ValueError("invalid request release")
+                    self.held.pop(serial)
                 elif item["event"] == "unknown":
                     self.unknown_nusd += self.held.pop(serial)
                 elif item["event"] == "settle":
@@ -207,10 +259,10 @@ class NebiusBudget:
             self.changed.notify_all()
         return cost
 
-    async def stop(self):
+    async def release(self, serial, reason):
         async with self.changed:
-            write_json(self.path.with_name("provider-invalid.json"), {"serial": self.new_id})
-            self.stopped = True
+            self.append({"event": "release", "serial": serial, "reason": reason})
+            self.held.pop(serial)
             self.changed.notify_all()
 
     async def unknown(self, serial):

@@ -147,10 +147,10 @@ def trial_budget(root):
     used_minutes = sum(math.ceil(job["seconds"] / 60) for job in jobs)
     remaining = 2_000_000_000 - used_minutes * hosts.HF_MINUTE_NUSD
     minutes = min(116, remaining // hosts.HF_MINUTE_NUSD)
-    if minutes < 1:
+    if minutes < 2:
         raise ValueError("the HF trial allowance is exhausted")
     return {"nebius_cap_nusd": NEBIUS_CAP - usage, "compute_cap_nusd": minutes * hosts.HF_MINUTE_NUSD,
-                "timeout_seconds": minutes * 60}
+                "timeout_seconds": (minutes - 1) * 60}
 
 
 def full_budget(measured, count, stage):

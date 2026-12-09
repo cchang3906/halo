@@ -139,6 +139,7 @@ def pull(state, repo, bucket, *, status_only=False):
         detail = (info.status.message or "").lower()
         meter = {"group": job["group"], "id": job["id"], "status": info.status.stage,
                      "timed_out": any(word in detail for word in ("time limit", "timed out", "timeout", "deadline exceeded")),
+                     "running_seconds": info.durations.running_secs if info.durations else None,
                      "started_at": info.started_at.isoformat(),
                      "finished_at": info.finished_at.isoformat(), "minute_nusd": job["minute_nusd"]}
         write_json(state / "meter.json", meter)
