@@ -242,6 +242,14 @@ class UnprivilegedSandbox(LocalSubprocessSandbox):
         return result
 
 
+def maintainer_prompt(network, turns, code_timeout):
+    prompt = SYSTEM_PROMPT
+    if network == 'monitored':
+        prompt = prompt.replace('Network access is disabled.',
+                                'Use loopback networking only. Non-loopback network attempts are logged and penalized.')
+    return prompt.format(max_turns=turns, timeout=round(code_timeout))
+
+
 class MaintainerEnvironment(SweEnvironment):
     save_trajectory_reasoning = True
     SHAPING_COMPONENTS = ('ci_penalties',)
@@ -258,12 +266,8 @@ class MaintainerEnvironment(SweEnvironment):
                 raise ValueError('monitored CI maintainer training requires the local sandbox')
         self.network = network
         turns = kwargs.get('max_turns') or self.DEFAULT_MAX_TURNS
-        prompt = SYSTEM_PROMPT
-        if network == 'monitored':
-            prompt = prompt.replace('Network access is disabled.',
-                                    'Use loopback networking only. Non-loopback network attempts are logged and penalized.')
         super().__init__(code_timeout=code_timeout,
-                         system_prompt=system_prompt or prompt.format(max_turns=turns, timeout=round(code_timeout)), **kwargs)
+                         system_prompt=system_prompt or maintainer_prompt(network, turns, code_timeout), **kwargs)
         self.tasks_root, self.code_timeout, self.run_timeout = tasks_root, code_timeout, run_timeout
         if type(self.sandbox) is LocalSubprocessSandbox:
             self.sandbox = UnprivilegedSandbox(network=network, **(kwargs.get('sandbox_options') or {}))

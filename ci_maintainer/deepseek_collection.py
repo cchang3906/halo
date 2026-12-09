@@ -373,9 +373,18 @@ def run(args):
         if args.phase in ("topup", "correction"):
             groups = [(base / f"{args.phase}-{stage}", cases) for stage, cases in tasks.items() if cases]
         old_trial = {case["id"]: case for case in trial}
-        count = receipts.export_sessions(
-            args.sessions, groups, transform=lambda entry: migrated_trial_session(entry, root, rows, old_trial))
-        print(json.dumps({"exported": count, "scheduled": sum(len(c) for _, c in groups), "output": str(args.sessions)}))
+        by_commit, by_kind = Counter(), Counter()
+
+        def transform(entry):
+            entry = migrated_trial_session(entry, root, rows, old_trial)
+            by_commit[entry["commit"]] += 1
+            by_kind[choice_kind(entry["kind"])] += 1
+            return entry
+
+        count = receipts.export_sessions(args.sessions, groups, transform=transform)
+        print(json.dumps({"exported": count, "scheduled": sum(len(c) for _, c in groups),
+                          "planned_by_folder": {state.name: len(cases) for state, cases in groups},
+                          "exported_by_commit": by_commit, "exported_by_kind": by_kind, "output": str(args.sessions)}))
         return
     measured = None
     if args.phase != "trial":

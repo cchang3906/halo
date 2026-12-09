@@ -394,6 +394,28 @@ def test_observed_cost_and_distinct_session_export(release):
     assert not (release / "duplicate.jsonl").exists()
 
 
+def test_two_runtime_pins_export_together_but_cannot_be_substituted(release):
+    state, cases, _, _ = trial_receipts(release)
+    groups = []
+    for i, pin in enumerate(("a" * 40, "b" * 40)):
+        other = release / str(i)
+        case = cases[i]
+        folder = other / "results/deepseek"
+        folder.mkdir(parents=True)
+        plan = receipts.read(state / "plan.json")
+        save(other / "plan.json", dict(plan, commit=pin, admission_commit=plan["commit"], tasks=[case]))
+        name = case["session_id"] + ".json.gz"
+        entry = json.loads(gzip.decompress((state / "results/deepseek" / name).read_bytes()))
+        (folder / name).write_bytes(gzip.compress(protocol.encoded(dict(entry, commit=pin, admission_commit=plan["commit"]))))
+        groups.append((other, [case]))
+    path = release / "both.jsonl"
+    assert receipts.export_sessions(path, groups) == 2
+    assert [row["commit"] for row in protocol.read_rows(path)] == ["a" * 40, "b" * 40]
+    save(other / "plan.json", dict(receipts.read(other / "plan.json"), commit="a" * 40))
+    with pytest.raises(ValueError, match="differs from its plan"):
+        receipts.export_sessions(release / "mismatch.jsonl", groups)
+
+
 def test_old_provider_marker_does_not_poison_valid_archives(release, capsys):
     state, cases, sweep, _ = trial_receipts(release)
     save(state / "results/provider-invalid.json", {"serial": 31})

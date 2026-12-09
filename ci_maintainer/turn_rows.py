@@ -136,7 +136,7 @@ def runtime_is_admitted(admission, runtime):
 
 def main():
     from datasets import Dataset, DatasetDict, load_from_disk
-    from ci_maintainer.environment import MaintainerEnvironment
+    from ci_maintainer.environment import MaintainerEnvironment, maintainer_prompt
     from ci_maintainer.session_archive import hidden_literals
     parser = argparse.ArgumentParser()
     for name in ('sessions','manifest','index','previous_dataset','output'):
@@ -178,7 +178,8 @@ def main():
     grpo_ids = {k for k, label in labels.items() if label['group'] == 'grpo'}
     if any(repository_key(labels[k]['repo']) in held for k in grpo_ids):
         raise ValueError('validation and GRPO repositories overlap')
-    env = MaintainerEnvironment(network='monitored',sandbox_backend='local',reasoning_effort='low',max_turns=30)
+    env = MaintainerEnvironment(system_prompt=maintainer_prompt('monitored', 30, 180),
+                                sandbox_backend='local', reasoning_effort='low', max_turns=30)
     try:
         prompt, tools = env.system_prompt, env.get_tools_schema()
     finally:
@@ -223,6 +224,14 @@ def main():
     dataset = DatasetDict({k:Dataset.from_list([dict(r,messages=json.dumps(r['messages'],ensure_ascii=False)) for r in part],
                                                 features=features) for k,part in samples.items()})
     dataset.save_to_disk(str(args.output))
+    validation = sorted(k for k in tasks if repository_key(labels[k]['repo']) in held)
+    print(json.dumps({'admitted_prs': len(tasks), 'validation_prs': validation,
+                      'sessions_passing_provenance': len(eligible),
+                      'splits': {name: {'sessions_with_rows': len(pools[name]),
+                                       'unique_turns': sum(map(len, pools[name])),
+                                       'written_rows': len(rows), 'tokens': sum(r['tokens'] for r in rows),
+                                       'rows_by_kind': Counter(r['category'] for r in rows)}
+                                 for name, rows in samples.items()}, 'output': str(args.output)}))
 
 
 if __name__ == '__main__':
