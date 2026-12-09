@@ -11,6 +11,7 @@ from pathlib import Path
 from ci_maintainer.choice_split import CATEGORIES, SEALED_CHECK_SPEED, choice_kind, repository_key
 from ci_maintainer.collection import hosts, receipts
 from ci_maintainer.collection.practice import practice_groups
+from ci_maintainer.collection.topup import LIMIT, decisions, grade_result
 from ci_maintainer.collection.protocol import (
     NEBIUS,
     NEBIUS_CAP,
@@ -280,42 +281,106 @@ def migrated_trial_session(entry, root, rows, trial):
     return entry
 
 
+def topup_tasks(root, tasks, rows, trial, packets, repaired, *, launch=False, trial_only=False):
+    base = root / "deepseek-collection"
+    frozen = base / "topup-wave.json"
+    if frozen.exists() and not trial_only:
+        wave = read(frozen)
+    else:
+        attempts = {}
+        old_trial = {case["id"]: case for case in trial}
+        stages = [("trial-sft", trial)]
+        if not trial_only:
+            stages += [(f"full-{stage}", cases) for stage, cases in tasks.items()]
+        incomplete = []
+        for folder, cases in stages:
+            state = base / folder
+            expected = {c["session_id"]: c for c in cases if choice_kind(c["kind"]) == "covered"}
+            if not (state / "plan.json").exists():
+                incomplete.append(folder)
+                continue
+            for entry in receipts.archives(state, cases):
+                case = expected.pop(entry["session_id"], None)
+                if case is None:
+                    continue
+                if folder == "trial-sft":
+                    entry = migrated_trial_session(entry, root, rows, old_trial)
+                attempts.setdefault(case["id"], {})[case["attempt"]] = grade_result(entry)
+            if expected and not ((state / "results/completed.json").exists() or (state / "meter.json").exists()):
+                incomplete.append(folder)
+        selected, report = decisions(tasks, attempts)
+        wave = {"selected": selected, "report": report}
+        if launch:
+            if incomplete:
+                raise ValueError(f"pull the remaining round-one results before freezing the wave: {incomplete}")
+            with frozen.open("xb") as stream:
+                stream.write(encoded(wave))
+    planned = {}
+    for stage, cases in tasks.items():
+        selected = wave["selected"].get(stage, {})
+        allowed = {case["id"] for case in cases if case["kind"] == "covered"}
+        if not set(selected) <= allowed or any(n not in (2, 3) for n in selected.values()):
+            raise ValueError("invalid covered top-up selection")
+        planned[stage] = [session(key, "covered", attempt, packets[key]) for key, n in selected.items()
+                          for attempt in range(2, 2 + n)]
+        for case in planned[stage]:
+            if case["id"] in repaired:
+                case["original_archive_sha256"] = case["archive_sha256"]
+                case["archive_sha256"] = hashlib.sha256(repaired[case["id"]]).hexdigest()
+    if sum(map(len, planned.values())) != wave["report"]["scheduled_sessions"] or wave["report"]["scheduled_sessions"] > LIMIT:
+        raise ValueError("top-up wave exceeds its frozen count")
+    return planned, wave["report"]
+
+
 def run(args):
     root = args.root.resolve()
     base = root / "deepseek-collection"
     state = base / f"{args.phase}-{args.stage}"
     if args.phase == "trial" and args.stage != "sft":
         raise ValueError("the trial uses only the HF training list")
+    if args.trial_only and (args.phase != "topup" or any((args.launch, args.stage_inputs, args.sessions, args.status, args.pull))):
+        raise ValueError("--trial-only is a local top-up preview")
     repaired = None
-    if args.phase == "full" and not (args.pull or args.status):
+    if args.phase in ("full", "topup") and not (args.pull or args.status):
         from ci_maintainer.collection.baseline import repaired_archives
 
         repaired = repaired_archives(root / "release/packets/tasks")
-    tasks, rows, sweeps, trial = schedule(root, args.phase, repaired=repaired)
-    verify_release(root, args.repo, sweeps, tasks, trial, args.phase)
+    round_one = "trial" if args.phase == "trial" else "full"
+    tasks, rows, sweeps, trial = schedule(root, round_one, repaired=repaired)
+    verify_release(root, args.repo, sweeps, tasks, trial, round_one)
     if args.pull or args.status:
         hosts.pull(state, args.repo, args.bucket, status_only=args.status)
         return
+    wave_report = None
+    if args.phase == "topup":
+        tasks, wave_report = topup_tasks(root, tasks, rows, trial, read(root / "release/packets/index.json"),
+                                         repaired or {}, launch=args.launch or args.stage_inputs, trial_only=args.trial_only)
     if args.sessions:
         groups = [(args.trial or base / "trial-sft", trial)]
         if args.phase == "full":
             groups.extend((base / f"full-{stage}", cases) for stage, cases in tasks.items())
+        if args.phase == "topup":
+            groups = [(base / f"topup-{stage}", cases) for stage, cases in tasks.items() if cases]
         old_trial = {case["id"]: case for case in trial}
         count = receipts.export_sessions(
             args.sessions, groups, transform=lambda entry: migrated_trial_session(entry, root, rows, old_trial))
         print(json.dumps({"exported": count, "scheduled": sum(len(c) for _, c in groups), "output": str(args.sessions)}))
         return
     measured = None
-    if args.phase == "full":
+    if args.phase != "trial":
         measured = receipts.measured_trial(args.trial or base / "trial-sft", trial, sweeps["sft"],
                                            required=args.launch or args.stage_inputs or args.trial is not None)
     prepared = {}
     for stage, cases in tasks.items():
+        if not cases:
+            continue
         budget = (trial_budget(root) if args.phase == "trial" else
                   full_budget(measured, len(cases), stage) if measured is not None else None)
         plan, files = worker_plan(root, args.repo, stage, args.phase, cases, rows, sweeps[stage], budget, repaired=repaired)
         prepared[stage] = (plan, files)
     if args.launch or args.stage_inputs:
+        if args.stage not in prepared:
+            raise ValueError("no sessions for the selected stage")
         plan, files = prepared[args.stage]
         if plan["nebius_cap_nusd"] < request_bound(8192):
             raise ValueError("the proposed cap cannot cover one provider request reservation")
@@ -329,6 +394,8 @@ def run(args):
                   "scheduled_sessions": sum(map(len, tasks.values())),
                   "total_sessions": sum(len(x) for x in tasks.values()) + (len(trial) if args.phase == "full" else 0),
                   "measured_trial": measured, "hosts": {}}
+    if wave_report is not None:
+        result["topup"] = wave_report
     for stage, (plan, _) in prepared.items():
         result["hosts"][stage if stage == "reassigned" else HOSTS[stage]] = {"scheduled": len(plan["tasks"]), "grader": plan["commit"],
             "admission_commit": plan["admission_commit"],
@@ -343,10 +410,11 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("phase", choices=("trial", "full"))
+    parser.add_argument("phase", choices=("trial", "full", "topup"))
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--repo", type=Path, default=REPO)
     parser.add_argument("--trial", type=Path)
+    parser.add_argument("--trial-only", action="store_true")
     parser.add_argument("--stage", choices=tuple(HOSTS), default="sft")
     parser.add_argument("--bucket", default="cchang3906/ci-maintainer-check")
     action = parser.add_mutually_exclusive_group()

@@ -533,6 +533,48 @@ def test_modal_submission_uses_prior_hf_secret_and_single_worker(tmp_path, monke
     worker.spawn.assert_called_once_with("full-check", hosts.COMMAND)
 
 
+
+def test_topup_requires_two_real_grades_and_keeps_whole_attempt_blocks():
+    from ci_maintainer.collection.topup import decisions
+
+    cases = [{"id": str(i), "kind": "covered", "attempt": 1} for i in range(32)]
+    attempts = {str(i): {0: (False, True), 1: (False, False)} for i in range(32)}
+    attempts["0"] = {0: (True, True), 1: (True, True)}
+    attempts["1"] = {0: (True, True), 1: (False, False)}
+    attempts["2"] = {0: (False, False), 1: (False, False)}
+    attempts["3"] = {0: (True, True)}
+    selection, report = decisions({"sft": cases[:5]}, attempts)
+    assert selection == {"sft": {"1": 2, "4": 3}}
+    assert report["first_only"] == {"credited": 1}
+    assert report["prs_by_reason"] == dict(two_credits=1, one_credit=1, edited_twice=1,
+                                           awaiting_pair=1, no_credit_left_alone=1)
+    capped, report = decisions({"sft": cases}, attempts)
+    assert report["requested_sessions"] > 78 >= report["scheduled_sessions"] >= 76
+    assert all(n in {2, 3} for n in capped["sft"].values())
+    assert decisions({"sft": list(reversed(cases))}, attempts)[0] == capped
+
+
+def test_topup_reuses_trial_as_first_grade_and_keeps_new_seeds(release, monkeypatch):
+    tasks, rows, _, trial = collection.schedule(release, "full")
+    packets = receipts.read(release / "release/packets/index.json")
+    key = "sft-12"
+    for folder in ("trial-sft", "full-sft"):
+        save(release / "deepseek-collection" / folder / "plan.json", {})
+    def archives(state, cases):
+        for case in cases:
+            if case["id"] == key:
+                yield dict(case, grade={"verdict": "no change"})
+    monkeypatch.setattr(receipts, "archives", archives)
+    monkeypatch.setattr(collection, "migrated_trial_session", lambda e, *_: e)
+    preview, report = collection.topup_tasks(release, tasks, rows, trial, packets, {}, trial_only=True)
+    assert not any(preview.values()) and report["first_only"] == {"left_alone": 1}
+    wave, _ = collection.topup_tasks(release, tasks, rows, trial, packets, {})
+    assert [c["attempt"] for c in wave["sft"]] == [2, 3, 4]
+    assert len({c["seed"] for c in wave["sft"] + [c for c in trial + tasks["sft"] if c["id"] == key]}) == 5
+    with pytest.raises(ValueError, match="pull the remaining"):
+        collection.topup_tasks(release, tasks, rows, trial, packets, {}, launch=True)
+
+
 def test_versioned_release_rejects_replaced_frozen_list(release):
     tasks, _, sweeps, trial = collection.schedule(release, "full")
     collection.verify_release(release, release, sweeps, tasks, trial, "full")

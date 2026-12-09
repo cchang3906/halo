@@ -27,6 +27,12 @@ def test_session_caps_apply_before_expanding_turns():
         assert [r['seed'] for r in chosen] == [1,5][:expected]
 
 
+def test_covered_selection_uses_attempt_order_after_credit():
+    sessions = [dict(sample(seed, 'covered'), attempt=i) for i, seed in enumerate([83, 57, 4, 1])]
+    sessions[0]['grade']['train_reward'] = 0
+    assert [s['seed'] for s in turn_rows.select_sessions(reversed(sessions), {'p': 'covered'})] == [57, 4]
+
+
 def test_refused_edit_is_history_for_the_next_target():
     from ci_maintainer.turn_rows import session_turns
     session = sample(1)

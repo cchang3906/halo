@@ -67,7 +67,7 @@ def archives(state, cases, *, include_unscored=False):
                 sys.stderr.write(f"Excluded: {reason}\n")
                 continue
         if entry["scored"] or include_unscored:
-            yield entry
+            yield dict(entry, attempt=case["attempt"])
 
 
 def export_sessions(output, groups, *, transform=None):

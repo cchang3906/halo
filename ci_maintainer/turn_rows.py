@@ -91,8 +91,11 @@ def select_sessions(sessions, categories):
     result = []
     for (task, _), group in sorted(groups.items()):
         kind = choice_kind(categories[task])
-        group.sort(key=lambda s: (-s['grade']['train_reward'], -(s['grade'].get('speed', 0) > 0 and timing_before_edit(s)),
-                                  s.get('stats',{}).get('completion_tokens',float('inf')), s['seed']))
+        if kind == 'covered':
+            group.sort(key=lambda s: (s.get('attempt', 0), s['seed']))
+        else:
+            group.sort(key=lambda s: (-s['grade']['train_reward'], -(s['grade'].get('speed', 0) > 0 and timing_before_edit(s)),
+                                      s.get('stats',{}).get('completion_tokens',float('inf')), s['seed']))
         result.extend(group[:1 if kind=='needs_test' else 2])
     return result
 
