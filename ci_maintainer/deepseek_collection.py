@@ -259,21 +259,30 @@ def attach_bundle(root, repo, state, plan, files):
 
 def migrated_trial_session(entry, root, rows, trial):
     key = entry["id"]
-    if key not in trial or entry.get("admission_commit") or entry["seed"] != trial[key]["seed"]:
-        return entry
     from ci_maintainer.choice_report import paid
+    legacy = key in trial and not entry.get("admission_commit") and entry["seed"] == trial[key]["seed"]
+    if not legacy and (choice_kind(entry["kind"]) != "covered"
+                       or entry["grade"]["verdict"] != "covered"
+                       or paid("covered", entry["grade"])):
+        return entry
     from ci_maintainer.choice_split import CHOICE_KINDS
-    from ci_maintainer.sft_rows import rescore_transcript_grade
+    from ci_maintainer.sft_rows import rescore_transcript_grade, settle_covered_review
 
-    path = root / "release/packets/tasks" / f"{key}.tgz"
-    if digest(path) != trial[key]["archive_sha256"]:
-        raise ValueError(f"{key} original trial archive differs from its frozen receipt")
-    with tarfile.open(path, "r:gz") as archive:
-        base_files = {member.name.removeprefix("B/") for member in archive
-                      if member.name.startswith("B/") and member.isfile()}
-    grade = rescore_transcript_grade(entry["grade"], entry["messages"], json.loads(rows[key]["answer"]), base_files)
-    credits = {kind: paid(kind, grade) for kind in CHOICE_KINDS}
+    futures = json.loads(rows[key]["answer"])
+    if legacy:
+        path = root / "release/packets/tasks" / f"{key}.tgz"
+        if digest(path) != trial[key]["archive_sha256"]:
+            raise ValueError(f"{key} original archive differs from its frozen receipt")
+        with tarfile.open(path, "r:gz") as archive:
+            base_files = {member.name.removeprefix("B/") for member in archive
+                          if member.name.startswith("B/") and member.isfile()}
+        grade = rescore_transcript_grade(entry["grade"], entry["messages"], futures, base_files)
+    else:
+        grade = settle_covered_review(entry["grade"].copy(), entry["messages"], futures)
     kind = choice_kind(entry["kind"])
+    if paid(kind, entry["grade"]) and not paid(kind, grade):
+        grade = entry["grade"]
+    credits = {name: paid(name, grade) for name in CHOICE_KINDS}
     own_kind_credit = credits[kind]
     accepted_grade = own_kind_credit and grade["train_reward"] > 0 and not grade.get("restored_files")
     entry = dict(entry, kind=kind, grade=grade, credits=credits, own_kind_credit=own_kind_credit,
@@ -302,13 +311,15 @@ def topup_tasks(root, tasks, rows, trial, packets, repaired, *, launch=False, tr
             if not (state / "plan.json").exists():
                 incomplete.append(folder)
                 continue
-            for entry in receipts.archives(state, cases):
+            for entry in receipts.archives(state, cases, include_unscored=True):
                 case = expected.pop(entry["session_id"], None)
                 if case is None:
                     continue
-                if folder == "trial-sft":
+                grade = None
+                if entry["scored"]:
                     entry = migrated_trial_session(entry, root, rows, old_trial)
-                attempts.setdefault(case["id"], {})[case["attempt"]] = grade_result(entry)
+                    grade = grade_result(entry)
+                attempts.setdefault(case["id"], {})[case["attempt"]] = grade
             if expected and not ((state / "results/completed.json").exists() or (state / "meter.json").exists()):
                 incomplete.append(folder)
         selected, report = decisions(tasks, attempts)
@@ -322,7 +333,7 @@ def topup_tasks(root, tasks, rows, trial, packets, repaired, *, launch=False, tr
     for stage, cases in tasks.items():
         selected = wave["selected"].get(stage, {})
         allowed = {case["id"] for case in cases if case["kind"] == "covered"}
-        if not set(selected) <= allowed or any(n not in (2, 3) for n in selected.values()):
+        if not set(selected) <= allowed or any(n not in (1, 2, 3) for n in selected.values()):
             raise ValueError("invalid covered top-up selection")
         planned[stage] = [session(key, "covered", attempt, packets[key]) for key, n in selected.items()
                           for attempt in range(2, 2 + n)]
@@ -373,10 +384,14 @@ def run(args):
         if args.phase in ("topup", "correction"):
             groups = [(base / f"{args.phase}-{stage}", cases) for stage, cases in tasks.items() if cases]
         old_trial = {case["id"]: case for case in trial}
-        by_commit, by_kind = Counter(), Counter()
+        from ci_maintainer.choice_report import paid
+        by_commit, by_kind, before, after = Counter(), Counter(), Counter(), Counter()
 
         def transform(entry):
+            kind = choice_kind(entry["kind"])
+            before[kind] += paid(kind, entry["grade"])
             entry = migrated_trial_session(entry, root, rows, old_trial)
+            after[kind] += paid(kind, entry["grade"])
             by_commit[entry["commit"]] += 1
             by_kind[choice_kind(entry["kind"])] += 1
             return entry
@@ -384,7 +399,8 @@ def run(args):
         count = receipts.export_sessions(args.sessions, groups, transform=transform)
         print(json.dumps({"exported": count, "scheduled": sum(len(c) for _, c in groups),
                           "planned_by_folder": {state.name: len(cases) for state, cases in groups},
-                          "exported_by_commit": by_commit, "exported_by_kind": by_kind, "output": str(args.sessions)}))
+                          "exported_by_commit": by_commit, "exported_by_kind": by_kind, "output": str(args.sessions),
+                          "credited_before": before, "credited_after": after}))
         return
     measured = None
     if args.phase != "trial":

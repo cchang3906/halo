@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import sys
 from pathlib import Path
 
 from ci_maintainer.collection.protocol import encoded, write_json
@@ -49,6 +50,8 @@ def stage_hf(state, bucket, plan, files, secrets, *, submit):
 
 
 def launch_modal(state, plan, files, secrets):
+    if sys.version_info[:2] != (3, 12):
+        raise ValueError("Modal collection requires local Python 3.12 to match the image")
     import modal
 
     group = plan["group"]

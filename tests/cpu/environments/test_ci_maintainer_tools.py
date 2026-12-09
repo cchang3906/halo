@@ -92,7 +92,9 @@ def test_paged_shell_output_preserves_tail_and_audits_pytest_itself(episode):
     pytest_bin.write_text("#!/bin/sh\nprintf 'begin\\n'; yes example | head -4000; printf '1 passed, 1 failed\\n'; exit 1\n")
     pytest_bin.chmod(0o755)
     (task / "activate").write_text('export PATH="$TASK/env/bin:$PATH"')
-    for command in ("pytest", "pytest 2>&1 | tail -1", "pytest | head -1"):
+    for command in ("pytest", "pytest 2>&1 | tail -1", "pytest | head -1",
+                    "cd missing 2>/dev/null; pytest | tail -1",
+                    'cd "$(git rev-parse --show-toplevel 2>/dev/null || echo .)"; pytest | tail -1'):
         reply, = step(("run_bash_command", {"command": command}))
         assert reply.startswith("Error:") and "1 passed, 1 failed" in reply and "[pytest exit=1 " in reply
         if command == "pytest":

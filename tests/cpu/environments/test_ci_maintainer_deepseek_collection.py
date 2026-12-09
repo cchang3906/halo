@@ -187,6 +187,25 @@ def test_legacy_trial_migration_uses_the_original_base_without_rewriting_receipt
     assert collection.migrated_trial_session(current, tmp_path, rows, trial) is current
 
 
+def test_pulled_round_one_review_can_gain_credit_and_existing_credit_is_preserved(tmp_path):
+    key = "example"
+    calls = [("read_file", {"path": "src/public.py"}, "def public(): pass"),
+             ("run_bash_command", {"command": "cd /root/workspace 2>/dev/null; python -m pytest tests/test_api.py -q 2>&1 | tail -20"},
+              "1 passed in 0.1s")]
+    messages = []
+    for i, (name, args, reply) in enumerate(calls):
+        messages.extend([dict(role="assistant", tool_calls=[dict(id=str(i), function=dict(name=name, arguments=json.dumps(args)))]),
+                         dict(role="tool", tool_call_id=str(i), content=reply)])
+    messages.append(dict(role="assistant", content="test_public covers this change."))
+    row = dict(id=key, kind="covered", messages=messages, grade=dict(verdict="covered", train_reward=0),
+               E1_sft_training_admitted=True, E2_frozen_harness=True, E4_closed_naturally=True, E5_no_flagged_network=True)
+    futures = [dict(reproduces=True, caught_by_suite=True, suite_catches=["tests.test_api::test_public"], files={"src/public.py": ""})]
+    updated = collection.migrated_trial_session(row, tmp_path, {key: {"answer": json.dumps(futures)}}, {})
+    assert updated["own_kind_credit"] and updated["grade"]["train_reward"] == 1
+    assert row["grade"]["train_reward"] == 0
+    assert collection.migrated_trial_session(dict(updated, messages=[]), tmp_path, {}, {})["own_kind_credit"]
+
+
 def test_dry_cli_has_no_provider_dependencies(release, monkeypatch, capsys):
     for name in ("modal", "huggingface_hub", "dotenv"):
         monkeypatch.setitem(sys.modules, name, None)
@@ -556,6 +575,26 @@ def test_modal_submission_uses_prior_hf_secret_and_single_worker(tmp_path, monke
 
 
 
+def test_wrong_modal_python_fails_before_remote_access_or_claim(tmp_path, monkeypatch):
+    modal = MagicMock()
+    monkeypatch.setitem(sys.modules, "modal", modal)
+    monkeypatch.setattr(sys, "version_info", (3, 11))
+    with pytest.raises(ValueError, match="local Python 3.12"):
+        hosts.launch_modal(tmp_path, {}, {}, {})
+    assert not (tmp_path / "submission.json").exists()
+    assert not modal.mock_calls
+
+
+def test_topup_handles_terminal_unscored_attempts():
+    from ci_maintainer.collection.topup import decisions
+    cases = [{"id": k, "kind": "covered", "attempt": 1} for k in ("a", "b", "c", "d", "e")]
+    attempts = {"a": {0: None, 1: (True, True)}, "b": {0: (False, True), 1: None},
+                "c": {0: None, 1: (False, False)}, "d": {0: None, 1: None}, "e": {0: None}}
+    selected, report = decisions({"sft": cases}, attempts)
+    assert selected["sft"] == {"a": 2, "b": 3, "c": 1, "d": 2}
+    assert report["prs_by_reason"]["awaiting_pair"] == 1 and report["first_only"] == {"unscored": 1}
+
+
 def test_topup_requires_two_real_grades_and_keeps_whole_attempt_blocks():
     from ci_maintainer.collection.topup import decisions
 
@@ -582,10 +621,11 @@ def test_topup_reuses_trial_as_first_grade_and_keeps_new_seeds(release, monkeypa
     key = "sft-12"
     for folder in ("trial-sft", "full-sft"):
         save(release / "deepseek-collection" / folder / "plan.json", {})
-    def archives(state, cases):
+    def archives(state, cases, *, include_unscored):
+        assert include_unscored
         for case in cases:
             if case["id"] == key:
-                yield dict(case, grade={"verdict": "no change"})
+                yield dict(case, scored=True, grade={"verdict": "no change"})
     monkeypatch.setattr(receipts, "archives", archives)
     monkeypatch.setattr(collection, "migrated_trial_session", lambda e, *_: e)
     preview, report = collection.topup_tasks(release, tasks, rows, trial, packets, {}, trial_only=True)

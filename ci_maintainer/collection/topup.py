@@ -20,15 +20,19 @@ def decisions(tasks, attempts):
             if set(grades) != {0, 1}:
                 reasons["awaiting_pair"] += 1
                 if 0 in grades:
-                    first["credited" if grades[0][0] else "left_alone" if grades[0][1] else "edited"] += 1
+                    g = grades[0]
+                    first["unscored" if g is None else "credited" if g[0] else "left_alone" if g[1] else "edited"] += 1
                 continue
-            credits = sum(g[0] for g in grades.values())
+            scored = [g for g in grades.values() if g is not None]
+            credits = sum(g[0] for g in scored)
             if credits == 2:
                 reason, extra = "two_credits", 0
             elif credits == 1:
                 reason, extra = "one_credit", 2
-            elif any(g[1] for g in grades.values()):
+            elif any(g[1] for g in scored):
                 reason, extra = "no_credit_left_alone", 3
+            elif len(scored) < 2:
+                reason, extra = "replace_unscored", 2 - len(scored)
             else:
                 reason, extra = "edited_twice", 0
             reasons[reason] += 1

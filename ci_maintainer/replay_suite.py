@@ -51,16 +51,23 @@ class PytestRun(NamedTuple):
     display: list
     targets: list
     selected: bool
+    quiet_cd: bool = False
+    continue_on_cd_failure: bool = False
+    git_root: bool = False
 
     def shell(self):
         display = shlex.join(self.display) if self.display else 'cat'
         summary = 'tail -n 1 "$TMPDIR/pytest-output"; ' if self.display[:1] == ['head'] else ''
+        target = '"$(git rev-parse --show-toplevel 2>/dev/null || echo .)"' if self.git_root else shlex.quote(self.directory)
+        redirect = ' 2>/dev/null' if self.quiet_cd else ''
+        on_error = 'cd_failed=1' if self.continue_on_cd_failure else 'exit 1'
         return (
-            'root=$(pwd -P); '
-            f'cd -- {shlex.quote(self.directory)} && here=$(pwd -P) || exit 1; '
+            'root=$(pwd -P); cd_failed=0; '
+            f'cd -- {target}{redirect} || {on_error}; here=$(pwd -P) || exit 1; '
             'case "$here/" in "$root/"*) ;; *) echo "Error: pytest directory is outside the task checkout" >&2; exit 1;; esac; '
             f'env {shlex.join(self.argv)} >"$TMPDIR/pytest-output" 2>&1; status=$?; '
             f'{display} "$TMPDIR/pytest-output"; {summary}'
+            'if [ "$cd_failed" = 1 ]; then printf "\\n[pytest cd stayed at root]\\n"; fi; '
             'printf "\\n[pytest exit=%s root=%s cwd=%s]\\n" "$status" "$root" "${here#"$root"}"; exit "$status"'
         )
 
@@ -71,9 +78,10 @@ def pytest_command(command):
     command = command.strip()
     if '\n' in command or '\r' in command:
         return None
-    cd = re.match(r'''cd\s+("[^"]*"|'[^']*'|[\w./-]+|\$\(pwd\)|\$PWD)\s*(?:&&|;)\s*''', command)
+    cd = re.match(r'''cd\s+("[^"]*"|'[^']*'|[\w./-]+|\$\(pwd\)|\$PWD)\s*(2>\s*/dev/null\s*)?(&&|;)\s*''', command)
     directory = shlex.split(cd[1])[0] if cd else '.'
-    if directory in ('$PWD', '$(pwd)'):
+    git_root = bool(cd and cd[1] == '"$(git rev-parse --show-toplevel 2>/dev/null || echo .)"')
+    if git_root or directory in ('$PWD', '$(pwd)'):
         directory = '.'
     if not re.fullmatch(r'[\w./ -]+', directory) or '..' in PurePosixPath(directory).parts:
         return None
@@ -111,7 +119,7 @@ def pytest_command(command):
                 or not re.fullmatch(r'[\w./:\[\],-]+', arg)):
             return None
         targets.append(arg)
-    return PytestRun(directory, argv, display, targets, selected)
+    return PytestRun(directory, argv, display, targets, selected, bool(cd and cd[2]), bool(cd and cd[3] == ';'), git_root)
 
 
 def plain_pytest(command):

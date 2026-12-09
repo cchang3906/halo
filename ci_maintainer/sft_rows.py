@@ -121,9 +121,14 @@ def pytest_witness(command, content, key, workspace=None):
     receipt = re.search(r'(?m)^\[pytest exit=(\d+) root=(/[^]\n]+) cwd=([^]\n]*)\]\s*(?:\[Turns remaining: \d+\])?\s*\Z', content)
     directory = PurePosixPath(run.directory)
     if receipt:
-        if int(receipt[1]) != 0 or (directory.is_absolute() and not directory.is_relative_to(receipt[2])):
+        stayed = (run.continue_on_cd_failure and not receipt[3]
+                  and content[:receipt.start()].rstrip().endswith('[pytest cd stayed at root]'))
+        if int(receipt[1]) != 0 or (directory.is_absolute() and not directory.is_relative_to(receipt[2]) and not stayed):
             return False
         directory = PurePosixPath(receipt[3].lstrip('/'))
+    elif (run.quiet_cd and run.continue_on_cd_failure and directory.is_relative_to('/root')
+          and not (workspace and directory.is_relative_to(workspace))):
+        directory = PurePosixPath('.')
     elif directory.is_absolute():
         if not workspace or not directory.is_relative_to(workspace):
             return False
