@@ -200,9 +200,10 @@ class BudgetStop(RuntimeError):
 
 
 class NebiusBudget:
-    def __init__(self, path, cap=NEBIUS_CAP):
+    def __init__(self, path, cap=NEBIUS_CAP, *, dispatch_cutoff=None):
         self.path = path
         self.cap = cap
+        self.dispatch_cutoff = dispatch_cutoff
         self.settled = 0
         self.unknown_nusd = 0
         self.held = {}
@@ -238,6 +239,10 @@ class NebiusBudget:
     def committed(self):
         return self.settled + self.unknown_nusd + sum(self.held.values())
 
+    @property
+    def at_dispatch_cutoff(self):
+        return self.dispatch_cutoff is not None and self.settled + self.unknown_nusd >= self.dispatch_cutoff
+
     def append(self, item):
         with self.path.open("ab", buffering=0) as stream:
             stream.write(encoded(item))
@@ -246,12 +251,16 @@ class NebiusBudget:
     async def reserve(self, key, max_tokens):
         bound = request_bound(max_tokens)
         async with self.changed:
-            while not self.stopped and self.committed + bound > self.cap:
+            while True:
+                if self.stopped:
+                    raise BudgetStop("Nebius dispatch stopped after an unresolved or invalid request")
+                if self.at_dispatch_cutoff:
+                    raise BudgetStop("Nebius dispatch cutoff reached")
+                if self.committed + bound <= self.cap:
+                    break
                 if self.settled + self.unknown_nusd + bound > self.cap:
                     raise BudgetStop("Nebius budget cannot cover the next request")
                 await self.changed.wait()
-            if self.stopped:
-                raise BudgetStop("Nebius dispatch stopped after an unresolved or invalid request")
             self.new_id += 1
             self.append({"event": "reserve", "serial": self.new_id, "request": key, "max_completion_tokens": max_tokens,
                              "bound_nusd": bound})
@@ -284,6 +293,8 @@ class NebiusBudget:
     def stats(self):
         return {
             "cap_usd": self.cap / 1e9,
+            **({"dispatch_cutoff_usd": self.dispatch_cutoff / 1e9, "dispatch_cutoff_reached": self.at_dispatch_cutoff}
+               if self.dispatch_cutoff is not None else {}),
             "accounted_usd": self.settled / 1e9,
             "unknown_max_usd": self.unknown_nusd / 1e9,
             "in_flight_or_unresolved_usd": sum(self.held.values()) / 1e9,

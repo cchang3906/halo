@@ -435,21 +435,51 @@ def trial_receipts(root, retries=0, rejections=1):
 
 
 @pytest.mark.parametrize(("stage", "sessions"), [("sft", 25), ("check", 11), ("reassigned", 16)])
-def test_topup_can_dispatch_at_projected_spend_and_keeps_its_host_limit(tmp_path, stage, sessions):
+def test_topup_can_keep_four_requests_in_flight_until_its_dispatch_cutoff(tmp_path, stage, sessions):
     measured = dict(sessions=30, nebius_nusd=3_156_163_360, hf_compute_nusd=766_682_000)
     original = collection.full_budget(measured, sessions, stage)
     capped = collection.full_budget(measured, sessions, stage, topup=True)
     bound = protocol.request_bound(8192)
-    assert capped == dict(original, nebius_cap_nusd=original["nebius_cap_nusd"] + bound)
-    budget = protocol.NebiusBudget(tmp_path / "ledger.jsonl", capped["nebius_cap_nusd"])
-    budget.settled = (measured["nebius_nusd"] * sessions + 29) // 30
-    assert budget.settled + bound > original["nebius_cap_nusd"]
+    cutoff = original["nebius_cap_nusd"]
+    assert capped == dict(original, nebius_cap_nusd=cutoff + 4 * bound, nebius_dispatch_cutoff_nusd=cutoff)
+    assert collection.full_budget(measured, 1, stage, topup=True)["nebius_cap_nusd"] == collection.full_budget(measured, 1, stage)["nebius_cap_nusd"] + bound
+    budget = protocol.NebiusBudget(tmp_path / "ledger.jsonl", capped["nebius_cap_nusd"], dispatch_cutoff=cutoff)
+    budget.settled = cutoff - 1
+    async def check():
+        serials = await asyncio.wait_for(asyncio.gather(*(budget.reserve(f"slot/{i}", 8192) for i in range(4))), 1)
+        assert budget.committed == budget.cap - 1
+        waiter = asyncio.create_task(budget.reserve("queued", 8192))
+        await asyncio.sleep(0)
+        assert not waiter.done()
+        await budget.settle(serials[0], {"prompt_tokens": 1, "completion_tokens": 0}, 8192)
+        with pytest.raises(protocol.BudgetStop, match="dispatch cutoff"):
+            await asyncio.wait_for(waiter, 1)
+        await budget.release(serials[1], "http_529")
+        with pytest.raises(protocol.BudgetStop, match="dispatch cutoff"):
+            await budget.reserve("retry", 8192)
+        for serial in serials[2:]:
+            await budget.settle(serial, {"prompt_tokens": 1, "completion_tokens": 0}, 8192)
+    asyncio.run(check())
+    assert not budget.held and budget.stats()["dispatch_cutoff_reached"] and budget.new_id == 4
+
+
+@pytest.mark.parametrize("unknown", [False, True])
+def test_topup_stops_at_exact_cutoff_including_unsettled_charges(tmp_path, unknown):
+    path = tmp_path / "ledger.jsonl"
+    usage = {"prompt_tokens": 2, "completion_tokens": 3}
+    bound = protocol.request_bound(8192)
+    cutoff = bound if unknown else protocol.usage_cost(usage, 8192)
+    budget = protocol.NebiusBudget(path, cutoff + 4 * bound, dispatch_cutoff=cutoff)
     serial = asyncio.run(budget.reserve("slot/1", 8192))
-    assert budget.committed <= budget.cap
-    asyncio.run(budget.release(serial, "http_529"))
-    budget.settled = original["nebius_cap_nusd"] + 1
-    with pytest.raises(protocol.BudgetStop):
-        asyncio.run(budget.reserve("slot/2", 8192))
+    if unknown:
+        asyncio.run(budget.unknown(serial))
+    else:
+        asyncio.run(budget.settle(serial, usage, 8192))
+    assert budget.committed == cutoff
+    restored = protocol.NebiusBudget(path, budget.cap, dispatch_cutoff=cutoff)
+    assert restored.stats() == budget.stats()
+    with pytest.raises(protocol.BudgetStop, match="dispatch cutoff"):
+        asyncio.run(restored.reserve("slot/2", 8192))
 
 
 def test_observed_cost_and_distinct_session_export(release):

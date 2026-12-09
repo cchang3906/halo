@@ -29,6 +29,8 @@ from ci_maintainer.sweep_admission import verify_dataset
 REPO = Path(__file__).resolve().parents[1]
 HOSTS = {"sft": "hf-job", "check": "modal-cpu", "reassigned": "hf-job"}
 REPEATS = {"needs_test": 1, "covered": 2}
+MAX_ACTIVE = 4
+TOPUP_DISPATCH_LIMIT_NUSD = 7_120_000_000
 WORKER_FILES = ("protocol.py", "prepare.py", "runner.py")
 
 
@@ -178,8 +180,6 @@ def full_budget(measured, count, stage, *, topup=False):
     divisor = 10 * measured["sessions"]
     projected = measured["nebius_nusd"] * count
     nebius = (13 * projected + divisor - 1) // divisor
-    if topup:
-        nebius += request_bound(8192)
     compute = (13 * measured["hf_compute_nusd"] * count + divisor - 1) // divisor
     if HOSTS[stage] == "hf-job":
         seconds = (compute // hosts.HF_MINUTE_NUSD) * 60
@@ -187,7 +187,11 @@ def full_budget(measured, count, stage, *, topup=False):
         seconds = compute // hosts.MODAL_SECOND_NUSD - hosts.MODAL_OVERHEAD_SECONDS
     if seconds < 1:
         raise ValueError("trial-derived budget cannot reserve its host")
-    return {"nebius_cap_nusd": nebius, "compute_cap_nusd": compute, "timeout_seconds": seconds}
+    budget = {"nebius_cap_nusd": nebius, "compute_cap_nusd": compute, "timeout_seconds": seconds}
+    if topup:
+        budget["nebius_dispatch_cutoff_nusd"] = nebius
+        budget["nebius_cap_nusd"] += min(count, MAX_ACTIVE) * request_bound(8192)
+    return budget
 
 
 def grader_commit(repo, sweep):
@@ -232,7 +236,7 @@ def worker_plan(root, repo, stage, phase, cases, rows, sweep, budget, *, repaire
                  for name, data in files.items()}
     collector = hashlib.sha256(encoded({s: checksums[s] for s in WORKER_FILES})).hexdigest()
     group = f"ci-deepseek-{phase}-{stage}-{sweep['dataset_sha256'][:12]}"
-    plan = dict(group=group, check="C", phase=phase, model=NEBIUS, arms=["deepseek"], max_active=4,
+    plan = dict(group=group, check="C", phase=phase, model=NEBIUS, arms=["deepseek"], max_active=MAX_ACTIVE,
                 runner_kind=HOSTS[stage], tasks=cases, sweep=sweep, commit=pin, admission_commit=admission,
                 recipe=RECIPE, grader_bundle=True,
                 collector_sha256=collector, provider_preflight=preflight(root), files=checksums, **(budget or {}))
@@ -417,6 +421,8 @@ def run(args):
         plan, files = worker_plan(root, args.repo, stage, args.phase, cases, rows, sweeps[stage], budget, repaired=repaired, prefixes=prefixes)
         prepared[stage] = (plan, files)
     if args.launch or args.stage_inputs:
+        if args.phase == "topup" and sum(p["nebius_dispatch_cutoff_nusd"] for p, _ in prepared.values()) > TOPUP_DISPATCH_LIMIT_NUSD:
+            raise ValueError("the top-up lists exceed the approved $7.12 dispatch limit")
         if args.stage not in prepared:
             raise ValueError("no sessions for the selected stage")
         plan, files = prepared[args.stage]
@@ -441,9 +447,13 @@ def run(args):
             "compute_cap_nusd": plan.get("compute_cap_nusd"), "timeout_seconds": plan.get("timeout_seconds")}
         if measured:
             projected = math.ceil(measured["nebius_nusd"] * len(plan["tasks"]) / measured["sessions"])
-            result["hosts"][stage if stage == "reassigned" else HOSTS[stage]]["projected_nebius_nusd"] = projected
-            result["hosts"][stage if stage == "reassigned" else HOSTS[stage]]["reservation_shortfall_at_projected_spend_nusd"] = max(
-                0, projected + request_bound(8192) - plan["nebius_cap_nusd"])
+            host = result["hosts"][stage if stage == "reassigned" else HOSTS[stage]]
+            slots = 1
+            if args.phase == "topup":
+                slots = min(len(plan["tasks"]), plan["max_active"])
+                host.update(reservation_slots=slots, nebius_dispatch_cutoff_nusd=plan["nebius_dispatch_cutoff_nusd"])
+            host["projected_nebius_nusd"] = projected
+            host["reservation_shortfall_at_projected_spend_nusd"] = max(0, projected + slots * request_bound(8192) - plan["nebius_cap_nusd"])
     print(json.dumps(result, indent=2))
 
 

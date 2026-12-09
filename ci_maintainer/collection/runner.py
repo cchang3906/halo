@@ -447,7 +447,8 @@ async def main(plan, tasks):
     rollout = replace(baseline, model_name=protocol.NEBIUS, episode_timeout=protocol.SESSION_SECONDS,
                       capture_token_ids=False, capture_candidate_logprobs=0,
                       capture_routed_experts=False, max_retries=0)
-    budget = protocol.NebiusBudget(protocol.OUTPUT / "nebius-ledger.jsonl", cap=plan["nebius_cap_nusd"])
+    cutoff = plan["nebius_dispatch_cutoff_nusd"] if plan["phase"] == "topup" else None
+    budget = protocol.NebiusBudget(protocol.OUTPUT / "nebius-ledger.jsonl", cap=plan["nebius_cap_nusd"], dispatch_cutoff=cutoff)
     if budget.recovered:
         raise RuntimeError("a previous collection ledger already exists")
     rows_tokenizer = GemmaRows()
@@ -473,7 +474,7 @@ async def main(plan, tasks):
 
             async def play(item):
                 async with gate:
-                    if budget.stopped:
+                    if budget.stopped or budget.at_dispatch_cutoff:
                         return None
                     return await trial_episode(plan, item, rows[item["id"]], "deepseek", rollout, env, client, tools,
                                                tasks, budget, rows_tokenizer, literals, prefixes.get(item["id"]))
