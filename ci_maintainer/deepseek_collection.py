@@ -181,13 +181,19 @@ def full_budget(measured, count, stage, *, topup=False):
     projected = measured["nebius_nusd"] * count
     nebius = (13 * projected + divisor - 1) // divisor
     compute = (13 * measured["hf_compute_nusd"] * count + divisor - 1) // divisor
+    budget = {"nebius_cap_nusd": nebius}
     if HOSTS[stage] == "hf-job":
         seconds = (compute // hosts.HF_MINUTE_NUSD) * 60
     else:
-        seconds = compute // hosts.MODAL_SECOND_NUSD - hosts.MODAL_OVERHEAD_SECONDS
+        rate = hosts.MODAL_SECOND_NUSD
+        if topup:
+            budget["nonpreemptible"] = True
+            rate *= hosts.MODAL_NONPREEMPTIBLE_MULTIPLIER
+            compute = min(compute * hosts.MODAL_NONPREEMPTIBLE_MULTIPLIER, 1_100_000_000)
+        seconds = compute // rate - hosts.MODAL_OVERHEAD_SECONDS
     if seconds < 1:
         raise ValueError("trial-derived budget cannot reserve its host")
-    budget = {"nebius_cap_nusd": nebius, "compute_cap_nusd": compute, "timeout_seconds": seconds}
+    budget.update(compute_cap_nusd=compute, timeout_seconds=seconds)
     if topup:
         budget["nebius_dispatch_cutoff_nusd"] = nebius
         budget["nebius_cap_nusd"] += min(count, MAX_ACTIVE) * request_bound(8192)
@@ -452,6 +458,8 @@ def run(args):
             if args.phase == "topup":
                 slots = min(len(plan["tasks"]), plan["max_active"])
                 host.update(reservation_slots=slots, nebius_dispatch_cutoff_nusd=plan["nebius_dispatch_cutoff_nusd"])
+                if plan.get("nonpreemptible"):
+                    host["nonpreemptible"] = True
             host["projected_nebius_nusd"] = projected
             host["reservation_shortfall_at_projected_spend_nusd"] = max(0, projected + slots * request_bound(8192) - plan["nebius_cap_nusd"])
     print(json.dumps(result, indent=2))

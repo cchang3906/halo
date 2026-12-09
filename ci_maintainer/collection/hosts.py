@@ -8,6 +8,7 @@ from ci_maintainer.collection.protocol import encoded, write_json
 
 HF_MINUTE_NUSD = 16_667_000
 MODAL_SECOND_NUSD = 16 * 13_100 + 32 * 2_220
+MODAL_NONPREEMPTIBLE_MULTIPLIER = 3
 MODAL_OVERHEAD_SECONDS = 25
 COMMAND = "umask 077; chmod 700 /root; exec python3 -B -u /root/trial/input/prepare.py"
 HF_IMAGE = "public.ecr.aws/whitecircle/halo:hopper-1.3.0"
@@ -65,7 +66,7 @@ def launch_modal(state, plan, files, secrets):
                   secrets=[modal.Secret.from_name("huggingface-secret"), modal.Secret.from_dict(secrets)],
                   volumes={"/root/trial": volume}, env={"TZ": "UTC"},
                   cpu=(16, 16), memory=(24576, 32768), timeout=plan["timeout_seconds"], max_containers=1,
-                  scaledown_window=2, retries=0)
+                  scaledown_window=2, retries=0, nonpreemptible=plan.get("nonpreemptible", False))
     def collect(group_name, command):
         import subprocess
 

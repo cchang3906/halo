@@ -441,7 +441,11 @@ def test_topup_can_keep_four_requests_in_flight_until_its_dispatch_cutoff(tmp_pa
     capped = collection.full_budget(measured, sessions, stage, topup=True)
     bound = protocol.request_bound(8192)
     cutoff = original["nebius_cap_nusd"]
-    assert capped == dict(original, nebius_cap_nusd=cutoff + 4 * bound, nebius_dispatch_cutoff_nusd=cutoff)
+    expected = dict(original, nebius_cap_nusd=cutoff + 4 * bound, nebius_dispatch_cutoff_nusd=cutoff)
+    if stage == "check":
+        expected.update(nonpreemptible=True, compute_cap_nusd=3 * original["compute_cap_nusd"])
+        assert capped["timeout_seconds"] == 1277
+    assert capped == expected
     assert collection.full_budget(measured, 1, stage, topup=True)["nebius_cap_nusd"] == collection.full_budget(measured, 1, stage)["nebius_cap_nusd"] + bound
     budget = protocol.NebiusBudget(tmp_path / "ledger.jsonl", capped["nebius_cap_nusd"], dispatch_cutoff=cutoff)
     budget.settled = cutoff - 1
@@ -461,6 +465,13 @@ def test_topup_can_keep_four_requests_in_flight_until_its_dispatch_cutoff(tmp_pa
             await budget.settle(serial, {"prompt_tokens": 1, "completion_tokens": 0}, 8192)
     asyncio.run(check())
     assert not budget.held and budget.stats()["dispatch_cutoff_reached"] and budget.new_id == 4
+
+
+def test_larger_modal_topup_stays_inside_approved_compute_cap():
+    measured = dict(sessions=30, nebius_nusd=3_156_163_360, hf_compute_nusd=766_682_000)
+    plan = collection.full_budget(measured, 12, "check", topup=True)
+    assert plan["compute_cap_nusd"] == 1_100_000_000
+    assert (plan["timeout_seconds"] + hosts.MODAL_OVERHEAD_SECONDS) * 3 * hosts.MODAL_SECOND_NUSD <= plan["compute_cap_nusd"]
 
 
 @pytest.mark.parametrize("unknown", [False, True])
@@ -644,7 +655,8 @@ def test_hf_submission_uses_one_bounded_cpu_job(tmp_path, monkeypatch):
     api.run_job.assert_called_once()
 
 
-def test_modal_submission_uses_prior_hf_secret_and_single_worker(tmp_path, monkeypatch):
+@pytest.mark.parametrize("phase", ["full", "topup"])
+def test_modal_submission_uses_prior_hf_secret_and_single_worker(tmp_path, monkeypatch, phase):
     modal = MagicMock()
     monkeypatch.setitem(sys.modules, "modal", modal)
     monkeypatch.setattr(hosts, "credentials", lambda repo: {"NEBIUS_API_KEY": "fixture-n"})
@@ -652,14 +664,17 @@ def test_modal_submission_uses_prior_hf_secret_and_single_worker(tmp_path, monke
     app.app_id = "fixture-app"
     worker = app.function.return_value.return_value
     worker.spawn.return_value.object_id = "fixture-call"
-    plan = {"group": "full-check", "runner_kind": "modal-cpu", "nebius_cap_nusd": 123, "timeout_seconds": 224}
+    measured = dict(sessions=30, nebius_nusd=3_156_163_360, hf_compute_nusd=766_682_000)
+    plan = {"group": f"{phase}-check", "runner_kind": "modal-cpu",
+            **collection.full_budget(measured, 11, "check", topup=phase == "topup")}
     hosts.launch(tmp_path, tmp_path, "unused", plan, {"plan.json": b"fixture"})
     config = app.function.call_args.kwargs
-    assert config["max_containers"] == 1 and config["retries"] == 0 and config["timeout"] == 224
+    assert config["max_containers"] == 1 and config["retries"] == 0 and config["timeout"] == 1277
+    assert config.get("nonpreemptible", False) is (phase == "topup")
     assert config["cpu"] == (16, 16) and config["memory"] == (24576, 32768)
     modal.Secret.from_name.assert_called_once_with("huggingface-secret")
     modal.Secret.from_dict.assert_called_once_with({"NEBIUS_API_KEY": "fixture-n"})
-    worker.spawn.assert_called_once_with("full-check", hosts.COMMAND)
+    worker.spawn.assert_called_once_with(plan["group"], hosts.COMMAND)
 
 
 
