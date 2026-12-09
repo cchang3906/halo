@@ -124,7 +124,8 @@ def main():
     verify_dataset(args.manifest,{'sft'},network='monitored')
     tasks = {r['id']:r for r in jsonl(args.manifest)}
     labels = {r['id']:r for r in jsonl(args.index)}
-    pin = json.loads(args.manifest.with_suffix('.sweep.json').read_bytes())['commit']
+    sweep = json.loads(args.manifest.with_suffix('.sweep.json').read_bytes())
+    pins = sweep.get('commits',[sweep['commit']])
     held = {repository_key(r) for r in load_from_disk(str(args.previous_dataset))['test']['repo']}
     grpo = {repository_key(r['repo']) for r in labels.values() if r['group']=='grpo'}
     if held & grpo:
@@ -137,7 +138,7 @@ def main():
     eligible = []
     for s in jsonl(args.sessions):
         k = s['id']
-        if (k not in tasks or not supervised(labels[k]) or s['commit']!=pin or s['network']!='monitored'
+        if (k not in tasks or not supervised(labels[k]) or s['commit'] not in pins or s['network']!='monitored'
                 or s['reasoning_effort']!='low' or s['tools']!=tools or s['messages'][0]!={'role':'system','content':prompt}):
             raise ValueError(f'{k}: session does not match the frozen SFT sweep and harness')
         text = json.dumps(s['messages'],ensure_ascii=False)

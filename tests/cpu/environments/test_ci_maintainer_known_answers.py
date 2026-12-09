@@ -67,6 +67,23 @@ def test_one_stage_takes_one_host_label(tmp_path):
         sweep_admission.freeze(controls,receipts,tmp_path/'release','abc')
 
 
+def test_one_stage_lists_the_commits_of_its_admitted_receipts(tmp_path):
+    controls = tmp_path/'controls.jsonl'
+    receipts = tmp_path/'receipts'
+    receipts.mkdir()
+    inputs = [dict(stage='sft',category='needs_test',row={'id':k,'prompt':'Review.'}) for k in ('a','b','c')]
+    controls.write_text(''.join(json.dumps(r)+'\n' for r in inputs))
+    for item, commit in zip(inputs, ('def','abc','xyz')):
+        key = item['row']['id']
+        ok = key != 'c'
+        receipt = dict(id=key,category='needs_test',stage='sft',runner_kind='daytona',network='monitored',commit=commit,
+                       control_sha256=sweep_admission.control_hash(item),passed=ok,reason='passed',attempts=[{'passed':ok}]*(1 if ok else 2))
+        (receipts/(key+'.json')).write_text(json.dumps(receipt))
+    assert sweep_admission.freeze(controls,receipts,tmp_path/'release','abc') == {'sft':2}
+    manifest = json.loads((tmp_path/'release'/'sft-tasks.sweep.json').read_text())
+    assert (manifest['commit'], manifest['commits']) == ('abc', ['abc','def'])
+
+
 def test_comment_sweep_runs_each_file_alone_and_reports_original_red(tmp_path):
     for name in ("test_a.py","test_b.py"):
         (tmp_path/name).write_bytes(b"def test_old(): pass\r\n")

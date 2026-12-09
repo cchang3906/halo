@@ -15,6 +15,7 @@ def freeze(controls, receipts, output, commit):
     groups = {}
     hosts = {}
     networks = {}
+    commits = {}
     monitored = []
     drops = []
     seen = set()
@@ -26,7 +27,7 @@ def freeze(controls, receipts, output, commit):
             raise ValueError('duplicate PR '+key)
         seen.add(key)
         result = json.loads((receipts/(key+'.json')).read_bytes())
-        if (result['id'], result['stage'], result['category'], result['commit']) != (key, stage, item['category'], commit):
+        if (result['id'], result['stage'], result['category']) != (key, stage, item['category']):
             raise ValueError('receipt identity mismatch '+key)
         if (result['control_sha256'] != control_hash(item)
                 or hosts.setdefault(stage, result['runner_kind']) != result['runner_kind']
@@ -36,6 +37,7 @@ def freeze(controls, receipts, output, commit):
             if not result['attempts'][-1]['passed']:
                 raise ValueError('admission lacks a passing control '+key)
             groups.setdefault(stage, []).append(row)
+            commits.setdefault(stage, set()).add(result['commit'])
             if stage == 'grpo':
                 monitored.append(result['attempts'][-1]['baseline'])
         else:
@@ -51,7 +53,7 @@ def freeze(controls, receipts, output, commit):
             write_admission(output, lines, monitored)
         else:
             path.write_bytes(b''.join(line+b'\n' for _,line in lines))
-        manifest = dict(stage=stage, commit=commit, ids=[r['id'] for r in rows],
+        manifest = dict(stage=stage, commit=commit, commits=sorted(commits[stage]), ids=[r['id'] for r in rows],
                         runner_kind=hosts[stage], network=networks[stage], dataset_sha256=replay_suite.sha(path))
         path.with_suffix('.sweep.json').write_text(json.dumps(manifest)+'\n')
     (output/'drops.jsonl').write_text(''.join(json.dumps(r)+'\n' for r in drops))
