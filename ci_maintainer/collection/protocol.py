@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import json
 import os
+import random
 from contextlib import suppress
 from pathlib import Path
 
@@ -18,6 +19,7 @@ NEBIUS_CAP = 12_000_000_000
 TRIAL_MIN_SCORED = 27
 SESSION_SECONDS = 25 * 60
 MAX_RETRY_WAIT_SECONDS = 10
+OVERLOAD_RETRIES = 4
 INPUT_RATE, CACHE_RATE, OUTPUT_RATE = 1320, 40, 3960
 RECIPE = "examples/grpo/environmental/gemma4/vllm/gemma4-26b-a4b-ci-maintainer-lora-ep1.yaml"
 TEMPLATE = "jinja-templates/gemma4/gemma4-reasoning-effort.jinja"
@@ -103,7 +105,7 @@ class ProviderHTTPError(RequestError):
         zero_usage = isinstance(self.usage, dict) and self.usage.get("prompt_tokens") == self.usage.get("completion_tokens") == 0
         self.can_price = zero_usage or (route == NEBIUS and standard)
         self.rejected = (status in (429, 529) and route in (None, NEBIUS) and standard
-                         and not data.get("choices") and self.usage is None)
+                         and not data.get("choices") and (self.usage is None or zero_usage))
 
 
 async def request(client, path, body, timeout):
@@ -128,9 +130,11 @@ async def provider_turn(client, messages, tools, limits, seed, budget, key, trac
     if httpx is None:
         raise ImportError("live collection requires httpx")
     body = nebius_body(messages, tools, limits.max_tokens, seed)
-    for attempt in range(2):
+    for attempt in range(1 + OVERLOAD_RETRIES):
         serial = await budget.reserve(key, limits.max_tokens)
         if attempt:
+            if "retry_of" in trace:
+                trace.setdefault("earlier_retries", []).append(trace["retry_of"])
             trace["retry_of"] = trace["ledger_request"]
         trace.update(request_dispatched=True, ledger_request=serial)
         try:
@@ -149,10 +153,15 @@ async def provider_turn(client, messages, tools, limits, seed, budget, key, trac
                 await budget.release(serial, f"http_{status}")
             else:
                 await budget.unknown(serial)
-            if attempt or status not in (None, 429, 500, 502, 503, 504, 529):
+            overload = status == 529 and exc.rejected
+            if attempt >= (OVERLOAD_RETRIES if overload else 1) or status not in (None, 429, 500, 502, 503, 504, 529):
                 raise
             trace["retry_reason"] = f"HTTP {status}" if status else type(exc).__name__
-            await asyncio.sleep(exc.retry_after if isinstance(exc, ProviderHTTPError) else 1)
+            wait = exc.retry_after if isinstance(exc, ProviderHTTPError) else 1
+            if overload:
+                backoff = min(2 ** (attempt + 1), MAX_RETRY_WAIT_SECONDS)
+                wait = max(wait, random.uniform(backoff / 2, backoff))
+            await asyncio.sleep(wait)
         except (Exception, asyncio.CancelledError):
             await budget.unknown(serial)
             raise

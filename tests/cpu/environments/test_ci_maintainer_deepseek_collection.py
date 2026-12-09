@@ -357,7 +357,41 @@ def test_transport_failure_keeps_cost_bound_and_other_session_can_finish(tmp_pat
         asyncio.run(asyncio.wait_for(budget.reserve("session-c/1", 32), 0.5))
 
 
-def trial_receipts(root, retries=0):
+@pytest.mark.parametrize(("failures", "billed"), [(2, False), (4, False), (5, False), (2, True)])
+def test_repeated_overload_retries_identical_request_with_accounted_reservations(tmp_path, monkeypatch, failures, billed):
+    calls, sleeps = [], []
+    async def sleep(seconds):
+        sleeps.append(seconds)
+    async def post(path, *, json, timeout):
+        calls.append(json)
+        if len(calls) <= failures:
+            data = {"model": protocol.NEBIUS, "usage": {"prompt_tokens": 10, "completion_tokens": 0}} if billed else {}
+            return httpx.Response(529, headers={"retry-after": "1"}, json=data)
+        return httpx.Response(200, json=reply("ok", []))
+    monkeypatch.setattr(protocol.asyncio, "sleep", sleep)
+    monkeypatch.setattr(protocol.random, "uniform", lambda low, high: high)
+    budget = protocol.NebiusBudget(tmp_path / "ledger.jsonl", cap=protocol.request_bound(32) + 100_000)
+    limits = SimpleNamespace(max_tokens=32, request_timeout=1)
+    trace = {}
+    gen = SimpleNamespace(reasoning="", finish_reason="stop", tokens=7, tool_calls=[])
+    turn = protocol.provider_turn(SimpleNamespace(post=post), [], [], limits, 177, budget, "slot/1", trace, lambda *_: gen)
+    success = not billed and failures <= protocol.OVERLOAD_RETRIES
+    if success:
+        assert asyncio.run(turn) is gen
+    else:
+        with pytest.raises(protocol.ProviderHTTPError, match="HTTP 529"):
+            asyncio.run(turn)
+    assert len(calls) == (2 if billed else min(failures + 1, 5))
+    assert all(body == calls[0] for body in calls)
+    assert sleeps == ([1] if billed else [2, 4, 8, 10][:len(calls)-1])
+    assert [*trace.get("earlier_retries", []), trace["retry_of"], trace["ledger_request"]] == list(range(1, len(calls) + 1))
+    expected = (protocol.usage_cost(reply("ok", [])["usage"], 32) if success else
+                len(calls) * 10 * protocol.INPUT_RATE if billed else 0)
+    assert not budget.held and budget.settled == budget.committed == expected
+    assert protocol.NebiusBudget(budget.path, cap=budget.cap).stats() == budget.stats()
+
+
+def trial_receipts(root, retries=0, rejections=1):
     tasks, _, sweeps, _ = collection.schedule(root, "trial")
     cases, sweep = tasks["sft"], sweeps["sft"]
     state = root / "deepseek-collection/trial-sft"
@@ -375,9 +409,14 @@ def trial_receipts(root, retries=0):
         key = case["session_id"] + "/1"
         retry = {}
         if index < retries:
-            first = asyncio.run(budget.reserve(key, 8192))
-            asyncio.run(budget.release(first, "http_429"))
-            retry["retry_of"] = first
+            previous = []
+            for _ in range(rejections):
+                first = asyncio.run(budget.reserve(key, 8192))
+                asyncio.run(budget.release(first, "http_529"))
+                previous.append(first)
+            retry["retry_of"] = previous[-1]
+            if len(previous) > 1:
+                retry["earlier_retries"] = previous[:-1]
         serial = asyncio.run(budget.reserve(key, 8192))
         asyncio.run(budget.settle(serial, usage, 8192))
         entry = dict(**case, commit=plan["commit"], collector_sha256="worker", source=protocol.NEBIUS,
@@ -393,6 +432,24 @@ def trial_receipts(root, retries=0):
     save(results / "completed.json", {"commit": plan["commit"], "group": "trial", "valid": True, "arms": {"deepseek": summary}})
     save(results / "nebius-spend.json", budget.stats())
     return state, cases, sweep, usage
+
+
+@pytest.mark.parametrize(("stage", "sessions"), [("sft", 25), ("check", 11), ("reassigned", 16)])
+def test_topup_can_dispatch_at_projected_spend_and_keeps_its_host_limit(tmp_path, stage, sessions):
+    measured = dict(sessions=30, nebius_nusd=3_156_163_360, hf_compute_nusd=766_682_000)
+    original = collection.full_budget(measured, sessions, stage)
+    capped = collection.full_budget(measured, sessions, stage, topup=True)
+    bound = protocol.request_bound(8192)
+    assert capped == dict(original, nebius_cap_nusd=original["nebius_cap_nusd"] + bound)
+    budget = protocol.NebiusBudget(tmp_path / "ledger.jsonl", capped["nebius_cap_nusd"])
+    budget.settled = (measured["nebius_nusd"] * sessions + 29) // 30
+    assert budget.settled + bound > original["nebius_cap_nusd"]
+    serial = asyncio.run(budget.reserve("slot/1", 8192))
+    assert budget.committed <= budget.cap
+    asyncio.run(budget.release(serial, "http_529"))
+    budget.settled = original["nebius_cap_nusd"] + 1
+    with pytest.raises(protocol.BudgetStop):
+        asyncio.run(budget.reserve("slot/2", 8192))
 
 
 def test_observed_cost_and_distinct_session_export(release):
@@ -449,8 +506,9 @@ def test_old_provider_marker_does_not_poison_valid_archives(release, capsys):
         receipts.measured_trial(state, cases, sweep, required=True)
 
 
-def test_four_rejected_requests_leave_all_thirty_receipts_eligible(release):
-    state, cases, sweep, usage = trial_receipts(release, retries=4)
+@pytest.mark.parametrize("rejections", [1, 4])
+def test_rejected_requests_leave_all_thirty_receipts_eligible(release, rejections):
+    state, cases, sweep, usage = trial_receipts(release, retries=4, rejections=rejections)
     measured = receipts.measured_trial(state, cases, sweep, required=True)
     assert measured["nebius_nusd"] == 30 * protocol.usage_cost(usage, 8192)
     assert measured["nebius_unknown_max_nusd"] == 0

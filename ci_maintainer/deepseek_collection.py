@@ -174,10 +174,12 @@ def trial_budget(root):
                 "timeout_seconds": (minutes - 1) * 60}
 
 
-def full_budget(measured, count, stage):
+def full_budget(measured, count, stage, *, topup=False):
     divisor = 10 * measured["sessions"]
     projected = measured["nebius_nusd"] * count
     nebius = (13 * projected + divisor - 1) // divisor
+    if topup:
+        nebius += request_bound(8192)
     compute = (13 * measured["hf_compute_nusd"] * count + divisor - 1) // divisor
     if HOSTS[stage] == "hf-job":
         seconds = (compute // hosts.HF_MINUTE_NUSD) * 60
@@ -411,7 +413,7 @@ def run(args):
         if not cases:
             continue
         budget = (trial_budget(root) if args.phase == "trial" else
-                  full_budget(measured, len(cases), stage) if measured is not None else None)
+                  full_budget(measured, len(cases), stage, topup=args.phase == "topup") if measured is not None else None)
         plan, files = worker_plan(root, args.repo, stage, args.phase, cases, rows, sweeps[stage], budget, repaired=repaired, prefixes=prefixes)
         prepared[stage] = (plan, files)
     if args.launch or args.stage_inputs:
@@ -439,6 +441,7 @@ def run(args):
             "compute_cap_nusd": plan.get("compute_cap_nusd"), "timeout_seconds": plan.get("timeout_seconds")}
         if measured:
             projected = math.ceil(measured["nebius_nusd"] * len(plan["tasks"]) / measured["sessions"])
+            result["hosts"][stage if stage == "reassigned" else HOSTS[stage]]["projected_nebius_nusd"] = projected
             result["hosts"][stage if stage == "reassigned" else HOSTS[stage]]["reservation_shortfall_at_projected_spend_nusd"] = max(
                 0, projected + request_bound(8192) - plan["nebius_cap_nusd"])
     print(json.dumps(result, indent=2))

@@ -145,10 +145,12 @@ def measured_trial(state, cases, sweep, *, required):
                 raise ValueError("invalid provider reply or duplicate trial request")
             requests[serial] = (f"{entry['session_id']}/{turn['turn']}", turn["max_tokens"], turn["usage"])
             if "retry_of" in turn:
-                first = turn["retry_of"]
-                if first in retries or first >= serial:
-                    raise ValueError("invalid trial retry")
-                retries[first] = requests[serial][:2]
+                following = serial
+                for first in (turn["retry_of"], *reversed(turn.get("earlier_retries", []))):
+                    if first in retries or first >= following:
+                        raise ValueError("invalid trial retry")
+                    retries[first] = requests[serial][:2]
+                    following = first
     ledger_path = results / "nebius-ledger.jsonl"
     budget = NebiusBudget(ledger_path, plan["nebius_cap_nusd"])
     if (not requests or (budget.held and not timed_out)
