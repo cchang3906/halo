@@ -177,7 +177,6 @@ async def trial_episode(plan, item, row, arm, rollout, env, client, tools, tasks
             observations.append(messages)
             return gen
         except BaseException as exc:
-            await budget.stop()
             trace["request_error"] = str(exc) if isinstance(exc, protocol.RequestError) else type(exc).__name__
             raise
         finally:
@@ -240,7 +239,7 @@ async def trial_episode(plan, item, row, arm, rollout, env, client, tools, tasks
             trace["T1_gemma_prefix_approved"] = bool(trace["T1_gemma_prefix_exact"] or
                                                      trace.get("approved_empty_thought_prefix"))
             trace["T4_under_32768"] = (trace.get("gemma_row_tokens") or 32769) <= 32768
-            trace["usable_turn"] = (trace["reasoning_status"] != "missing") and all(trace[field] for field in (
+            trace["usable_turn"] = all(trace[field] for field in (
                 "T1_gemma_prefix_approved", "T2_ended_naturally",
                 "T3_no_failed_write_or_edit", "T4_under_32768"))
             saved["turn_rules"] = {field: trace[field] for field in (
@@ -248,7 +247,7 @@ async def trial_episode(plan, item, row, arm, rollout, env, client, tools, tasks
                 "T3_no_failed_write_or_edit", "T4_under_32768", "usable_turn")}
         emitted = traces[:assistant_index]
         thinking_each_turn = bool(emitted) and all(t["reasoning_present"] for t in emitted)
-        reasoning_valid = bool(emitted) and all(t.get("reasoning_status") != "missing" for t in emitted)
+        reasoning_valid = bool(emitted) and all("reasoning_status" in t for t in emitted)
         last = next((m.content for m in reversed(trajectory.messages) if m.role == "assistant"), "")
         _, guarding = cover_evidence(json.loads(row["answer"]))
         named = any(re.search(rf"(?<!\w){re.escape(node.partition('[')[0])}(?!\w)", last)
@@ -287,14 +286,16 @@ async def trial_episode(plan, item, row, arm, rollout, env, client, tools, tasks
         "E5_no_flagged_network"))
     record = protect(record, [*literals, *hidden_literals(row["answer"])])
     archive = arm_out / (session_id + ".json.gz")
-    with gzip.open(archive, "xb") as stream:
+    pending = archive.with_suffix(".partial")
+    with gzip.open(pending, "xb") as stream:
         stream.write(protocol.encoded(record))
+    pending.replace(archive)
     print(arm, key, "scored" if record["scored"] else "invalid", record.get("end", record.get("error_type")),
           flush=True)
     return record
 
 
-def readout(expected, records):
+def readout(expected, records, minimum=None):
     scored = [item for item in records if item["scored"]]
     turns = [turn for item in records for turn in item["turn_stats"] if "finish_reason" in turn]
     tools = [call for turn in turns for call in turn.get("calls", [])]
@@ -316,12 +317,14 @@ def readout(expected, records):
     observed_reasoning = [t.get("sampled_reasoning_tokens", (t["usage"].get("completion_tokens_details") or {}).get(
         "reasoning_tokens")) for t in turns]
     request_fails = sum(item["request_failures"] for item in records)
-    valid = len(scored) == len(expected) and request_fails == 0
+    valid = len(scored) >= (len(expected) if minimum is None else minimum)
     valid &= all(item["reasoning_valid"] for item in scored)
     missing_tool_reasoning = sum(t.get("reasoning_status") == "missing_tool_call" for t in turns)
     return {"valid": valid, "scheduled": len(expected), "started": len(records), "scored": len(scored), "failed_requests": request_fails,
                 "blocked_requests": sum(item["blocked_requests"] for item in records),
-                "missing_tool_call_reasoning": missing_tool_reasoning, "kinds": kinds, "equal_weight_headline": (sum(group["credited"] / group["expected"] for group in kinds.values())
+                "missing_tool_call_reasoning": missing_tool_reasoning,
+                "missing_no_call_reasoning": sum(t.get("reasoning_status") == "missing" for t in turns),
+                "kinds": kinds, "equal_weight_headline": (sum(group["credited"] / group["expected"] for group in kinds.values())
                                                    / len(kinds) if valid else None),
                 "failed_edit_calls": dict(failed), "write_and_edit_calls": len(writes),
                 "unexecuted_write_and_edit_calls": sum(call["name"] in EDIT_TOOLS and not call["executed"] for call in tools),
@@ -366,7 +369,8 @@ async def main(plan, tasks):
             baseline.max_episode_tokens, baseline.max_thinking_tokens, bool(baseline.stop_token_ids)) != (
                 1.0, 1.0, -1, 8192, 65536, None, False):
         raise ValueError("saved untuned rollout settings changed")
-    rollout = replace(baseline, model_name=protocol.NEBIUS, capture_token_ids=False, capture_candidate_logprobs=0,
+    rollout = replace(baseline, model_name=protocol.NEBIUS, episode_timeout=protocol.SESSION_SECONDS,
+                      capture_token_ids=False, capture_candidate_logprobs=0,
                       capture_routed_experts=False, max_retries=0)
     budget = protocol.NebiusBudget(protocol.OUTPUT / "nebius-ledger.jsonl", cap=plan["nebius_cap_nusd"])
     if budget.recovered:
@@ -399,9 +403,10 @@ async def main(plan, tasks):
                                                tasks, budget, rows_tokenizer, literals)
 
             recorded = await asyncio.gather(*(play(item) for item in plan["tasks"]))
-            summary = readout(plan["tasks"], [record for record in recorded if record is not None])
+            summary = readout(plan["tasks"], [record for record in recorded if record is not None],
+                              protocol.TRIAL_MIN_SCORED if plan["phase"] == "trial" else None)
             summary["provider_budget"] = budget.stats()
-            summary["valid"] &= budget.committed <= budget.cap and not budget.held
+            summary["valid"] &= budget.committed <= budget.cap and not budget.stopped and not budget.held
             summaries["deepseek"] = summary
             protocol.write_json(protocol.OUTPUT / "deepseek.summary.json", summary)
             print("DeepSeek scored", summary["scored"], "of", summary["scheduled"], "valid", summary["valid"], flush=True)

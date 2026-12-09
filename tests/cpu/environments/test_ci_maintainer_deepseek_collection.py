@@ -175,9 +175,9 @@ def test_missing_tool_reasoning_is_kept_and_next_request_runs(tmp_path):
     assert second["reasoning_status"] == "present" and budget.new_id == 2 and not budget.held
 
 
-@pytest.mark.parametrize("fault", ["non_tool_missing", "model", "tier", "usage", "abort"])
+@pytest.mark.parametrize("fault", ["model", "tier", "usage"])
 def test_other_provider_failures_still_stop_dispatch(tmp_path, fault):
-    data = reply(None if fault == "non_tool_missing" else "thought", [], "abort" if fault == "abort" else "stop")
+    data = reply("thought", [])
     if fault == "model":
         data["model"] = "wrong-model"
     if fault == "tier":
@@ -186,15 +186,32 @@ def test_other_provider_failures_still_stop_dispatch(tmp_path, fault):
         data["usage"].pop("prompt_tokens")
     budget, turn = run_provider_turn(tmp_path, iter([data]))
     trace = {}
-    if fault == "non_tool_missing":
+    with pytest.raises((protocol.RequestError, ValueError)):
         asyncio.run(turn(trace))
-        assert trace["reasoning_status"] == "missing"
-    else:
-        with pytest.raises((protocol.RequestError, ValueError)):
-            asyncio.run(turn(trace))
     assert budget.stopped
     with pytest.raises(protocol.BudgetStop):
         asyncio.run(turn({}))
+
+
+@pytest.mark.parametrize("http_error", [False, True])
+def test_transport_failure_keeps_cost_bound_and_other_session_can_finish(tmp_path, http_error):
+    budget = protocol.NebiusBudget(tmp_path / "ledger.jsonl")
+    class Client:
+        async def post(self, *args, **kwargs):
+            if http_error:
+                return SimpleNamespace(is_success=False, status_code=503, json=lambda: {})
+            raise TimeoutError("no reply")
+    limits = SimpleNamespace(max_tokens=32, request_timeout=1)
+    with pytest.raises((protocol.RequestError, TimeoutError)):
+        asyncio.run(protocol.provider_turn(Client(), [], [], limits, 1, budget, "session-a/1", {}, None))
+    assert not budget.stopped and not budget.held and budget.unknown_nusd == protocol.request_bound(32)
+    serial = asyncio.run(budget.reserve("session-b/1", 32))
+    asyncio.run(budget.settle(serial, {"prompt_tokens": 10, "completion_tokens": 3}, 32))
+    assert budget.settled > 0 and budget.committed == budget.settled + protocol.request_bound(32)
+    assert protocol.NebiusBudget(budget.path).stats() == budget.stats()
+    budget.cap = budget.committed
+    with pytest.raises(protocol.BudgetStop):
+        asyncio.run(asyncio.wait_for(budget.reserve("session-c/1", 32), 0.5))
 
 
 def trial_receipts(root):
@@ -236,7 +253,7 @@ def test_observed_cost_and_distinct_session_export(release):
     assert measurement["hf_minutes"] == 21 and measurement["hf_compute_nusd"] == 21 * hosts.HF_MINUTE_NUSD
     hf = collection.full_budget(measurement, 134, "sft")
     modal = collection.full_budget(measurement, 111, "check")
-    assert hf["nebius_cap_nusd"] + modal["nebius_cap_nusd"] == 245 * protocol.usage_cost(usage, 8192)
+    assert hf["nebius_cap_nusd"] + modal["nebius_cap_nusd"] == pytest.approx(1.3 * 245 * protocol.usage_cost(usage, 8192), abs=2)
     assert hf["timeout_seconds"] // 60 * hosts.HF_MINUTE_NUSD <= hf["compute_cap_nusd"]
     assert (modal["timeout_seconds"] + hosts.MODAL_OVERHEAD_SECONDS) * hosts.MODAL_SECOND_NUSD <= modal["compute_cap_nusd"]
     output = release / "all.jsonl"
@@ -270,6 +287,39 @@ def test_invalid_trial_cannot_supply_full_budget(release, change):
         lines(path, ledger)
     with pytest.raises(ValueError):
         receipts.measured_trial(state, cases, sweep, required=True)
+
+
+@pytest.mark.parametrize("scored", [26, 27, 30])
+@pytest.mark.parametrize("timed_out", [False, True])
+def test_partial_trial_exports_and_gate_uses_grades(release, scored, timed_out):
+    state, cases, sweep, _ = trial_receipts(release)
+    results = state / "results"
+    for case in cases[scored:]:
+        path = results / "deepseek" / (case["session_id"] + ".json.gz")
+        if timed_out:
+            path.rename(path.with_suffix(".partial"))
+        else:
+            entry = json.loads(gzip.decompress(path.read_bytes()))
+            entry.update(scored=False, request_failures=1)
+            path.write_bytes(gzip.compress(protocol.encoded(entry)))
+    summary = results / "deepseek.summary.json"
+    complete = results / "completed.json"
+    if timed_out:
+        summary.rename(summary.with_suffix(".partial"))
+        complete.rename(complete.with_suffix(".partial"))
+        (results / "nebius-spend.json").rename(results / "spend.partial")
+        meter = state / "meter.json"
+        save(meter, dict(receipts.read(meter), status="ERROR", timed_out=True))
+    else:
+        counts = dict(receipts.read(summary), valid=scored >= 27, scored=scored, failed_requests=30-scored)
+        save(summary, counts)
+        save(complete, dict(receipts.read(complete), valid=counts["valid"], arms={"deepseek": counts}))
+    assert receipts.export_sessions(state / "export.jsonl", [(state, cases)]) == scored
+    if scored >= 27:
+        assert receipts.measured_trial(state, cases, sweep, required=True)["sessions"] == scored
+    else:
+        with pytest.raises(ValueError, match="27 required"):
+            receipts.measured_trial(state, cases, sweep, required=True)
 
 
 def test_hf_submission_uses_one_bounded_cpu_job(tmp_path, monkeypatch):
@@ -327,7 +377,7 @@ def test_worker_archives_the_unreasoned_tool_call_and_closing_reply(tmp_path, mo
     monkeypatch.setattr(protocol, "OUTPUT", tmp_path)
     (tmp_path / "deepseek").mkdir()
     action = [{"type": "function", "id": "call-1", "function": {"name": "list_files", "arguments": "{}"}}]
-    final = reply("finished", [])
+    final = reply(None, [])
     final["choices"][0]["message"]["content"] = "Tests cover it."
     responses = iter([reply(None, action, "tool_calls"), final])
     class Client:
@@ -364,5 +414,7 @@ def test_worker_archives_the_unreasoned_tool_call_and_closing_reply(tmp_path, mo
     assert record["reasoning_valid"] and not record["all_turns_reasoning"] and record["builder_eligible_turns"] == 2
     archived = json.loads(gzip.decompress((tmp_path / "deepseek" / (case["session_id"] + ".json.gz")).read_bytes()))
     assert archived["messages"][2]["tool_calls"] == action and archived["messages"][2]["reasoning_status"] == "missing_tool_call"
+    assert archived["messages"][-1]["reasoning_status"] == "missing" and not budget.stopped
     assert archived["turn_stats"][0]["usable_turn"] and archived["turn_stats"][0]["raw_thinking"] == {"reasoning_content": None}
-    assert runner.readout([case], [record])["valid"]
+    summary = runner.readout([case], [record])
+    assert summary["valid"] and summary["missing_no_call_reasoning"] == summary["missing_tool_call_reasoning"] == 1

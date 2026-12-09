@@ -154,14 +154,16 @@ def trial_budget(root):
 
 
 def full_budget(measured, count, stage):
-    nebius = measured["nebius_nusd"] * count // measured["sessions"]
-    compute = measured["hf_compute_nusd"] * count // measured["sessions"]
+    divisor = 10 * measured["sessions"]
+    projected = measured["nebius_nusd"] * count
+    nebius = (13 * projected + divisor - 1) // divisor
+    compute = (13 * measured["hf_compute_nusd"] * count + divisor - 1) // divisor
     if stage == "sft":
         seconds = (compute // hosts.HF_MINUTE_NUSD) * 60
     else:
         seconds = compute // hosts.MODAL_SECOND_NUSD - hosts.MODAL_OVERHEAD_SECONDS
-    if seconds < 1 or nebius < request_bound(8192):
-        raise ValueError("trial-derived budget cannot reserve one rollout request and its host")
+    if seconds < 1:
+        raise ValueError("trial-derived budget cannot reserve its host")
     return {"nebius_cap_nusd": nebius, "compute_cap_nusd": compute, "timeout_seconds": seconds}
 
 
@@ -225,17 +227,17 @@ def run(args):
     if args.pull or args.status:
         hosts.pull(state, args.repo, args.bucket, status_only=args.status)
         return
-    measured = None
-    if args.phase == "full":
-        measured = receipts.measured_trial(args.trial or base / "trial-sft", trial, sweeps["sft"],
-                                           required=args.launch or args.stage_inputs or args.sessions or args.trial is not None)
     if args.sessions:
         groups = [(args.trial or base / "trial-sft", trial)]
         if args.phase == "full":
             groups.extend((base / f"full-{stage}", cases) for stage, cases in tasks.items())
         count = receipts.export_sessions(args.sessions, groups)
-        print(json.dumps({"sessions": count, "output": str(args.sessions)}))
+        print(json.dumps({"exported": count, "scheduled": sum(len(c) for _, c in groups), "output": str(args.sessions)}))
         return
+    measured = None
+    if args.phase == "full":
+        measured = receipts.measured_trial(args.trial or base / "trial-sft", trial, sweeps["sft"],
+                                           required=args.launch or args.stage_inputs or args.trial is not None)
     prepared = {}
     for stage, cases in tasks.items():
         budget = (trial_budget(root) if args.phase == "trial" else
@@ -244,6 +246,8 @@ def run(args):
         prepared[stage] = (plan, files)
     if args.launch or args.stage_inputs:
         plan, files = prepared[args.stage]
+        if plan["nebius_cap_nusd"] < request_bound(8192):
+            raise ValueError("the proposed cap cannot cover one provider request reservation")
         state.mkdir(parents=True, exist_ok=True)
         if (state / "submission.json").exists():
             raise ValueError("a submission for this collection already exists")
@@ -257,6 +261,10 @@ def run(args):
         result["hosts"][HOSTS[stage]] = {"scheduled": len(plan["tasks"]), "grader": plan["commit"],
             "kinds": dict(Counter(t["kind"] for t in plan["tasks"])), "nebius_cap_nusd": plan.get("nebius_cap_nusd"),
             "compute_cap_nusd": plan.get("compute_cap_nusd"), "timeout_seconds": plan.get("timeout_seconds")}
+        if measured:
+            projected = math.ceil(measured["nebius_nusd"] * len(plan["tasks"]) / measured["sessions"])
+            result["hosts"][HOSTS[stage]]["reservation_shortfall_at_projected_spend_nusd"] = max(
+                0, projected + request_bound(8192) - plan["nebius_cap_nusd"])
     print(json.dumps(result, indent=2))
 
 

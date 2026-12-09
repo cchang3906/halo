@@ -11,7 +11,7 @@ from pathlib import Path
 
 from ci_maintainer.choice_report import choice_scores, rows
 from ci_maintainer.choice_split import CATEGORIES
-from ci_maintainer.collection.protocol import RECIPE
+from ci_maintainer.collection.protocol import RECIPE, SESSION_SECONDS
 from ci_maintainer.environment import MaintainerEnvironment, UnprivilegedSandbox
 from ci_maintainer.network import install_strace
 from ci_maintainer.sweep_admission import verify_dataset, verify_evaluation_roster
@@ -26,7 +26,6 @@ from scripts.cli_arguments import add_openai_endpoint_args
 from scripts.environments.inference.eval_env import configure_cli_logging, parse_args, run_generic_env_eval
 
 WORKERS = 16
-SESSION_SECONDS = 25 * 60
 ROOT = Path(__file__).resolve().parents[1]
 LABELS = ROOT / "ci_maintainer/tasks/choice-split.jsonl"
 session_deadline = ContextVar("ci_maintainer_eval_deadline")
@@ -79,7 +78,7 @@ async def score_sessions(dataset, labels, seed, env, rollout, client):
                         extra_body={"seed": task_seed(seed, key)},
                     )
                 if time.monotonic() >= session_deadline.get():
-                    return key, None, "timed_out"
+                    return key, {"verdict": "timed_out"}, "timed_out"
                 grade = trajectory.info.get("grade")
                 if (
                     trajectory.episode_invalid
@@ -91,7 +90,9 @@ async def score_sessions(dataset, labels, seed, env, rollout, client):
                     return key, None, "unscored"
                 return key, grade, "scored"
             except TimeoutError:
-                return key, None, "timed_out"
+                if time.monotonic() >= session_deadline.get():
+                    return key, {"verdict": "timed_out"}, "timed_out"
+                return key, None, "unscored"
             except Exception:
                 return key, None, "unscored"
             finally:

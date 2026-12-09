@@ -125,7 +125,8 @@ async def test_sixteen_slots_and_equal_kind_headline(monkeypatch):
     assert scores["macro_success"] == pytest.approx((1 / 16 + 1) / 3)
 
 
-async def test_session_timeout_cancels_and_preserves_missing_denominator(monkeypatch):
+@pytest.mark.parametrize("host_error", [True, False])
+async def test_session_timeout_counts_as_zero_only_at_deadline(monkeypatch, host_error):
     rows, labels = cohort(["needs_test", "speed", "covered"])
     cancelled = []
 
@@ -135,22 +136,28 @@ async def test_session_timeout_cancels_and_preserves_missing_denominator(monkeyp
                 await asyncio.Event().wait()
             finally:
                 cancelled.append(context["id"])
-        if context["id"] == "1":
-            raise RuntimeError("fixture host error")
+        if context["id"] == "1" and host_error:
+            raise TimeoutError("fixture connection timeout")
         return SimpleNamespace(
             episode_invalid=False,
             info={"grade": {"verdict": "covered", "reviewed_cover": True, "network_trace_missing": False}},
         )
 
     assert evaluation.SESSION_SECONDS == 1500
+    contract = evaluation.TrainingContract.load(str(evaluation.ROOT / evaluation.RECIPE))
+    assert contract.async_config.episode_timeout == evaluation.SESSION_SECONDS
     monkeypatch.setattr(evaluation, "SESSION_SECONDS", 0.05)
     monkeypatch.setattr(evaluation, "run_episode", episode)
     scores = await evaluation.score_sessions(rows, labels, 12, None, None, None)
     assert cancelled == ["0"]
-    assert scores["needs_test"]["timed_out"] == scores["needs_test"]["unscored_sessions"] == 1
-    assert scores["speed"]["timed_out"] == 0 and scores["speed"]["unscored_sessions"] == 1
+    assert scores["needs_test"]["timed_out"] == scores["needs_test"]["scored_prs"] == 1
+    assert scores["needs_test"]["unscored_sessions"] == scores["needs_test"]["success"] == 0
+    assert scores["speed"]["timed_out"] == 0 and scores["speed"]["unscored_sessions"] == int(host_error)
     assert scores["covered"]["credited_prs"] == 1
-    assert scores["macro_success"] is None
+    if host_error:
+        assert scores["macro_success"] is None
+    else:
+        assert scores["macro_success"] == pytest.approx(1 / 3)
 
 
 def test_deadline_ends_blocking_subprocess_even_before_start_marker(tmp_path):
@@ -233,7 +240,8 @@ def test_scripted_sample_retries_and_releases_only_counts(tmp_path):
     assert "private" not in json.dumps(result) and "expired" not in json.dumps(result)
 
 
-def test_score_command_verifies_roster_pins_recipe_and_emits_one_aggregate(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("timeout", [True, False])
+def test_score_command_verifies_roster_pins_recipe_and_emits_one_aggregate(tmp_path, monkeypatch, capsys, timeout):
     rows, labels = cohort(["needs_test", "speed", "covered", "covered"])
     dataset, index = tmp_path / "tasks.jsonl", tmp_path / "labels.jsonl"
     dataset.write_bytes(b"".join((json.dumps(row) + "\n").encode() for row in rows))
@@ -278,7 +286,7 @@ def test_score_command_verifies_roster_pins_recipe_and_emits_one_aggregate(tmp_p
                 "0": [{"verdict": "catch", "clean_caught": {"P": True}}],
                 "1": [{"verdict": "no change"}],
                 "2": [{"verdict": "covered", "reviewed_cover": False}],
-                "3": [None],
+                "3": [{"verdict": "timed_out"} if timeout else None],
             },
             kinds,
         )
@@ -290,11 +298,12 @@ def test_score_command_verifies_roster_pins_recipe_and_emits_one_aggregate(tmp_p
         evaluation.score(
             ["--dataset", str(dataset), "--tasks-root", str(tmp_path), "--model", "fixture", "--seed", "3"]
         )
-        == 1
+        == int(not timeout)
     )
     report = json.loads(capsys.readouterr().out)
     assert report["dataset_sha256"] == checksum and report["sessions"] == 4 and report["workers"] == 16
-    assert report["seed"] == 3 and not report["complete"] and report["headline"] is None
+    assert report["seed"] == 3 and report["complete"] == timeout
+    assert report["headline"] == (pytest.approx(1 / 3) if timeout else None)
     assert [report["by_kind"][kind]["success"] for kind in final_sample.CATEGORIES] == [1, 0, 0]
 
 

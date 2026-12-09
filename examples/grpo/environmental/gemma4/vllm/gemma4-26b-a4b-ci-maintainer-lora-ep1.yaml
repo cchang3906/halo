@@ -40,7 +40,7 @@ rollout_server_configs:
 rollout_connection_timeout: 180.0
 request_timeout: 600.0
 max_retries: 1
-episode_timeout: 2700
+episode_timeout: 1500
 
 rollout_temperature: 1.0
 rollout_top_p: 1.0

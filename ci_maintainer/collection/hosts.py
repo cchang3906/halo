@@ -136,7 +136,10 @@ def pull(state, repo, bucket, *, status_only=False):
                      for entry in api.list_bucket_tree(bucket, prefix.rstrip("/"), recursive=True)
                      if hasattr(entry, "size") and entry.path.startswith(prefix)]
         api.download_bucket_files(bucket, downloads, raise_on_missing_files=True)
-        meter = {"group": job["group"], "id": job["id"], "status": info.status.stage, "started_at": info.started_at.isoformat(),
+        detail = (info.status.message or "").lower()
+        meter = {"group": job["group"], "id": job["id"], "status": info.status.stage,
+                     "timed_out": any(word in detail for word in ("time limit", "timed out", "timeout", "deadline exceeded")),
+                     "started_at": info.started_at.isoformat(),
                      "finished_at": info.finished_at.isoformat(), "minute_nusd": job["minute_nusd"]}
         write_json(state / "meter.json", meter)
     else:

@@ -10,6 +10,8 @@ GEMMA_REVISION = "4d7ae4984b7db7de8f8457170b3f1a419ee76d52"
 NEBIUS = "deepseek-ai/DeepSeek-V4-Pro-0813"
 CONTEXT_TOKENS = 1_048_576
 NEBIUS_CAP = 12_000_000_000
+TRIAL_MIN_SCORED = 27
+SESSION_SECONDS = 25 * 60
 INPUT_RATE, CACHE_RATE, OUTPUT_RATE = 1320, 40, 3960
 RECIPE = "examples/grpo/environmental/gemma4/vllm/gemma4-26b-a4b-ci-maintainer-lora-ep1.yaml"
 TEMPLATE = "jinja-templates/gemma4/gemma4-reasoning-effort.jinja"
@@ -105,6 +107,10 @@ async def provider_turn(client, messages, tools, limits, seed, budget, key, trac
     trace.update(request_dispatched=True, ledger_request=serial)
     try:
         response = await request(client, "/v1/chat/completions", body, limits.request_timeout)
+    except (Exception, asyncio.CancelledError):
+        await budget.unknown(serial)
+        raise
+    try:
         if response.get("service_tier") not in (None, "default"):
             raise RequestError("Nebius returned a different tier")
         cost = await budget.settle(serial, response.get("usage") or {}, limits.max_tokens) / 1e9
@@ -123,14 +129,12 @@ async def provider_turn(client, messages, tools, limits, seed, budget, key, trac
         if type(usage.get("completion_tokens")) is not int or type(usage.get("prompt_tokens")) is not int:
             raise RequestError("provider response did not report usage")
         trace["reasoning_status"] = reasoning_status(trace["reasoning_present"], gen.tool_calls)
-        if trace["reasoning_status"] == "missing":
-            await budget.stop()
-        if gen.finish_reason == "abort":
-            raise RequestError("provider aborted generation")
-        return gen
-    except BaseException:
+    except Exception:
         await budget.stop()
         raise
+    if gen.finish_reason == "abort":
+        raise RequestError("provider aborted generation")
+    return gen
 
 
 class BudgetStop(RuntimeError):
@@ -142,6 +146,7 @@ class NebiusBudget:
         self.path = path
         self.cap = cap
         self.settled = 0
+        self.unknown_nusd = 0
         self.held = {}
         self.stopped = False
         self.new_id = 0
@@ -153,6 +158,8 @@ class NebiusBudget:
                 self.new_id = max(self.new_id, serial)
                 if item["event"] == "reserve":
                     self.held[serial] = item["bound_nusd"]
+                elif item["event"] == "unknown":
+                    self.unknown_nusd += self.held.pop(serial)
                 elif item["event"] == "settle":
                     held = self.held.pop(serial)
                     if not 0 <= item["charge_nusd"] <= held:
@@ -167,7 +174,7 @@ class NebiusBudget:
 
     @property
     def committed(self):
-        return self.settled + sum(self.held.values())
+        return self.settled + self.unknown_nusd + sum(self.held.values())
 
     def append(self, item):
         with self.path.open("ab", buffering=0) as stream:
@@ -178,7 +185,7 @@ class NebiusBudget:
         bound = request_bound(max_tokens)
         async with self.changed:
             while not self.stopped and self.committed + bound > self.cap:
-                if self.settled + bound > self.cap:
+                if self.settled + self.unknown_nusd + bound > self.cap:
                     raise BudgetStop("Nebius budget cannot cover the next request")
                 await self.changed.wait()
             if self.stopped:
@@ -202,13 +209,21 @@ class NebiusBudget:
 
     async def stop(self):
         async with self.changed:
+            write_json(self.path.with_name("provider-invalid.json"), {"serial": self.new_id})
             self.stopped = True
+            self.changed.notify_all()
+
+    async def unknown(self, serial):
+        async with self.changed:
+            self.append({"event": "unknown", "serial": serial})
+            self.unknown_nusd += self.held.pop(serial)
             self.changed.notify_all()
 
     def stats(self):
         return {
             "cap_usd": self.cap / 1e9,
             "accounted_usd": self.settled / 1e9,
+            "unknown_max_usd": self.unknown_nusd / 1e9,
             "in_flight_or_unresolved_usd": sum(self.held.values()) / 1e9,
             "committed_upper_usd": self.committed / 1e9,
             "reservations": self.new_id,
