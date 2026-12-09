@@ -8,6 +8,7 @@ import sys
 import threading
 from functools import partial
 from http.server import HTTPServer, SimpleHTTPRequestHandler
+from types import SimpleNamespace
 
 import pytest
 from openai import OpenAI
@@ -130,6 +131,22 @@ def test_uid_lease_is_shared_between_workers_and_released(monkeypatch, tmp_path)
     finally:
         lease.close()
     assert in_worker() == owner.uid
+
+
+def test_leased_uid_gets_one_passwd_entry_and_stays_leasable(monkeypatch, tmp_path):
+    passwd = tmp_path / "passwd"
+    passwd.write_text("root:x:0:0:root:/root:/bin/bash\n")
+    monkeypatch.setattr(maintainer, "UID_LEASES", tmp_path / "leases")
+    monkeypatch.setattr(maintainer, "PASSWD", passwd)
+    monkeypatch.setattr(maintainer.pwd, "getpwall", lambda: [SimpleNamespace(pw_name=f[0], pw_uid=int(f[2]))
+                                                           for f in (s.split(":") for s in passwd.read_text().splitlines())])
+    owner, lease = maintainer.lease_uid()
+    lease.close()
+    entry = f"ci-{owner.uid}:x:{owner.uid}:{owner.uid}::/nonexistent:/usr/sbin/nologin"
+    assert passwd.read_text().splitlines()[1:] == [entry]
+    again, lease = maintainer.lease_uid()
+    lease.close()
+    assert again.uid == owner.uid and passwd.read_text().splitlines()[1:] == [entry]
 
 
 @needs_root

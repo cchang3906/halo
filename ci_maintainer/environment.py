@@ -63,6 +63,7 @@ REMINDER_TEST_LIMIT = 20
 UID_BASE = 60_001
 UID_LIMIT = 61_184
 UID_LEASES = Path('/run/halo-ci-maintainer-uids')
+PASSWD = Path('/etc/passwd')
 
 
 def successful_grade(report):
@@ -99,7 +100,7 @@ def owned_processes(uid, stop=False):
 
 def lease_uid():
     UID_LEASES.mkdir(mode=0o700, exist_ok=True)
-    registered = {u.pw_uid for u in pwd.getpwall()} | {g.gr_gid for g in grp.getgrall()}
+    registered = {u.pw_uid for u in pwd.getpwall() if u.pw_name != f'ci-{u.pw_uid}'} | {g.gr_gid for g in grp.getgrall()}
     for uid in range(UID_BASE, UID_LIMIT):
         if uid in registered:
             continue
@@ -109,6 +110,9 @@ def lease_uid():
             lease.seek(0)
             stale = lease.read()
             if not (stale and os.path.lexists(stale)) and not owned_processes(uid):
+                if all(u.pw_uid != uid for u in pwd.getpwall()):
+                    with PASSWD.open('a') as passwd:
+                        passwd.write(f'ci-{uid}:x:{uid}:{uid}::/nonexistent:/usr/sbin/nologin\n')
                 return Owner(uid, uid), lease
         except BlockingIOError:
             pass
