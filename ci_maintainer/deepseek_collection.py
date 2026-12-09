@@ -31,6 +31,7 @@ HOSTS = {"sft": "hf-job", "check": "modal-cpu", "reassigned": "hf-job"}
 REPEATS = {"needs_test": 1, "covered": 2}
 MAX_ACTIVE = 4
 TOPUP_DISPATCH_LIMIT_NUSD = 7_120_000_000
+TOPUP_MINUTES = {"sft": 80, "reassigned": 60, "check": 50}
 WORKER_FILES = ("protocol.py", "prepare.py", "runner.py")
 
 
@@ -180,24 +181,27 @@ def full_budget(measured, count, stage, *, topup=False):
     divisor = 10 * measured["sessions"]
     projected = measured["nebius_nusd"] * count
     nebius = (13 * projected + divisor - 1) // divisor
+    if topup:
+        minutes = TOPUP_MINUTES[stage]
+        seconds = minutes * 60
+        budget = {"timeout_seconds": seconds, "nebius_dispatch_cutoff_nusd": nebius,
+                  "nebius_cap_nusd": nebius + min(count, MAX_ACTIVE) * request_bound(8192)}
+        if HOSTS[stage] == "hf-job":
+            budget["compute_cap_nusd"] = minutes * hosts.HF_MINUTE_NUSD
+        else:
+            budget["nonpreemptible"] = True
+            rate = hosts.MODAL_SECOND_NUSD * hosts.MODAL_NONPREEMPTIBLE_MULTIPLIER
+            budget["compute_cap_nusd"] = (seconds + hosts.MODAL_OVERHEAD_SECONDS) * rate
+        return budget
+
     compute = (13 * measured["hf_compute_nusd"] * count + divisor - 1) // divisor
-    budget = {"nebius_cap_nusd": nebius}
     if HOSTS[stage] == "hf-job":
         seconds = (compute // hosts.HF_MINUTE_NUSD) * 60
     else:
-        rate = hosts.MODAL_SECOND_NUSD
-        if topup:
-            budget["nonpreemptible"] = True
-            rate *= hosts.MODAL_NONPREEMPTIBLE_MULTIPLIER
-            compute = min(compute * hosts.MODAL_NONPREEMPTIBLE_MULTIPLIER, 1_100_000_000)
-        seconds = compute // rate - hosts.MODAL_OVERHEAD_SECONDS
+        seconds = compute // hosts.MODAL_SECOND_NUSD - hosts.MODAL_OVERHEAD_SECONDS
     if seconds < 1:
         raise ValueError("trial-derived budget cannot reserve its host")
-    budget.update(compute_cap_nusd=compute, timeout_seconds=seconds)
-    if topup:
-        budget["nebius_dispatch_cutoff_nusd"] = nebius
-        budget["nebius_cap_nusd"] += min(count, MAX_ACTIVE) * request_bound(8192)
-    return budget
+    return {"nebius_cap_nusd": nebius, "compute_cap_nusd": compute, "timeout_seconds": seconds}
 
 
 def grader_commit(repo, sweep):

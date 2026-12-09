@@ -441,11 +441,8 @@ def test_topup_can_keep_four_requests_in_flight_until_its_dispatch_cutoff(tmp_pa
     capped = collection.full_budget(measured, sessions, stage, topup=True)
     bound = protocol.request_bound(8192)
     cutoff = original["nebius_cap_nusd"]
-    expected = dict(original, nebius_cap_nusd=cutoff + 4 * bound, nebius_dispatch_cutoff_nusd=cutoff)
-    if stage == "check":
-        expected.update(nonpreemptible=True, compute_cap_nusd=3 * original["compute_cap_nusd"])
-        assert capped["timeout_seconds"] == 1277
-    assert capped == expected
+    assert capped["nebius_cap_nusd"] == cutoff + 4 * bound
+    assert capped["nebius_dispatch_cutoff_nusd"] == cutoff
     assert collection.full_budget(measured, 1, stage, topup=True)["nebius_cap_nusd"] == collection.full_budget(measured, 1, stage)["nebius_cap_nusd"] + bound
     budget = protocol.NebiusBudget(tmp_path / "ledger.jsonl", capped["nebius_cap_nusd"], dispatch_cutoff=cutoff)
     budget.settled = cutoff - 1
@@ -467,11 +464,17 @@ def test_topup_can_keep_four_requests_in_flight_until_its_dispatch_cutoff(tmp_pa
     assert not budget.held and budget.stats()["dispatch_cutoff_reached"] and budget.new_id == 4
 
 
-def test_larger_modal_topup_stays_inside_approved_compute_cap():
+@pytest.mark.parametrize(("stage", "minutes"), [("sft", 80), ("reassigned", 60), ("check", 50)])
+def test_covered_topup_uses_fixed_host_time_and_prices_it(stage, minutes):
     measured = dict(sessions=30, nebius_nusd=3_156_163_360, hf_compute_nusd=766_682_000)
-    plan = collection.full_budget(measured, 12, "check", topup=True)
-    assert plan["compute_cap_nusd"] == 1_100_000_000
-    assert (plan["timeout_seconds"] + hosts.MODAL_OVERHEAD_SECONDS) * 3 * hosts.MODAL_SECOND_NUSD <= plan["compute_cap_nusd"]
+    for count in (1, 25):
+        plan = collection.full_budget(measured, count, stage, topup=True)
+        assert plan["timeout_seconds"] == minutes * 60
+        if stage == "check":
+            assert plan["nonpreemptible"]
+            assert plan["compute_cap_nusd"] == (50 * 60 + hosts.MODAL_OVERHEAD_SECONDS) * 3 * hosts.MODAL_SECOND_NUSD
+        else:
+            assert plan["compute_cap_nusd"] == minutes * hosts.HF_MINUTE_NUSD
 
 
 @pytest.mark.parametrize("unknown", [False, True])
@@ -669,7 +672,8 @@ def test_modal_submission_uses_prior_hf_secret_and_single_worker(tmp_path, monke
             **collection.full_budget(measured, 11, "check", topup=phase == "topup")}
     hosts.launch(tmp_path, tmp_path, "unused", plan, {"plan.json": b"fixture"})
     config = app.function.call_args.kwargs
-    assert config["max_containers"] == 1 and config["retries"] == 0 and config["timeout"] == 1277
+    assert config["max_containers"] == 1 and config["retries"] == 0
+    assert config["timeout"] == (3000 if phase == "topup" else 1277)
     assert config.get("nonpreemptible", False) is (phase == "topup")
     assert config["cpu"] == (16, 16) and config["memory"] == (24576, 32768)
     modal.Secret.from_name.assert_called_once_with("huggingface-secret")
