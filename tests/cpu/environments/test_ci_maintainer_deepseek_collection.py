@@ -84,7 +84,7 @@ def test_full_counts_matching_trial_inside_quotas(release):
     trial, _, _, cohort = collection.schedule(release, "trial")
     full, _, sweep, credited = collection.schedule(release, "full")
     assert credited == trial["sft"] == cohort
-    assert len(cohort) == 30 and len(full["sft"]) == 37 and len(full["check"]) == 4
+    assert len(cohort) == 30 and len(full["sft"]) == 19 and len(full["check"]) == 3
     assert {case["kind"] for cases in full.values() for case in cases} == {"needs_test", "covered"}
     all_slots = cohort + full["sft"] + full["check"]
     assert len({(s["id"], s["seed"]) for s in all_slots}) == len(all_slots)
@@ -138,7 +138,7 @@ def test_worker_plan_uses_committed_runtime_and_a_separate_admission_pin(release
     assert files["runner.py"] == f"{plan['commit']}:ci_maintainer/collection/runner.py".encode()
     original = next(case for case in trial if case["id"] == "sft-12")
     planned = [case for case in plan["tasks"] if case["id"] == "sft-12"]
-    assert len(planned) == 2 and all(case["original_archive_sha256"] == original["archive_sha256"] for case in planned)
+    assert len(planned) == 1 and planned[0]["original_archive_sha256"] == original["archive_sha256"]
     assert files["tasks/sft-12.tgz"] == repaired["sft-12"]
 
 
@@ -191,7 +191,7 @@ def test_dry_cli_has_no_provider_dependencies(release, monkeypatch, capsys):
         result = json.loads(capsys.readouterr().out)
         assert result["player"] == protocol.NEBIUS and result["trial_sessions"] == 30
         if phase == "full":
-            assert result["total_sessions"] == 71 and result["hosts"]["modal-cpu"]["nebius_cap_nusd"] is None
+            assert result["total_sessions"] == 52 and result["hosts"]["modal-cpu"]["nebius_cap_nusd"] is None
     monkeypatch.setattr(sys, "argv", ["deepseek_collection", "full", "--root", str(release), "--launch"])
     with pytest.raises(ValueError, match="terminal HF job receipt"):
         collection.main()

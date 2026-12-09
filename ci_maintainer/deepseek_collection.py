@@ -25,7 +25,7 @@ from ci_maintainer.sweep_admission import verify_dataset
 
 REPO = Path(__file__).resolve().parents[1]
 HOSTS = {"sft": "hf-job", "check": "modal-cpu"}
-REPEATS = {"needs_test": 1, "covered": 3}
+REPEATS = {"needs_test": 1, "covered": 2}
 WORKER_FILES = ("protocol.py", "prepare.py", "runner.py")
 
 
