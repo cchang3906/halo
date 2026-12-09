@@ -118,6 +118,13 @@ def test_preexisting_red_has_no_penalty_and_changed_test_has_no_addition_cost(sc
     assert report["verdict"] == "catch" and report["score"] == 1
 
 
+def test_recorded_test_the_file_alone_does_not_run_is_not_charged_to_a_comment(scripted):
+    play, task = scripted
+    (task / "base-outcomes.json").write_text(json.dumps({"test_inherited::test_existing": "passed", "test_inherited::test_suite_only": "passed"}))
+    report = play(INHERITED + "\n# CI sweep control\n", name="test_inherited.py")
+    assert report["restored_files"] == [] and report["train_reward"] == 0 and not report["base_tests_missing"]
+
+
 def test_existing_catches_and_false_alarms_do_not_belong_to_an_added_test(scripted):
     play, task = scripted
     inherited = ("def test_existing():\n    from pathlib import Path\n"

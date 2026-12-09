@@ -214,7 +214,7 @@ def _grade(spec, plugins):
         raise RuntimeError('the inherited tests could not be measured')
     original_items = observations.get('original', {})
     inherited = set(reference) | set(current)
-    expected = {k for k in reference if any(covers(t, k) for t in targets)} | set(current)
+    expected = {k for k in reference if any(covers(t, k) for t in targets if t not in original_targets)} | set(current)
     before = {**reference, **current}
     report['existing_red_before'] = sorted(k for k in expected if before[k] in BAD)
 
