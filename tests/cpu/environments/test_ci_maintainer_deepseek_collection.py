@@ -211,6 +211,11 @@ def test_unreadable_json_keeps_the_next_session_runnable(tmp_path):
     assert budget.unknown_nusd == protocol.request_bound(32) and not budget.held
 
 
+@pytest.mark.parametrize(("header", "expected"), [("3600", 10), ("10", 10), ("3", 3), ("0", 0), ("", 1)])
+def test_provider_retry_wait(header, expected):
+    assert protocol.ProviderHTTPError(429, [], header, {}).retry_after == expected
+
+
 @pytest.mark.parametrize("failure", ["connect", "rate", "busy", "read", "overload", "zero_usage", "billed_error"])
 def test_transient_retry_is_bounded_and_audited(tmp_path, failure):
     attempts = []

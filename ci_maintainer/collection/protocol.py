@@ -17,6 +17,7 @@ CONTEXT_TOKENS = 1_048_576
 NEBIUS_CAP = 12_000_000_000
 TRIAL_MIN_SCORED = 27
 SESSION_SECONDS = 25 * 60
+MAX_RETRY_WAIT_SECONDS = 10
 INPUT_RATE, CACHE_RATE, OUTPUT_RATE = 1320, 40, 3960
 RECIPE = "examples/grpo/environmental/gemma4/vllm/gemma4-26b-a4b-ci-maintainer-lora-ep1.yaml"
 TEMPLATE = "jinja-templates/gemma4/gemma4-reasoning-effort.jinja"
@@ -95,7 +96,7 @@ class ProviderHTTPError(RequestError):
     def __init__(self, status, known, retry_after, data):
         super().__init__(f"HTTP {status}; mentioned parameters: {', '.join(known)}")
         self.status = status
-        self.retry_after = int(retry_after) if retry_after.isdecimal() else 1
+        self.retry_after = min(int(retry_after), MAX_RETRY_WAIT_SECONDS) if retry_after.isdecimal() else 1
         self.usage = data.get("usage")
         route = data.get("model")
         standard = data.get("service_tier") in (None, "default")
