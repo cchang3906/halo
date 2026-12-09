@@ -84,6 +84,26 @@ def test_one_stage_lists_the_commits_of_its_admitted_receipts(tmp_path):
     assert (manifest['commit'], manifest['commits']) == ('abc', ['abc','def'])
 
 
+def test_grpo_manifest_excludes_budget_held_passes(tmp_path):
+    from ci_maintainer.monitored_baseline import verify_admission
+
+    inputs, receipts, release = [tmp_path / n for n in ('controls.jsonl', 'receipts', 'release')]
+    receipts.mkdir()
+    controls = []
+    for key in ('admitted', 'owkin__PyDESeq2-356'):
+        case = dict(row=dict(id=key, prompt='Review.'), category='speed', stage='grpo')
+        controls.append(case)
+        report = dict(id=key, status='passed', exact_archive_match=True, network_use=[], network_trace_missing=False)
+        (receipts / (key + '.json')).write_text(json.dumps(dict(
+            id=key, category='speed', stage='grpo', runner_kind='hf-job', network='monitored', commit='repair',
+            control_sha256=sweep_admission.control_hash(case), passed=True, attempts=[dict(passed=True, baseline=report)])))
+    inputs.write_text(''.join(json.dumps(c) + '\n' for c in controls))
+    sweep_admission.freeze(inputs, receipts, release, 'repair')
+    path = release / 'grpo-monitored-tasks.jsonl'
+    verify_admission(str(path))
+    assert sweep_admission.verify_dataset(path, {'grpo'}) == {'admitted'}
+
+
 def test_comment_sweep_runs_each_file_alone_and_reports_original_red(tmp_path):
     for name in ("test_a.py","test_b.py"):
         (tmp_path/name).write_bytes(b"def test_old(): pass\r\n")

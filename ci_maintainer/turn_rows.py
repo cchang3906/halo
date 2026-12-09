@@ -4,7 +4,7 @@ from collections import Counter, defaultdict
 from itertools import islice
 from pathlib import Path
 
-from ci_maintainer.choice_split import balanced_order, repository_key
+from ci_maintainer.choice_split import SEALED_CHECK_SPEED, balanced_order, repository_key
 from ci_maintainer.sft_rows import attempted_source_write, jsonl, supervised
 from ci_maintainer.sweep_admission import verify_dataset
 
@@ -120,15 +120,34 @@ def main():
         parser.add_argument(name,type=Path)
     parser.add_argument('--model',default='google/gemma-4-26B-A4B-it')
     parser.add_argument('--seed',type=int,default=0)
+    parser.add_argument('--former-check-manifest', type=Path)
     args = parser.parse_args()
-    verify_dataset(args.manifest,{'sft'},network='monitored')
-    tasks = {r['id']:r for r in jsonl(args.manifest)}
     labels = {r['id']:r for r in jsonl(args.index)}
-    sweep = json.loads(args.manifest.with_suffix('.sweep.json').read_bytes())
-    pins = sweep.get('commits',[sweep['commit']])
+    tasks, provenance = {}, {}
+    manifests = [(args.manifest, 'sft', 'hf-job')]
+    primary = json.loads(args.manifest.with_suffix('.sweep.json').read_bytes())
+    former = args.former_check_manifest
+    if former is None and 'former_check_manifest' in primary:
+        former = args.manifest.with_name(primary['former_check_manifest'])
+    if former is not None:
+        manifests.append((former, 'check', 'modal-cpu'))
+    for manifest, stage, host in manifests:
+        verify_dataset(manifest, {stage}, runner_kind=host, network='monitored')
+        sweep = json.loads(manifest.with_suffix('.sweep.json').read_bytes())
+        if stage == 'check' and primary.get('former_check_sha256', sweep['dataset_sha256']) != sweep['dataset_sha256']:
+            raise ValueError('former check manifest differs from the SFT release')
+        pins = sweep.get('commits', [sweep['commit']])
+        for row in jsonl(manifest):
+            k = row['id']
+            label = labels[k]
+            if (k in tasks or k in SEALED_CHECK_SPEED or label['group'] != stage
+                    or not supervised(dict(label, group='sft'))):
+                raise ValueError(f'{k}: PR does not belong to this training manifest')
+            tasks[k] = row
+            provenance[k] = (host, pins)
     held = {repository_key(r) for r in load_from_disk(str(args.previous_dataset))['test']['repo']}
-    grpo = {repository_key(r['repo']) for r in labels.values() if r['group']=='grpo'}
-    if held & grpo:
+    grpo_ids = {k for k, label in labels.items() if label['group'] == 'grpo'}
+    if any(repository_key(labels[k]['repo']) in held for k in grpo_ids):
         raise ValueError('validation and GRPO repositories overlap')
     env = MaintainerEnvironment(network='monitored',sandbox_backend='local',reasoning_effort='low',max_turns=30)
     try:
@@ -138,7 +157,10 @@ def main():
     eligible = []
     for s in jsonl(args.sessions):
         k = s['id']
-        if (k not in tasks or not supervised(labels[k]) or s['commit'] not in pins or s['network']!='monitored'
+        if k in grpo_ids:
+            continue
+        if (k not in tasks or s['commit'] not in provenance[k][1] or s['network']!='monitored'
+                or (former is not None and s.get('runner_kind') != provenance[k][0])
                 or s['reasoning_effort']!='low' or s['tools']!=tools or s['messages'][0]!={'role':'system','content':prompt}):
             raise ValueError(f'{k}: session does not match the frozen SFT sweep and harness')
         text = json.dumps(s['messages'],ensure_ascii=False)
@@ -150,8 +172,6 @@ def main():
     pools = {'train':[], 'test':[]}
     for s in select_sessions(eligible,categories):
         k = s['id']
-        if repository_key(labels[k]['repo']) in grpo:
-            continue
         rows = list(session_turns(s,measure))
         repo = labels[k]['repo']
         for row in rows:

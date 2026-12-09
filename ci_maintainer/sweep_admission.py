@@ -1,9 +1,22 @@
 import argparse
 import hashlib
 import json
+from collections import Counter
 from pathlib import Path
 
 from ci_maintainer import replay_suite
+
+EVALUATION_RELEASE = Path(__file__).with_name("tasks") / "training-release.json"
+
+
+def verify_evaluation_roster(manifest, kinds):
+    expected = json.loads(EVALUATION_RELEASE.read_bytes())["groups"][manifest["stage"]]
+    ids = manifest["ids"]
+    if (manifest["dataset_sha256"] != expected["dataset_sha256"] or manifest["network"] != "monitored"
+            or manifest["runner_kind"] != expected["runner_kind"] or len(ids) != expected["admitted"]
+            or hashlib.sha256(("\n".join(ids) + "\n").encode()).hexdigest() != expected["ids_sha256"]
+            or Counter(kinds) != expected["kinds"]):
+        raise ValueError("Evaluation roster differs from the versioned release")
 
 
 def control_hash(item):
@@ -48,12 +61,13 @@ def freeze(controls, receipts, output, commit):
         name = 'grpo-monitored-tasks.jsonl' if stage == 'grpo' else stage+'-tasks.jsonl'
         path = output/name
         lines = [(r['id'], json.dumps(r,ensure_ascii=False).encode()) for r in rows]
+        ids = [key for key, _ in lines]
         if stage == 'grpo':
             from ci_maintainer.monitored_baseline import write_admission
-            write_admission(output, lines, monitored)
+            ids = write_admission(output, lines, monitored)
         else:
             path.write_bytes(b''.join(line+b'\n' for _,line in lines))
-        manifest = dict(stage=stage, commit=commit, commits=sorted(commits[stage]), ids=[r['id'] for r in rows],
+        manifest = dict(stage=stage, commit=commit, commits=sorted(commits[stage]), ids=ids,
                         runner_kind=hosts[stage], network=networks[stage], dataset_sha256=replay_suite.sha(path))
         path.with_suffix('.sweep.json').write_text(json.dumps(manifest)+'\n')
     (output/'drops.jsonl').write_text(''.join(json.dumps(r)+'\n' for r in drops))

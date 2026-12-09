@@ -1,6 +1,11 @@
 import json
+import sys
+from types import SimpleNamespace
 
 import pytest
+from datasets import Dataset, DatasetDict, load_from_disk
+
+from ci_maintainer import environment, turn_rows
 
 pytestmark = pytest.mark.cpu
 
@@ -58,6 +63,93 @@ def test_missing_network_evidence_cannot_select_a_session():
     s = sample(1)
     del s['grade']['network_trace_missing']
     assert select_sessions([s], {'p':'needs_test'}) == []
+
+
+@pytest.mark.parametrize(('include_grpo_session', 'validation_repo'), [
+    (False, 'validation'), (True, 'validation'), (True, 'shared'),
+])
+def test_export_splits_sft_and_grpo_by_pr(tmp_path, monkeypatch, include_grpo_session, validation_repo):
+    labels = [('a-1', 'shared', 'sft', 'needs_test'), ('a-2', 'shared', 'grpo', 'needs_test'),
+              ('b-1', 'b', 'sft', 'speed'), ('c-1', 'c', 'sft', 'covered'),
+              ('v-1', 'validation', 'sft', 'needs_test')]
+    index, manifest, sessions, previous, output = [tmp_path / name for name in
+                                                  ('index.jsonl', 'manifest.jsonl', 'sessions.jsonl', 'previous', 'out')]
+    index.write_text(''.join(json.dumps({'id': k, 'repo': r, 'group': g, 'category': c, 'held_out': False}) + '\n'
+                             for k, r, g, c in labels))
+    manifest.write_text(''.join(json.dumps({'id': k, 'answer': '[]'}) + '\n' for k, _, g, _ in labels if g == 'sft'))
+    manifest.with_suffix('.sweep.json').write_text(json.dumps({'commit': 'pin'}))
+    DatasetDict({'test': Dataset.from_dict({'repo': [validation_repo]})}).save_to_disk(str(previous))
+    prompt = {'role': 'system', 'content': 'Review the tests.'}
+    episodes = []
+    for task_id, _, group, category in labels:
+        if group == 'grpo' and not include_grpo_session:
+            continue
+        episode = dict(sample(1, category), id=task_id, commit='pin', network='monitored')
+        episode['messages'].insert(0, prompt)
+        episodes.append(episode)
+    sessions.write_text(''.join(json.dumps(s) + '\n' for s in episodes))
+    monkeypatch.setattr(turn_rows, 'verify_dataset', lambda *a, **kw: {'a-1', 'b-1', 'c-1', 'v-1'})
+    monkeypatch.setattr(environment, 'MaintainerEnvironment', lambda **kw: SimpleNamespace(
+        system_prompt=prompt['content'], get_tools_schema=lambda: [], close=lambda: None))
+    monkeypatch.setattr(turn_rows, 'turn_counter', lambda model: lambda messages, tools: 10)
+    monkeypatch.setattr(sys, 'argv', ['turn_rows', *map(str, (sessions, manifest, index, previous, output))])
+    if validation_repo == 'shared':
+        with pytest.raises(ValueError, match='validation and GRPO repositories overlap'):
+            turn_rows.main()
+        return
+    turn_rows.main()
+    dataset = load_from_disk(str(output))
+    assert sorted(dataset['train']['task_id']) == ['a-1', 'b-1', 'c-1']
+    assert list(dataset['test']['task_id']) == ['v-1']
+
+
+@pytest.mark.parametrize('fault', [None, 'wrong host', 'wrong commit', 'outside list', 'edited roster'])
+def test_former_check_export_only_accepts_the_admitted_modal_sessions(tmp_path, monkeypatch, fault):
+    from ci_maintainer import replay_suite
+
+    cases = [('need', 'sft', 'needs_test'), ('fast', 'sft', 'speed'), ('covered', 'check', 'covered'),
+             ('val', 'sft', 'needs_test'), ('outside', 'check', 'needs_test')]
+    index, sessions, previous, output = [tmp_path / n for n in ('index', 'sessions', 'previous', 'out')]
+    index.write_text(''.join(json.dumps(dict(id=k, repo=k, group=g, category=c, held_out=False)) + '\n'
+                             for k, g, c in cases))
+    modal = tmp_path / 'check-tasks.jsonl'
+    hf = tmp_path / 'sft-tasks.jsonl'
+    for path, stage, host, pins in [(modal, 'check', 'modal-cpu', ['old']), (hf, 'sft', 'hf-job', ['old', 'repair'])]:
+        ids = [k for k, g, _ in cases if g == stage and k != 'outside']
+        path.write_text(''.join(json.dumps(dict(id=k, answer='[]')) + '\n' for k in ids))
+        sweep = dict(ids=ids, stage=stage, runner_kind=host, commit=pins[-1], commits=pins,
+                     network='monitored', dataset_sha256=replay_suite.sha(path))
+        if stage == 'sft':
+            sweep.update(former_check_manifest=modal.name,
+                         former_check_sha256='changed' if fault == 'edited roster' else replay_suite.sha(modal))
+        path.with_suffix('.sweep.json').write_text(json.dumps(sweep))
+    DatasetDict({'test': Dataset.from_dict({'repo': ['val']})}).save_to_disk(str(previous))
+    prompt = dict(role='system', content='Review.')
+    episodes = []
+    for k, g, c in cases:
+        if k == 'outside' and fault != 'outside list':
+            continue
+        episode = dict(sample(1, c), id=k, network='monitored', commit='repair' if g=='sft' else 'old',
+                       runner_kind='hf-job' if g=='sft' else 'modal-cpu')
+        episode['messages'].insert(0, prompt)
+        if k == 'covered' and fault == 'wrong host':
+            episode['runner_kind'] = 'hf-job'
+        if k == 'covered' and fault == 'wrong commit':
+            episode['commit'] = 'repair'
+        episodes.append(episode)
+    sessions.write_text(''.join(json.dumps(s) + '\n' for s in episodes))
+    monkeypatch.setattr(environment, 'MaintainerEnvironment', lambda **kw: SimpleNamespace(
+        system_prompt=prompt['content'], get_tools_schema=lambda: [], close=lambda: None))
+    monkeypatch.setattr(turn_rows, 'turn_counter', lambda model: lambda m, t: 10)
+    monkeypatch.setattr(sys, 'argv', ['turn_rows', *map(str, (sessions, hf, index, previous, output))])
+    if fault:
+        with pytest.raises(ValueError, match='manifest differs|does not match'):
+            turn_rows.main()
+    else:
+        turn_rows.main()
+        dataset = load_from_disk(str(output))
+        assert sorted(dataset['train']['task_id']) == ['covered', 'fast', 'need']
+        assert list(dataset['test']['task_id']) == ['val']
 
 
 @pytest.mark.parametrize(('tool', 'reply', 'expected'), [

@@ -1,0 +1,281 @@
+import argparse
+import hashlib
+import json
+import math
+import re
+import subprocess
+from collections import Counter
+from pathlib import Path
+
+from ci_maintainer.choice_split import SEALED_CHECK_SPEED, repository_key
+from ci_maintainer.collection import hosts, receipts
+from ci_maintainer.collection.protocol import (
+    NEBIUS,
+    NEBIUS_CAP,
+    RECIPE,
+    TEMPLATE,
+    arm_seed,
+    digest,
+    encoded,
+    read_rows,
+    request_bound,
+)
+from ci_maintainer.sweep_admission import verify_dataset
+
+REPO = Path(__file__).resolve().parents[1]
+SCRIPTS = Path(__file__).resolve().parent / "collection"
+HOSTS = {"sft": "hf-job", "check": "modal-cpu"}
+REPEATS = {"needs_test": 1, "speed": 3, "covered": 3}
+WORKER_FILES = ("protocol.py", "prepare.py", "runner.py")
+
+
+def read(path):
+    return json.loads(path.read_bytes())
+
+
+def require_key(key):
+    if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", key):
+        raise ValueError(f"invalid task ID {key!r}")
+    return key
+
+
+def load_admitted(root, stage, index, packets):
+    host = HOSTS[stage]
+    path = root / "release" / f"{stage}-tasks.jsonl"
+    verify_dataset(path, {stage}, runner_kind=host, network="monitored")
+    sweep = read(path.with_suffix(".sweep.json"))
+    rows = {}
+    for row in read_rows(path):
+        key = require_key(row["id"])
+        label, packet = index[key], packets[key]
+        control = read(root / "release/packets/controls" / (key + ".json"))
+        if (key in rows or key in SEALED_CHECK_SPEED or label["group"] != stage or label["held_out"]
+                or not label["verified_for_assigned_category"] or label["category"] not in REPEATS
+                or (packet["stage"], packet["category"]) != (stage, label["category"])
+                or (control["stage"], control["category"], control["row"]) != (stage, label["category"], row)):
+            raise ValueError(f"{key} differs from its admitted {stage} control")
+        rows[key] = row
+    return rows, {k: sweep[k] for k in ("stage", "runner_kind", "dataset_sha256", "commit")} | {
+        "commits": sweep.get("commits", [sweep["commit"]])}
+
+
+def trial_cohort(root, rows, index, packets):
+    saved = read(root / "trials/check-c/startup2/plan.json")
+    cases = saved["tasks"]
+    validation = {repository_key(repo) for repo in read(root / "validation-repos.json")["repos"]}
+    if (saved["check"] != "C" or saved["arms"] != ["deepseek"] or len(cases) != 30
+            or len({case["id"] for case in cases}) != len(cases)):
+        raise ValueError("the recorded 30-session DeepSeek trial is required")
+    for case in cases:
+        key = require_key(case["id"])
+        if (key not in rows or case["kind"] not in ("speed", "covered") or case["kind"] != index[key]["category"]
+                or repository_key(index[key]["repo"]) in validation or case["archive_sha256"] != packets[key]["archive"]
+                or case["seed"] != arm_seed("C", "cohort")):
+            raise ValueError(f"{key} is outside the approved trial cohort")
+    return [case["id"] for case in cases]
+
+
+def session(key, kind, attempt, packet):
+    seed = arm_seed("C", "cohort" if attempt == 0 else f"cohort/{attempt}")
+    return {"id": key, "kind": kind, "seed": seed, "attempt": attempt, "archive_sha256": packet["archive"],
+                "session_id": f"deepseek__{key}__{seed}"}
+
+
+def schedule(root, phase):
+    index_rows = read_rows(root / "entrants/index.jsonl")
+    index = {row["id"]: row for row in index_rows}
+    if len(index) != len(index_rows):
+        raise ValueError("duplicate ID in the entrant index")
+    packets = read(root / "release/packets/index.json")
+    rows, sweeps, tasks = {}, {}, {}
+    for stage in (("sft",) if phase == "trial" else HOSTS):
+        group, sweeps[stage] = load_admitted(root, stage, index, packets)
+        if group.keys() & rows.keys():
+            raise ValueError("training lists overlap")
+        rows.update(group)
+        tasks[stage] = [session(key, index[key]["category"], attempt, packets[key])
+                        for attempt in range(3) for key in group if attempt < REPEATS[index[key]["category"]]]
+    cohort = trial_cohort(root, {case["id"] for case in tasks["sft"]}, index, packets)
+    first = {case["id"]: case for case in tasks["sft"] if case["attempt"] == 0}
+    trial = [first[key] for key in cohort]
+    reused = {t["session_id"] for t in trial}
+    tasks["sft"] = trial if phase == "trial" else [t for t in tasks["sft"] if t["session_id"] not in reused]
+    return tasks, rows, sweeps, trial
+
+
+def verify_release(root, repo, sweeps, tasks, trial, phase):
+    versioned = read(repo / "ci_maintainer/tasks/training-release.json")
+    if read(root / "release/training-release.json") != versioned:
+        raise ValueError("the private release differs from the versioned training receipt")
+    practice = versioned["groups"]["grpo"]
+    manifest = root / "release" / practice["manifest"]
+    members = verify_dataset(manifest, {"grpo"}, runner_kind="hf-job", network="monitored")
+    if len(members) != practice["admitted"] or digest(manifest) != practice["dataset_sha256"]:
+        raise ValueError("the GRPO practice list differs from its frozen receipt")
+    for stage, sweep in sweeps.items():
+        expected = versioned["groups"]["sft" if stage == "sft" else "sft_former_check"]
+        if (sweep["dataset_sha256"] != expected["dataset_sha256"] or sweep["runner_kind"] != expected["runner_kind"]
+                or expected["manifest"] != f"{stage}-tasks.jsonl"):
+            raise ValueError(f"the {stage} list differs from the versioned training receipt")
+        if phase == "full":
+            distinct = {s["id"]: s["kind"] for s in tasks[stage] + (trial if stage == "sft" else [])}
+            if len(distinct) != expected["admitted"] or Counter(distinct.values()) != expected["kinds"]:
+                raise ValueError(f"the {stage} quota differs from the versioned training receipt")
+
+
+def preflight(root):
+    check = read(root / "nebius-one-turn.json")
+    if (check["passed"] is not True or check["returned"] != NEBIUS or check["requested"] != NEBIUS
+            or not check["thinking_field"] or check["thinking_characters"] <= 0):
+        raise ValueError("the recorded Nebius route and thinking check is required")
+    return check
+
+
+def trial_budget(root):
+    prior = read(root / "release/billing.json")
+    usage = receipts.nano(prior["nebius_usage_with_preflight"])
+    old_spend = read(root / "trials/check-c/startup2/results/nebius-spend.json")
+    charged = receipts.nano(preflight(root)["estimated_usd"]) + receipts.nano(old_spend["committed_upper_usd"])
+    if old_spend["unresolved_requests"] or charged != usage or not 0 < usage < NEBIUS_CAP:
+        raise ValueError("unexpected prior Nebius spend")
+    jobs = [job for job in prior["hf_jobs"] if job["category"] == "stronger_provider_cpu"]
+    previous_ids = {read(root / "trials" / name / "cpu.job.json")["id"]
+                    for name in ("check-c", "check-c/startup2")}
+    if (len(jobs) != len(previous_ids) or {j["id"] for j in jobs} != previous_ids
+            or any(j["status"] not in {"COMPLETED", "ERROR"} or j["seconds"] <= 0 or j["per_hour"] != 1 for j in jobs)):
+        raise ValueError("missing prior HF trial receipts")
+    used_minutes = sum(math.ceil(job["seconds"] / 60) for job in jobs)
+    remaining = 2_000_000_000 - used_minutes * hosts.HF_MINUTE_NUSD
+    minutes = min(116, remaining // hosts.HF_MINUTE_NUSD)
+    if minutes < 1:
+        raise ValueError("the HF trial allowance is exhausted")
+    return {"nebius_cap_nusd": NEBIUS_CAP - usage, "compute_cap_nusd": minutes * hosts.HF_MINUTE_NUSD,
+                "timeout_seconds": minutes * 60}
+
+
+def full_budget(measured, count, stage):
+    nebius = measured["nebius_nusd"] * count // measured["sessions"]
+    compute = measured["hf_compute_nusd"] * count // measured["sessions"]
+    if stage == "sft":
+        seconds = (compute // hosts.HF_MINUTE_NUSD) * 60
+    else:
+        seconds = compute // hosts.MODAL_SECOND_NUSD - hosts.MODAL_OVERHEAD_SECONDS
+    if seconds < 1 or nebius < request_bound(8192):
+        raise ValueError("trial-derived budget cannot reserve one rollout request and its host")
+    return {"nebius_cap_nusd": nebius, "compute_cap_nusd": compute, "timeout_seconds": seconds}
+
+
+def grader_commit(repo, sweep):
+    allowed = sweep["commits"]
+    pin = sweep["commit"]
+    if pin not in allowed or not re.fullmatch("[0-9a-f]{40}", pin):
+        raise ValueError("the recorded grader commit is not admitted")
+    actual = subprocess.check_output(["git", "-C", str(repo), "rev-parse", f"{pin}^{{commit}}"], text=True).strip()
+    if actual != pin:
+        raise ValueError("the exact admitted grader commit is unavailable")
+    return pin
+
+
+def worker_plan(root, repo, stage, phase, cases, rows, sweep, budget):
+    candidates = {case["id"]: rows[case["id"]] for case in cases}
+    files = {"tasks.jsonl": b"".join(encoded(row) for row in candidates.values())}
+    for case in cases:
+        key = case["id"]
+        name = f"tasks/{key}.tgz"
+        if name not in files:
+            path = root / "release/packets" / name
+            if digest(path) != case["archive_sha256"]:
+                raise ValueError(f"{key} visible archive differs from its frozen receipt")
+            files[name] = path
+    pin = grader_commit(repo, sweep)
+    files["gemma-template.jinja"] = subprocess.check_output(["git", "-C", str(repo), "show", f"{pin}:{TEMPLATE}"])
+    for script in WORKER_FILES:
+        files[script] = (SCRIPTS / script).read_bytes().replace(b"\r\n", b"\n")
+    checksums = {name: (digest(data) if isinstance(data, Path) else hashlib.sha256(data).hexdigest())
+                 for name, data in files.items()}
+    collector = hashlib.sha256(encoded({s: checksums[s] for s in WORKER_FILES})).hexdigest()
+    group = f"ci-deepseek-{phase}-{stage}-{sweep['dataset_sha256'][:12]}"
+    plan = dict(group=group, check="C", phase=phase, model=NEBIUS, arms=["deepseek"], max_active=4,
+                runner_kind=HOSTS[stage], tasks=cases, sweep=sweep, commit=pin, recipe=RECIPE, grader_bundle=True,
+                collector_sha256=collector, provider_preflight=preflight(root), files=checksums, **(budget or {}))
+    return plan, files
+
+
+def attach_bundle(root, repo, state, plan, files):
+    old = root / "repo.bundle"
+    heads = subprocess.check_output(["git", "-C", str(repo), "bundle", "list-heads", str(old), "refs/heads/work"],
+                                    text=True).split()
+    if heads != [plan["commit"], "refs/heads/work"]:
+        old = state / "repo.bundle"
+        subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", plan["commit"], "work"], check=True)
+        subprocess.run(["git", "-C", str(repo), "bundle", "create", str(old), "refs/heads/work"], check=True)
+    files["repo.bundle"] = old
+    plan["files"]["repo.bundle"] = digest(old)
+    files["plan.json"] = encoded(plan)
+
+
+def run(args):
+    root = args.root.resolve()
+    base = root / "deepseek-collection"
+    state = base / f"{args.phase}-{args.stage}"
+    if args.phase == "trial" and args.stage != "sft":
+        raise ValueError("the trial uses only the HF training list")
+    tasks, rows, sweeps, trial = schedule(root, args.phase)
+    verify_release(root, args.repo, sweeps, tasks, trial, args.phase)
+    if args.pull or args.status:
+        hosts.pull(state, args.repo, args.bucket, status_only=args.status)
+        return
+    measured = None
+    if args.phase == "full":
+        measured = receipts.measured_trial(args.trial or base / "trial-sft", trial, sweeps["sft"],
+                                           required=args.launch or args.stage_inputs or args.sessions or args.trial is not None)
+    if args.sessions:
+        groups = [(args.trial or base / "trial-sft", trial)]
+        if args.phase == "full":
+            groups.extend((base / f"full-{stage}", cases) for stage, cases in tasks.items())
+        count = receipts.export_sessions(args.sessions, groups)
+        print(json.dumps({"sessions": count, "output": str(args.sessions)}))
+        return
+    prepared = {}
+    for stage, cases in tasks.items():
+        budget = (trial_budget(root) if args.phase == "trial" else
+                  full_budget(measured, len(cases), stage) if measured is not None else None)
+        plan, files = worker_plan(root, args.repo, stage, args.phase, cases, rows, sweeps[stage], budget)
+        prepared[stage] = (plan, files)
+    if args.launch or args.stage_inputs:
+        plan, files = prepared[args.stage]
+        state.mkdir(parents=True, exist_ok=True)
+        if (state / "submission.json").exists():
+            raise ValueError("a submission for this collection already exists")
+        attach_bundle(root, args.repo, state, plan, files)
+        hosts.launch(state, args.repo, args.bucket, plan, files, stage_only=args.stage_inputs)
+        return
+    result = {"phase": args.phase, "player": NEBIUS, "trial_sessions": len(trial),
+                  "total_sessions": sum(len(x) for x in tasks.values()) + (len(trial) if args.phase == "full" else 0),
+                  "measured_trial": measured, "hosts": {}}
+    for stage, (plan, _) in prepared.items():
+        result["hosts"][HOSTS[stage]] = {"scheduled": len(plan["tasks"]), "grader": plan["commit"],
+            "kinds": dict(Counter(t["kind"] for t in plan["tasks"])), "nebius_cap_nusd": plan.get("nebius_cap_nusd"),
+            "compute_cap_nusd": plan.get("compute_cap_nusd"), "timeout_seconds": plan.get("timeout_seconds")}
+    print(json.dumps(result, indent=2))
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("phase", choices=("trial", "full"))
+    parser.add_argument("--root", type=Path, required=True)
+    parser.add_argument("--repo", type=Path, default=REPO)
+    parser.add_argument("--trial", type=Path)
+    parser.add_argument("--stage", choices=tuple(HOSTS), default="sft")
+    parser.add_argument("--bucket", default="cchang3906/ci-maintainer-check")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--launch", action="store_true")
+    action.add_argument("--pull", action="store_true")
+    action.add_argument("--status", action="store_true")
+    action.add_argument("--stage-inputs", action="store_true")
+    action.add_argument("--sessions", type=Path)
+    run(parser.parse_args())
+
+
+if __name__ == "__main__":
+    main()

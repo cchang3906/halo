@@ -100,7 +100,7 @@ def test_concurrent_sessions_are_private_and_have_working_tools(environment):
         result = a.run(test, language="python", timeout=8)
         assert result.ok, result.stderr
         uid, has_passwd, user, other_readable = json.loads(result.stdout)
-        assert uid == uid_a and not has_passwd and user and not other_readable
+        assert uid == uid_a and has_passwd and user and not other_readable
         a.write_file("test_identity.py", "import getpass\n\ndef test_user():\n    assert getpass.getuser()\n")
         command = ("set -e\ngit init -q\ngit status --short\ngit commit --allow-empty -qm first\n"
                    "git log -1 --format='%an <%ae> | %cn <%ce>'\n"

@@ -1,0 +1,368 @@
+import asyncio
+import gzip
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+
+from ci_maintainer import deepseek_collection as collection
+from ci_maintainer.collection import hosts, protocol, receipts
+
+
+def save(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(protocol.encoded(value))
+
+
+def lines(path, rows):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"".join(protocol.encoded(r) for r in rows))
+
+
+@pytest.fixture
+def release(tmp_path):
+    packets = {}
+    labels = []
+    cohort = []
+    versioned = {"groups": {}}
+    for stage, kinds in (("sft", ["speed"] * 12 + ["covered"] * 18 + ["needs_test"]),
+                         ("check", ["covered", "needs_test"])):
+        tasks = []
+        for i, kind in enumerate(kinds):
+            key = f"{stage}-{i}"
+            row = {"id": key, "prompt": "visible", "answer": "[]"}
+            tasks.append(row)
+            labels.append({"id": key, "repo": f"owner/{key}", "group": stage, "held_out": False, "category": kind,
+                               "verified_for_assigned_category": True})
+            packet = tmp_path / f"release/packets/tasks/{key}.tgz"
+            packet.parent.mkdir(parents=True, exist_ok=True)
+            packet.write_bytes(key.encode())
+            packets[key] = {"stage": stage, "category": kind, "archive": protocol.digest(packet)}
+            save(tmp_path / f"release/packets/controls/{key}.json", {"row": row, "stage": stage, "category": kind})
+            if stage == "sft" and kind != "needs_test":
+                cohort.append({"id": key, "seed": protocol.arm_seed("C", "cohort"), "kind": kind,
+                                   "archive_sha256": packets[key]["archive"]})
+        frozen = tmp_path / f"release/{stage}-tasks.jsonl"
+        lines(frozen, tasks)
+        save(frozen.with_suffix(".sweep.json"), {"commit": ("f" if stage == "sft" else "a") * 40, "ids": [r["id"] for r in tasks],
+             "stage": stage, "runner_kind": collection.HOSTS[stage], "network": "monitored", "dataset_sha256": protocol.digest(frozen)})
+        versioned["groups"]["sft" if stage == "sft" else "sft_former_check"] = {
+            "manifest": frozen.name, "runner_kind": collection.HOSTS[stage], "admitted": len(tasks),
+            "dataset_sha256": protocol.digest(frozen), "kinds": {k: kinds.count(k) for k in set(kinds)}}
+    practice = tmp_path / "release/grpo-monitored-tasks.jsonl"
+    lines(practice, [{"id": "practice-only"}])
+    save(practice.with_suffix(".sweep.json"), {"stage": "grpo", "ids": ["practice-only"], "runner_kind": "hf-job",
+                                              "network": "monitored", "dataset_sha256": protocol.digest(practice)})
+    versioned["groups"]["grpo"] = {"manifest": practice.name, "admitted": 1, "dataset_sha256": protocol.digest(practice)}
+    save(tmp_path / "release/training-release.json", versioned)
+    save(tmp_path / "ci_maintainer/tasks/training-release.json", versioned)
+    lines(tmp_path / "entrants/index.jsonl", labels)
+    save(tmp_path / "release/packets/index.json", packets)
+    save(tmp_path / "validation-repos.json", {"repos": []})
+    save(tmp_path / "trials/check-c/startup2/plan.json", {"check": "C", "arms": ["deepseek"], "tasks": cohort})
+    save(tmp_path / "nebius-one-turn.json", {"passed": True, "requested": protocol.NEBIUS, "returned": protocol.NEBIUS,
+         "thinking_field": "reasoning_content", "thinking_characters": 340, "estimated_usd": 0.00151536})
+    jobs = []
+    for i, attempt in enumerate(("check-c", "check-c/startup2")):
+        save(tmp_path / f"trials/{attempt}/cpu.job.json", {"id": str(i)})
+        jobs.append({"id": str(i), "seconds": (30, 135)[i], "status": ("ERROR", "COMPLETED")[i],
+                         "per_hour": 1, "category": "stronger_provider_cpu"})
+    save(tmp_path / "release/billing.json", {"hf_jobs": jobs, "nebius_usage_with_preflight": 0.02464592})
+    save(tmp_path / "trials/check-c/startup2/results/nebius-spend.json",
+         {"unresolved_requests": 0, "committed_upper_usd": 0.02313056})
+    return tmp_path
+
+
+def test_full_counts_matching_trial_inside_quotas(release):
+    trial, _, _, cohort = collection.schedule(release, "trial")
+    full, _, sweep, credited = collection.schedule(release, "full")
+    assert credited == trial["sft"] == cohort
+    assert len(cohort) == 30 and len(full["sft"]) == 61 and len(full["check"]) == 4
+    all_slots = cohort + full["sft"] + full["check"]
+    assert len({(s["id"], s["seed"]) for s in all_slots}) == len(all_slots)
+    assert all(sum(s["id"] == row["id"] for s in all_slots) == collection.REPEATS[row["kind"]] for row in all_slots)
+    assert {k: v["runner_kind"] for k, v in sweep.items()} == collection.HOSTS
+    budget = collection.trial_budget(release)
+    assert budget["nebius_cap_nusd"] == 11_975_354_080 and budget["timeout_seconds"] == 115 * 60
+    assert budget["compute_cap_nusd"] + 4 * hosts.HF_MINUTE_NUSD <= 2_000_000_000
+
+
+def test_trial_ignores_check_and_rejects_membership_drift(release, monkeypatch):
+    original = Path.read_bytes
+    def read(path):
+        if "check-tasks" in path.name or "final" in path.name:
+            pytest.fail("trial opened held data")
+        return original(path)
+    monkeypatch.setattr(Path, "read_bytes", read)
+    collection.schedule(release, "trial")
+    path = release / "trials/check-c/startup2/plan.json"
+    plan = receipts.read(path)
+    plan["tasks"][0]["id"] = "check-0"
+    save(path, plan)
+    with pytest.raises(ValueError, match="outside the approved trial"):
+        collection.schedule(release, "trial")
+
+
+def test_trial_requires_a_frozen_practice_list(release):
+    tasks, _, sweeps, trial = collection.schedule(release, "trial")
+    practice = release / "release/grpo-monitored-tasks.jsonl"
+    lines(practice, [{"id": "different-task"}])
+    with pytest.raises(ValueError, match="known-answer sweep"):
+        collection.verify_release(release, release, sweeps, tasks, trial, "trial")
+
+
+def test_visible_packet_tamper_rejected_before_dispatch(release):
+    tasks, rows, sweeps, _ = collection.schedule(release, "trial")
+    (release / "release/packets/tasks/sft-0.tgz").write_bytes(b"changed")
+    with pytest.raises(ValueError, match="visible archive"):
+        collection.worker_plan(release, collection.REPO, "sft", "trial", tasks["sft"], rows, sweeps["sft"], {})
+
+
+def test_dry_cli_has_no_provider_dependencies(release, monkeypatch, capsys):
+    for name in ("modal", "huggingface_hub", "dotenv"):
+        monkeypatch.setitem(sys.modules, name, None)
+    monkeypatch.setattr(collection, "grader_commit", lambda repo, sweep: sweep["commit"])
+    monkeypatch.setattr(collection, "REPO", release)
+    monkeypatch.setattr(collection.subprocess, "check_output", lambda *a, **kw: b"frozen template")
+    for phase in ("trial", "full"):
+        monkeypatch.setattr(sys, "argv", ["deepseek_collection", phase, "--root", str(release)])
+        collection.main()
+        result = json.loads(capsys.readouterr().out)
+        assert result["player"] == protocol.NEBIUS and result["trial_sessions"] == 30
+        if phase == "full":
+            assert result["total_sessions"] == 95 and result["hosts"]["modal-cpu"]["nebius_cap_nusd"] is None
+    monkeypatch.setattr(sys, "argv", ["deepseek_collection", "full", "--root", str(release), "--launch"])
+    with pytest.raises(ValueError, match="terminal HF job receipt"):
+        collection.main()
+    assert not (release / "deepseek-collection").exists()
+
+
+def run_provider_turn(tmp_path, responses):
+    class Client:
+        async def post(self, path, *, json, timeout):
+            assert path == "/v1/chat/completions" and json["model"] == protocol.NEBIUS and timeout == 10
+            reply = next(responses)
+            return SimpleNamespace(is_success=True, json=lambda: reply)
+    def parse(reply, limits):
+        choice = reply["choices"][0]
+        return SimpleNamespace(reasoning=choice["message"].get("reasoning_content") or "",
+                               finish_reason=choice["finish_reason"], tokens=reply["usage"]["completion_tokens"],
+                               tool_calls=choice["message"].get("tool_calls", []))
+    limits = SimpleNamespace(max_tokens=32, request_timeout=10)
+    budget = protocol.NebiusBudget(tmp_path / "ledger.jsonl")
+    async def turn(trace):
+        return await protocol.provider_turn(Client(), [], [], limits, 0, budget, "slot/1", trace, parse)
+    return budget, turn
+
+
+def reply(thinking, calls, finish="stop"):
+    return {"model": protocol.NEBIUS, "service_tier": "default", "usage": {"prompt_tokens": 31, "completion_tokens": 7},
+                "choices": [{"finish_reason": finish, "message": {"reasoning_content": thinking, "tool_calls": calls}}]}
+
+
+def test_missing_tool_reasoning_is_kept_and_next_request_runs(tmp_path):
+    action = [{"id": "call-1", "function": {"name": "list_files", "arguments": "{}"}}]
+    responses = iter([reply(None, action, "tool_calls"), reply("done", [])])
+    budget, turn = run_provider_turn(tmp_path, responses)
+    first, second = {}, {}
+    assert asyncio.run(turn(first)).tool_calls == action
+    assert first["reasoning_status"] == "missing_tool_call" and first["raw_thinking"] == {"reasoning_content": None}
+    assert not budget.stopped
+    asyncio.run(turn(second))
+    assert second["reasoning_status"] == "present" and budget.new_id == 2 and not budget.held
+
+
+@pytest.mark.parametrize("fault", ["non_tool_missing", "model", "tier", "usage", "abort"])
+def test_other_provider_failures_still_stop_dispatch(tmp_path, fault):
+    data = reply(None if fault == "non_tool_missing" else "thought", [], "abort" if fault == "abort" else "stop")
+    if fault == "model":
+        data["model"] = "wrong-model"
+    if fault == "tier":
+        data["service_tier"] = "other"
+    if fault == "usage":
+        data["usage"].pop("prompt_tokens")
+    budget, turn = run_provider_turn(tmp_path, iter([data]))
+    trace = {}
+    if fault == "non_tool_missing":
+        asyncio.run(turn(trace))
+        assert trace["reasoning_status"] == "missing"
+    else:
+        with pytest.raises((protocol.RequestError, ValueError)):
+            asyncio.run(turn(trace))
+    assert budget.stopped
+    with pytest.raises(protocol.BudgetStop):
+        asyncio.run(turn({}))
+
+
+def trial_receipts(root):
+    tasks, _, sweeps, _ = collection.schedule(root, "trial")
+    cases, sweep = tasks["sft"], sweeps["sft"]
+    state = root / "deepseek-collection/trial-sft"
+    results = state / "results"
+    (results / "deepseek").mkdir(parents=True)
+    plan = dict(phase="trial", model=protocol.NEBIUS, runner_kind="hf-job", tasks=cases, sweep=sweep,
+                commit=sweep["commit"], collector_sha256="worker", group="trial", **collection.trial_budget(root))
+    save(state / "plan.json", plan)
+    save(state / "job.json", {"id": "job", "group": "trial", "minute_nusd": hosts.HF_MINUTE_NUSD})
+    save(state / "meter.json", {"id": "job", "group": "trial", "status": "COMPLETED", "started_at": "2026-12-08T00:00:00+00:00",
+         "finished_at": "2026-12-08T00:20:01+00:00", "minute_nusd": hosts.HF_MINUTE_NUSD})
+    budget = protocol.NebiusBudget(results / "nebius-ledger.jsonl", plan["nebius_cap_nusd"])
+    usage = {"prompt_tokens": 12001, "completion_tokens": 125}
+    for case in cases:
+        serial = asyncio.run(budget.reserve(case["session_id"] + "/1", 8192))
+        asyncio.run(budget.settle(serial, usage, 8192))
+        entry = dict(**case, commit=plan["commit"], collector_sha256="worker", source=protocol.NEBIUS,
+                     model=protocol.NEBIUS, runner_kind="hf-job", network="monitored", admission_stage="sft",
+                     scored=True, reasoning_valid=True, request_failures=0, blocked_requests=0,
+                     turn_stats=[{"turn": 1, "max_tokens": 8192, "usage": usage, "request_dispatched": True, "ledger_request": serial,
+                         "provider_model": protocol.NEBIUS, "provider_tool_calls": 1, "reasoning_present": False,
+                         "reasoning_status": "missing_tool_call"}])
+        (results / "deepseek" / (case["session_id"] + ".json.gz")).write_bytes(gzip.compress(protocol.encoded(entry)))
+    summary = {"valid": True, "scheduled": 30, "started": 30, "scored": 30, "failed_requests": 0, "blocked_requests": 0,
+                   "provider_budget": budget.stats()}
+    save(results / "deepseek.summary.json", summary)
+    save(results / "completed.json", {"commit": plan["commit"], "group": "trial", "valid": True, "arms": {"deepseek": summary}})
+    save(results / "nebius-spend.json", budget.stats())
+    return state, cases, sweep, usage
+
+
+def test_observed_cost_and_distinct_session_export(release):
+    state, cases, sweep, usage = trial_receipts(release)
+    measurement = receipts.measured_trial(state, cases, sweep, required=True)
+    assert measurement["nebius_nusd"] == 30 * protocol.usage_cost(usage, 8192)
+    assert measurement["hf_minutes"] == 21 and measurement["hf_compute_nusd"] == 21 * hosts.HF_MINUTE_NUSD
+    hf = collection.full_budget(measurement, 134, "sft")
+    modal = collection.full_budget(measurement, 111, "check")
+    assert hf["nebius_cap_nusd"] + modal["nebius_cap_nusd"] == 245 * protocol.usage_cost(usage, 8192)
+    assert hf["timeout_seconds"] // 60 * hosts.HF_MINUTE_NUSD <= hf["compute_cap_nusd"]
+    assert (modal["timeout_seconds"] + hosts.MODAL_OVERHEAD_SECONDS) * hosts.MODAL_SECOND_NUSD <= modal["compute_cap_nusd"]
+    output = release / "all.jsonl"
+    assert receipts.export_sessions(output, [(state, cases)]) == 30
+    assert len(protocol.read_rows(output)) == 30
+    with pytest.raises(ValueError, match="duplicate session"):
+        receipts.export_sessions(release / "duplicate.jsonl", [(state, cases), (state, cases)])
+    assert not (release / "duplicate.jsonl").exists()
+
+
+@pytest.mark.parametrize("change", ["invalid", "wrong_job", "missing_archive", "unsettled", "mismatched_tokens"])
+def test_invalid_trial_cannot_supply_full_budget(release, change):
+    state, cases, sweep, _ = trial_receipts(release)
+    results = state / "results"
+    if change == "invalid":
+        path = results / "completed.json"
+        save(path, {**receipts.read(path), "valid": False})
+    elif change == "wrong_job":
+        path = state / "meter.json"
+        save(path, {**receipts.read(path), "id": "another-job"})
+    elif change == "missing_archive":
+        path = results / "deepseek" / (cases[0]["session_id"] + ".json.gz")
+        path.rename(path.with_suffix(".incomplete"))
+    else:
+        path = results / "nebius-ledger.jsonl"
+        ledger = protocol.read_rows(path)
+        if change == "mismatched_tokens":
+            ledger[-1]["usage"]["prompt_tokens"] -= 1
+        else:
+            ledger = ledger[:-1]
+        lines(path, ledger)
+    with pytest.raises(ValueError):
+        receipts.measured_trial(state, cases, sweep, required=True)
+
+
+def test_hf_submission_uses_one_bounded_cpu_job(tmp_path, monkeypatch):
+    hf = MagicMock()
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hf)
+    monkeypatch.setattr(hosts, "credentials", lambda repo: {"HF_TOKEN": "fixture-hf", "NEBIUS_API_KEY": "fixture-n"})
+    api = hf.HfApi.return_value
+    api.bucket_info.return_value.private = True
+    api.list_jobs.return_value = []
+    api.list_jobs_hardware.return_value = [SimpleNamespace(name="cpu-xl", accelerator=None, unit_label="minute",
+                                                          unit_cost_micro_usd=16667)]
+    api.run_job.return_value.id = "fixture-job"
+    plan = {"group": "trial", "runner_kind": "hf-job", "nebius_cap_nusd": 123, "timeout_seconds": 6900}
+    hosts.launch(tmp_path, tmp_path, "private", plan, {"plan.json": b"fixture"})
+    args = api.run_job.call_args.kwargs
+    assert args["attempts"] == 1 and args["timeout"] == "115m" and args["flavor"] == "cpu-xl"
+    assert args["command"] == ["bash", "-ec", hosts.COMMAND] and args["env"] == {"TZ": "UTC"}
+    assert receipts.read(tmp_path / "job.json")["minute_nusd"] == hosts.HF_MINUTE_NUSD
+    with pytest.raises(ValueError, match="submission"):
+        hosts.launch(tmp_path, tmp_path, "private", plan, {})
+    api.run_job.assert_called_once()
+
+
+def test_modal_submission_uses_prior_hf_secret_and_single_worker(tmp_path, monkeypatch):
+    modal = MagicMock()
+    monkeypatch.setitem(sys.modules, "modal", modal)
+    monkeypatch.setattr(hosts, "credentials", lambda repo: {"NEBIUS_API_KEY": "fixture-n"})
+    app = modal.App.return_value
+    app.app_id = "fixture-app"
+    worker = app.function.return_value.return_value
+    worker.spawn.return_value.object_id = "fixture-call"
+    plan = {"group": "full-check", "runner_kind": "modal-cpu", "nebius_cap_nusd": 123, "timeout_seconds": 224}
+    hosts.launch(tmp_path, tmp_path, "unused", plan, {"plan.json": b"fixture"})
+    config = app.function.call_args.kwargs
+    assert config["max_containers"] == 1 and config["retries"] == 0 and config["timeout"] == 224
+    assert config["cpu"] == (16, 16) and config["memory"] == (24576, 32768)
+    modal.Secret.from_name.assert_called_once_with("huggingface-secret")
+    modal.Secret.from_dict.assert_called_once_with({"NEBIUS_API_KEY": "fixture-n"})
+    worker.spawn.assert_called_once_with("full-check", hosts.COMMAND)
+
+
+def test_versioned_release_rejects_replaced_frozen_list(release):
+    tasks, _, sweeps, trial = collection.schedule(release, "full")
+    collection.verify_release(release, release, sweeps, tasks, trial, "full")
+    sweeps["check"]["dataset_sha256"] = "0" * 64
+    with pytest.raises(ValueError, match="versioned"):
+        collection.verify_release(release, release, sweeps, tasks, trial, "full")
+
+
+def test_worker_archives_the_unreasoned_tool_call_and_closing_reply(tmp_path, monkeypatch):
+    pytest.importorskip("torch")
+    from ci_maintainer.collection import runner
+    from halo.environments.episodes.messages import Message
+
+    monkeypatch.setattr(protocol, "OUTPUT", tmp_path)
+    (tmp_path / "deepseek").mkdir()
+    action = [{"type": "function", "id": "call-1", "function": {"name": "list_files", "arguments": "{}"}}]
+    final = reply("finished", [])
+    final["choices"][0]["message"]["content"] = "Tests cover it."
+    responses = iter([reply(None, action, "tool_calls"), final])
+    class Client:
+        async def post(self, *args, **kwargs):
+            data = next(responses)
+            return SimpleNamespace(is_success=True, json=lambda: data)
+    limits = SimpleNamespace(max_tokens=64, max_thinking_tokens=None, max_answer_tokens=None, max_episode_tokens=100,
+                             capture_routed_experts=False, capture_token_ids=False, capture_candidate_logprobs=0,
+                             backend="vllm", episode_timeout=20, request_timeout=10)
+    async def play(env, prompt, ctx, effort, turn, rollout, **kwargs):
+        messages = [Message("system", "system"), Message("user", prompt)]
+        first = await turn([msg.to_dict() for msg in messages], limits, effort)
+        messages.extend([Message("assistant", "", tool_calls=first.tool_calls),
+                         Message("tool", "tests", name="list_files", tool_call_id="call-1")])
+        second = await turn([msg.to_dict() for msg in messages], limits, effort)
+        messages.append(Message("assistant", second.text, thinking=second.reasoning))
+        grade = {"network_trace_missing": False, "network_use": [], "verdict": "covered", "train_reward": 1,
+                     "reviewed_cover": True}
+        traj = SimpleNamespace(messages=messages, info={runner.COMPLETED_KEY: True, "grade": grade},
+                               total_reward=1, done=True, truncated=False, reasoning_effort="low", episode_invalid=False)
+        return SimpleNamespace(trajectory=traj, turns=[first, second], generated=14, lost_turn=None)
+    monkeypatch.setattr(runner, "play_episode", play)
+    monkeypatch.setattr(runner, "bind_episode_effort", lambda *a, **kw: SimpleNamespace(level="low"))
+    measure = SimpleNamespace(measure=lambda *a: {"gemma_prefix_matches": True, "gemma_row_tokens": 31})
+    plan = {"check": "C", "commit": "a" * 40, "runner_kind": "modal-cpu", "collector_sha256": "collector",
+                "sweep": {"stage": "check"}}
+    case = collection.session("case", "covered", 0, {"archive": "archive"})
+    budget = protocol.NebiusBudget(tmp_path / "ledger.jsonl")
+    row = {"prompt": "visible", "answer": "[]"}
+    record = asyncio.run(runner.trial_episode(plan, case, row, "deepseek", limits, SimpleNamespace(max_turns=30),
+                                              Client(), [], tmp_path, budget, measure, []))
+    assert record["scored"], record.get("error")
+    assert record["runner_kind"] == "modal-cpu" and record["commit"] == plan["commit"] and record["done"]
+    assert record["reasoning_valid"] and not record["all_turns_reasoning"] and record["builder_eligible_turns"] == 2
+    archived = json.loads(gzip.decompress((tmp_path / "deepseek" / (case["session_id"] + ".json.gz")).read_bytes()))
+    assert archived["messages"][2]["tool_calls"] == action and archived["messages"][2]["reasoning_status"] == "missing_tool_call"
+    assert archived["turn_stats"][0]["usable_turn"] and archived["turn_stats"][0]["raw_thinking"] == {"reasoning_content": None}
+    assert runner.readout([case], [record])["valid"]
