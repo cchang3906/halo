@@ -186,6 +186,29 @@ def test_private_service_guard_is_separate_from_the_public_score(tmp_path):
     assert not audit.destinations and audit.private_services == {"172.20.0.10", "169.254.169.254"}
 
 
+def test_udp_connect_sends_nothing_but_a_send_on_the_connected_socket_is_classified(tmp_path):
+    trace = tmp_path / "trace"
+    end = "214 --- SIGUSR1 {si_signo=SIGUSR1, si_code=SI_USER, si_pid=214, si_uid=0} ---\n"
+    target = '{sa_family=AF_INET, sin_port=htons(1), sin_addr=inet_addr("10.255.255.255")}, 16) = 0\n'
+    def audit(*lines):
+        result = NetworkTrace()
+        result.resolvers = {"172.20.0.10"}
+        trace.write_text("".join(lines) + end)
+        result.record(trace, True)
+        return result
+    quiet = audit("214   connect(3<UDP:[2358514158]>, " + target)
+    assert not quiet.private_services and not quiet.destinations and not quiet.missing
+    with pytest.raises(SandboxInfraError, match="10.255.255.255"):
+        audit("214   connect(3<UDP:[2358514158]>, " + target,
+              '214   sendto(3<UDP:[10.0.0.5:4000->10.255.255.255:1]>, "x", 1, 0, NULL, 0) = 1\n')
+    with pytest.raises(SandboxInfraError, match="10.255.255.255"):
+        audit("214   connect(3<TCP:[123]>, " + target)
+    sent = audit('214   sendto(3<UDP:[10.0.0.5:4000->1.1.1.1:443]>, "x", 1, 0, NULL, 0) = 1\n',
+                 '214   sendto(4<UDPv6:[[fd00::5]:4000->[2606:4700:4700::1111]:443]>, "x", 1, 0, NULL, 0) = 1\n',
+                 "214   sendmmsg(5<UDP:[10.0.0.5:4000->172.20.0.10:53]>, [{msg_hdr={msg_name=NULL, msg_namelen=0}}], 1, 0) = 1\n")
+    assert sent.destinations == {"1.1.1.1", "2606:4700:4700::1111"} and not sent.private_services and not sent.missing
+
+
 def test_ci_eval_uses_monitored_network_and_enforces_low(monkeypatch):
     eval_module = import_module("ci_maintainer.eval")
     with pytest.raises(SystemExit, match="network"):

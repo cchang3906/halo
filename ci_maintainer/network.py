@@ -30,6 +30,8 @@ _INET = re.compile(r"\{sa_family=AF_INET6?\b[^}]*\}?")
 _ADDRESS = re.compile(r'(?:sin_addr=inet_addr\("|inet_pton\(AF_INET6, ")([^"]+)"')
 _COMPLETE = re.compile(r"^(\d+)\s+--- SIGUSR1 \{si_signo=SIGUSR1, si_code=SI_USER, si_pid=\1, si_uid=0\} ---$")
 _DENIED = re.compile(r"\)\s+= -1 (?:EACCES|EPERM|ENETUNREACH|EHOSTUNREACH|ECONNREFUSED|EAFNOSUPPORT|EADDRNOTAVAIL)(?: \([^()\n]*\))?$")
+_UDP_CONNECT = re.compile(r"\d+\s+connect\(\d+<UDP(?:v6)?:")
+_UDP_PEER = re.compile(r"\d+\s+send(?:to|msg|mmsg)\(\d+<UDP(?:v6)?:\[[^>]*->\[?([^\]\[>]+?)\]?:(\d+)\]>")
 
 
 def host_resolvers():
@@ -72,6 +74,7 @@ class NetworkTrace:
             "-f",
             "-qq",
             "-v",
+            "-yy",
             "--kill-on-exit",
             "-e",
             "trace=connect,sendto,sendmsg,sendmmsg",
@@ -83,6 +86,15 @@ class NetworkTrace:
             "ci-trace",
             *argv,
         ]
+
+    def classify(self, address, line, dns):
+        address = ipaddress.ip_address(address)
+        address = getattr(address, "ipv4_mapped", None) or address
+        if address.is_global and not address.is_multicast:
+            self.destinations.add(str(address))
+        elif not (address.is_loopback or address.is_unspecified or address.is_multicast or _DENIED.search(line)
+                  or _UDP_CONNECT.match(line) or str(address) in self.resolvers and dns):
+            self.private_services.add(str(address))
 
     def record(self, path, tracer_ok):
         self.commands += 1
@@ -97,13 +109,9 @@ class NetworkTrace:
                         if match is None or not sockaddr.endswith("}"):
                             tracer_ok = False
                             continue
-                        address = ipaddress.ip_address(match[1])
-                        address = getattr(address, "ipv4_mapped", None) or address
-                        if address.is_global and not address.is_multicast:
-                            self.destinations.add(str(address))
-                        elif not (address.is_loopback or address.is_unspecified or address.is_multicast or _DENIED.search(line)
-                                  or str(address) in self.resolvers and "port=htons(53)" in sockaddr):
-                            self.private_services.add(str(address))
+                        self.classify(match[1], line, "port=htons(53)" in sockaddr)
+                    if peer := _UDP_PEER.match(line):
+                        self.classify(peer[1], line, peer[2] == "53")
         except (OSError, ValueError):
             tracer_ok = False
         self.missing |= not (tracer_ok and complete)
