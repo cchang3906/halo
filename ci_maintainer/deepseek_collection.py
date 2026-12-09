@@ -10,6 +10,7 @@ from pathlib import Path
 
 from ci_maintainer.choice_split import CATEGORIES, SEALED_CHECK_SPEED, choice_kind, repository_key
 from ci_maintainer.collection import hosts, receipts
+from ci_maintainer.collection.practice import practice_groups
 from ci_maintainer.collection.protocol import (
     NEBIUS,
     NEBIUS_CAP,
@@ -24,7 +25,7 @@ from ci_maintainer.collection.protocol import (
 from ci_maintainer.sweep_admission import verify_dataset
 
 REPO = Path(__file__).resolve().parents[1]
-HOSTS = {"sft": "hf-job", "check": "modal-cpu"}
+HOSTS = {"sft": "hf-job", "check": "modal-cpu", "reassigned": "hf-job"}
 REPEATS = {"needs_test": 1, "covered": 2}
 WORKER_FILES = ("protocol.py", "prepare.py", "runner.py")
 
@@ -41,12 +42,18 @@ def require_key(key):
 
 def load_admitted(root, stage, index, packets):
     host = HOSTS[stage]
-    path = root / "release" / f"{stage}-tasks.jsonl"
-    verify_dataset(path, {stage}, runner_kind=host, network="monitored")
+    reassigned = stage == "reassigned"
+    stage = "grpo" if reassigned else stage
+    name = "grpo-monitored-tasks.jsonl" if reassigned else f"{stage}-tasks.jsonl"
+    path = root / "release" / name
+    members = verify_dataset(path, {stage}, runner_kind=host, network="monitored")
+    selected = set(practice_groups(members)["train"]) if reassigned else members
     sweep = read(path.with_suffix(".sweep.json"))
     rows = {}
     for row in read_rows(path):
         key = require_key(row["id"])
+        if key not in selected:
+            continue
         label, packet = index[key], packets[key]
         control = read(root / "release/packets/controls" / (key + ".json"))
         if (key in rows or key in SEALED_CHECK_SPEED or label["group"] != stage or label["held_out"]
@@ -118,6 +125,11 @@ def verify_release(root, repo, sweeps, tasks, trial, phase):
         raise ValueError("the GRPO practice list differs from its frozen receipt")
     packets = read(root / "release/packets/index.json")
     for stage, sweep in sweeps.items():
+        if stage == "reassigned":
+            if (sweep["dataset_sha256"] != practice["dataset_sha256"] or
+                    {case["id"] for case in tasks[stage]} != set(practice_groups(members)["train"])):
+                raise ValueError("reassigned collection differs from its frozen split")
+            continue
         expected = versioned["groups"]["sft" if stage == "sft" else "sft_former_check"]
         if (sweep["dataset_sha256"] != expected["dataset_sha256"] or sweep["runner_kind"] != expected["runner_kind"]
                 or expected["manifest"] != f"{stage}-tasks.jsonl"):
@@ -165,7 +177,7 @@ def full_budget(measured, count, stage):
     projected = measured["nebius_nusd"] * count
     nebius = (13 * projected + divisor - 1) // divisor
     compute = (13 * measured["hf_compute_nusd"] * count + divisor - 1) // divisor
-    if stage == "sft":
+    if HOSTS[stage] == "hf-job":
         seconds = (compute // hosts.HF_MINUTE_NUSD) * 60
     else:
         seconds = compute // hosts.MODAL_SECOND_NUSD - hosts.MODAL_OVERHEAD_SECONDS
@@ -314,16 +326,17 @@ def run(args):
         hosts.launch(state, args.repo, args.bucket, plan, files, stage_only=args.stage_inputs)
         return
     result = {"phase": args.phase, "player": NEBIUS, "trial_sessions": len(trial),
+                  "scheduled_sessions": sum(map(len, tasks.values())),
                   "total_sessions": sum(len(x) for x in tasks.values()) + (len(trial) if args.phase == "full" else 0),
                   "measured_trial": measured, "hosts": {}}
     for stage, (plan, _) in prepared.items():
-        result["hosts"][HOSTS[stage]] = {"scheduled": len(plan["tasks"]), "grader": plan["commit"],
+        result["hosts"][stage if stage == "reassigned" else HOSTS[stage]] = {"scheduled": len(plan["tasks"]), "grader": plan["commit"],
             "admission_commit": plan["admission_commit"],
             "kinds": dict(Counter(t["kind"] for t in plan["tasks"])), "nebius_cap_nusd": plan.get("nebius_cap_nusd"),
             "compute_cap_nusd": plan.get("compute_cap_nusd"), "timeout_seconds": plan.get("timeout_seconds")}
         if measured:
             projected = math.ceil(measured["nebius_nusd"] * len(plan["tasks"]) / measured["sessions"])
-            result["hosts"][HOSTS[stage]]["reservation_shortfall_at_projected_spend_nusd"] = max(
+            result["hosts"][stage if stage == "reassigned" else HOSTS[stage]]["reservation_shortfall_at_projected_spend_nusd"] = max(
                 0, projected + request_bound(8192) - plan["nebius_cap_nusd"])
     print(json.dumps(result, indent=2))
 

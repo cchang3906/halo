@@ -7,6 +7,7 @@ from itertools import islice
 from pathlib import Path
 
 from ci_maintainer import replay_suite
+from ci_maintainer.collection.practice import practice_groups
 from ci_maintainer.choice_report import paid
 from ci_maintainer.choice_split import SEALED_CHECK_SPEED, balanced_order, choice_kind, repository_key
 from ci_maintainer.sft_rows import attempted_source_write, jsonl, supervised
@@ -140,6 +141,7 @@ def main():
     parser.add_argument('--model',default='google/gemma-4-26B-A4B-it')
     parser.add_argument('--seed',type=int,default=0)
     parser.add_argument('--former-check-manifest', type=Path)
+    parser.add_argument('--reassigned-manifest', type=Path)
     args = parser.parse_args()
     labels = {r['id']:r for r in jsonl(args.index)}
     tasks, provenance = {}, {}
@@ -150,14 +152,19 @@ def main():
         former = args.manifest.with_name(primary['former_check_manifest'])
     if former is not None:
         manifests.append((former, 'check', 'modal-cpu'))
+    if args.reassigned_manifest:
+        manifests.append((args.reassigned_manifest, 'grpo', 'hf-job'))
     for manifest, stage, host in manifests:
-        verify_dataset(manifest, {stage}, runner_kind=host, network='monitored')
+        members = verify_dataset(manifest, {stage}, runner_kind=host, network='monitored')
         sweep = json.loads(manifest.with_suffix('.sweep.json').read_bytes())
         if stage == 'check' and primary.get('former_check_sha256', sweep['dataset_sha256']) != sweep['dataset_sha256']:
             raise ValueError('former check manifest differs from the SFT release')
+        selected = set(practice_groups(members)['train']) if stage == 'grpo' else members
         pins = sweep.get('commits', [sweep['commit']])
         for row in jsonl(manifest):
             k = row['id']
+            if k not in selected:
+                continue
             label = labels[k]
             if (k in tasks or k in SEALED_CHECK_SPEED or label['group'] != stage
                     or not supervised(dict(label, group='sft'))):
@@ -176,7 +183,7 @@ def main():
     eligible = []
     for s in jsonl(args.sessions):
         k = s['id']
-        if k in grpo_ids:
+        if k in grpo_ids and k not in tasks:
             continue
         admission = s.get('admission_commit', s['commit'])
         if (k not in tasks or admission not in provenance[k][1] or not runtime_is_admitted(admission, s['commit'])

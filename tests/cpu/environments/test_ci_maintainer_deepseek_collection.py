@@ -27,7 +27,8 @@ def lines(path, rows):
 
 
 @pytest.fixture
-def release(tmp_path):
+def release(tmp_path, monkeypatch):
+    from ci_maintainer.collection import practice as split
     packets = {}
     labels = []
     cohort = []
@@ -57,10 +58,17 @@ def release(tmp_path):
             "manifest": frozen.name, "runner_kind": collection.HOSTS[stage], "admitted": len(tasks),
             "dataset_sha256": protocol.digest(frozen), "kinds": {k: kinds.count(k) for k in set(kinds)}}
     practice = tmp_path / "release/grpo-monitored-tasks.jsonl"
-    lines(practice, [{"id": "practice-only"}])
-    save(practice.with_suffix(".sweep.json"), {"stage": "grpo", "ids": ["practice-only"], "runner_kind": "hf-job",
+    lines(practice, [{"id": "practice-only"}, {"id": "moved", "prompt": "visible", "answer": "[]"}])
+    save(tmp_path / "split.json", {"train": ["moved"], "exam": ["practice-only"]})
+    monkeypatch.setattr(split, "SPLIT", tmp_path / "split.json")
+    labels.append(dict(id="moved", repo="owner/moved", group="grpo", held_out=False, category="covered", verified_for_assigned_category=True))
+    packet = tmp_path / "release/packets/tasks/moved.tgz"
+    packet.write_bytes(b"fixture")
+    packets["moved"] = dict(stage="grpo", category="covered", archive=protocol.digest(packet))
+    save(tmp_path / "release/packets/controls/moved.json", dict(stage="grpo", category="covered", row=protocol.read_rows(practice)[1]))
+    save(practice.with_suffix(".sweep.json"), {"stage": "grpo", "commit": "b" * 40, "ids": ["practice-only", "moved"], "runner_kind": "hf-job",
                                               "network": "monitored", "dataset_sha256": protocol.digest(practice)})
-    versioned["groups"]["grpo"] = {"manifest": practice.name, "admitted": 1, "dataset_sha256": protocol.digest(practice)}
+    versioned["groups"]["grpo"] = {"manifest": practice.name, "admitted": 2, "dataset_sha256": protocol.digest(practice)}
     save(tmp_path / "release/training-release.json", versioned)
     save(tmp_path / "ci_maintainer/tasks/training-release.json", versioned)
     lines(tmp_path / "entrants/index.jsonl", labels)
@@ -86,7 +94,9 @@ def test_full_counts_matching_trial_inside_quotas(release):
     assert credited == trial["sft"] == cohort
     assert len(cohort) == 30 and len(full["sft"]) == 19 and len(full["check"]) == 3
     assert {case["kind"] for cases in full.values() for case in cases} == {"needs_test", "covered"}
-    all_slots = cohort + full["sft"] + full["check"]
+    assert [(s["id"], s["attempt"]) for s in full["reassigned"]] == [("moved", 0), ("moved", 1)]
+    all_slots = cohort + full["sft"] + full["check"] + full["reassigned"]
+    assert all(s["id"] != "practice-only" for s in all_slots)
     assert len({(s["id"], s["seed"]) for s in all_slots}) == len(all_slots)
     assert all(sum(s["id"] == row["id"] for s in all_slots) == collection.REPEATS[choice_kind(row["kind"])] for row in all_slots)
     assert {k: v["runner_kind"] for k, v in sweep.items()} == collection.HOSTS
@@ -191,7 +201,7 @@ def test_dry_cli_has_no_provider_dependencies(release, monkeypatch, capsys):
         result = json.loads(capsys.readouterr().out)
         assert result["player"] == protocol.NEBIUS and result["trial_sessions"] == 30
         if phase == "full":
-            assert result["total_sessions"] == 52 and result["hosts"]["modal-cpu"]["nebius_cap_nusd"] is None
+            assert result["total_sessions"] == 54 and result["hosts"]["modal-cpu"]["nebius_cap_nusd"] is None
     monkeypatch.setattr(sys, "argv", ["deepseek_collection", "full", "--root", str(release), "--launch"])
     with pytest.raises(ValueError, match="terminal HF job receipt"):
         collection.main()
