@@ -43,7 +43,7 @@ def folder(case, out, outcomes, spec):
             shutil.copytree(case / 'B', staged / 'B', symlinks=True, ignore=shutil.ignore_patterns('__pycache__'))
             shutil.copy2(case / 'lock.txt', staged / 'lock.txt')
             shutil.copy2(outcomes, staged / 'base-outcomes.json')
-            fields = ('package', 'source_dir', 'env', 'install', 'suite_seconds', 'requires_readonly_environment')
+            fields = ('package', 'source_dir', 'env', 'install', 'suite_seconds', 'requires_readonly_environment', 'collect_at_build')
             (staged / 'task.json').write_text(json.dumps({k: spec[k] for k in fields if k in spec}), encoding='utf-8')
             (staged / '.python-version').write_text(python + '\n', encoding='utf-8')
             extra = ''.join(f' {k}={shlex.quote(v)}' for k, v in spec.get('env', {}).items())

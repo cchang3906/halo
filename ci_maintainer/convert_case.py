@@ -215,6 +215,10 @@ def rebuild(folder, env, version):
     problem = install(python, folder / 'B', spec.get('source_dir', '')) if spec.get('install') else None
     if problem:
         raise RuntimeError(problem)
+    if spec.get('collect_at_build'):
+        pytest, run_env = rs.pytest_launch(python, folder / 'B', {**os.environ, **spec.get('env', {})})
+        subprocess.run([pytest, '--collect-only', '-q', '-p', 'no:cacheprovider'], cwd=folder / 'B', env=run_env,
+                       capture_output=True, timeout=SUITE_SECONDS)
 
 
 def located(tree, label):

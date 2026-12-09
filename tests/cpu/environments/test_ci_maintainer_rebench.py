@@ -596,10 +596,24 @@ def test_task_package_keeps_the_required_runtime_condition(tmp_path, history, co
     case, = write_cases(tmp_path, [row])
     out, _, packer = convert(case)
     spec = json.loads((out / "task.json").read_text())
-    (out / "task.json").write_text(json.dumps(dict(spec, requires_readonly_environment=True)))
+    (out / "task.json").write_text(json.dumps(dict(spec, requires_readonly_environment=True, collect_at_build=True)))
     packer.pack(out, tmp_path / "store")
     target = tmp_path / "store/tasks" / case["id"] / "task.json"
     assert json.loads(target.read_text())["requires_readonly_environment"] is True
+    assert json.loads(target.read_text())["collect_at_build"] is True
+
+
+def test_rebuild_collects_the_suite_only_when_the_task_asks(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(TOOLS))
+    converter = importlib.import_module("convert_case")
+    monkeypatch.setattr(converter, "locked_python", lambda lock, env, version: Path(sys.executable))
+    put(tmp_path, "B/tests/__init__.py", "from pathlib import Path\nPath(__file__).with_name('collected').touch()\n")
+    put(tmp_path, "B/tests/test_a.py", "def test_a():\n    pass\n")
+    put(tmp_path, "B/pytest.ini", "[pytest]\naddopts = --no-such-option\n")
+    for fact, collected in (({}, False), ({"collect_at_build": True, "env": {"PYTEST_ADDOPTS": "-o addopts="}}, True)):
+        put(tmp_path, "task.json", json.dumps(fact))
+        converter.rebuild(tmp_path, tmp_path / "env", "3.11")
+        assert (tmp_path / "B/tests/collected").exists() is collected
 
 
 def test_review_files_survive_restore_comment_and_harmless_overlay(tmp_path, history, convert, monkeypatch):
