@@ -32,6 +32,7 @@ from halo.environments.rollout_config import RANDOM_REASONING_EFFORT, VALID_REAS
 from halo.environments.rollouts.engine_wire import (
     capture_request_fields,
     generation_control_fields,
+    tools_for_turn,
     turn_from_chat_completion,
     with_cut_call_as_written,
 )
@@ -237,7 +238,10 @@ async def _request_turn(
     connects to the server."""
     try:
         return await generate_turn(
-            partial(_chat_turn, client, messages, env.get_tools_schema() or None, rollout, effort, extra_body),
+            partial(
+                _chat_turn, client, messages, tools_for_turn(env, messages, env.get_tools_schema() or None),
+                rollout, effort, extra_body,
+            ),
             rollout,
             retry_on=(APIStatusError,),
             giveup=_is_terminal_for_eval,

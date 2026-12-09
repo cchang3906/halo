@@ -65,11 +65,12 @@ def session_turns(session, measure):
                     and not message.get('calls_rejected') and not message.get('refused_call_ids')
                     and not attempted_source_write([message, *replies])):
                 candidate = [*history, dict(visible, reasoning_content=thought) if thought else visible]
-                tokens = measure(candidate, session['tools'])
+                offered = None if message.get('summary_only') else session['tools']
+                tokens = measure(candidate, offered)
                 if tokens is not None and tokens <= 32768:
                     yield dict(id=f"{session['id']}:{session['seed']}:{i}", task_id=session['id'], seed=session['seed'],
                                turn=i, source=session['source'], reasoning_effort='low', messages=candidate,
-                               tools=session['tools'], tokens=tokens)
+                               tools=offered, tokens=tokens)
             previous_carried_text_and_call = bool(message.get('content') and calls)
         history.append(visible)
 

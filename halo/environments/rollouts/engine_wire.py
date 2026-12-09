@@ -291,6 +291,13 @@ def capture_request_fields(config: RolloutConfig) -> dict[str, Any]:
     return fields
 
 
+def tools_for_turn(env, messages: list[dict], tools: list[dict] | None) -> list[dict] | None:
+    if getattr(env, "summary_only_final_turn", False) is True:
+        if sum(message["role"] == "assistant" for message in messages) >= env.max_turns - 1:
+            return None
+    return tools
+
+
 def build_payload(
     messages: list[dict],
     config: RolloutConfig,

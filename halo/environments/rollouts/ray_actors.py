@@ -25,7 +25,12 @@ from halo.environments.episodes.episode_keys import CONTEXT_OVERFLOW_KEY
 from halo.environments.episodes.reasoning_effort import EpisodeEffort, bind_episode_effort
 from halo.environments.registry import EnvironmentSpec, RegisteredEnvironment, build_environment, resolve_environment
 from halo.environments.rollout_config import RolloutConfig
-from halo.environments.rollouts.engine_wire import build_payload, turn_from_chat_completion, with_cut_call_as_written
+from halo.environments.rollouts.engine_wire import (
+    build_payload,
+    tools_for_turn,
+    turn_from_chat_completion,
+    with_cut_call_as_written,
+)
 from halo.environments.rollouts.episode_loop import (
     RolloutResult,
     TurnGeneration,
@@ -391,7 +396,7 @@ class EnvironmentActor:
         config: RolloutConfig,
         reasoning_effort: str | None = None,
     ) -> dict[str, Any]:
-        return build_payload(messages, config, reasoning_effort, self._tools_schema)
+        return build_payload(messages, config, reasoning_effort, tools_for_turn(self._env, messages, self._tools_schema))
 
     async def shutdown(self):
         """Idempotent; called by RolloutManager.shutdown."""

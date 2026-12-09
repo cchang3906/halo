@@ -28,7 +28,7 @@ from halo.environments.episodes.episode_keys import (
 )
 from halo.environments.episodes.messages import REASONING_KEYS, task_prompt
 from halo.environments.episodes.reasoning_effort import bind_episode_effort
-from halo.environments.rollouts.engine_wire import turn_from_chat_completion
+from halo.environments.rollouts.engine_wire import tools_for_turn, turn_from_chat_completion
 from halo.environments.rollouts.episode_loop import TurnGeneration, play_episode
 from halo.environments.rollouts.eval_runner import serialize_trajectory
 
@@ -212,7 +212,9 @@ async def trial_episode(plan, item, row, arm, rollout, env, client, tools, tasks
                      "prompt_sha256": hashlib.sha256(protocol.encoded(messages)).hexdigest()}
         traces.append(trace)
         try:
-            gen = await protocol.provider_turn(client, messages, tools, limits, item["seed"], budget,
+            offered = tools_for_turn(env, messages, tools)
+            trace["summary_only"] = offered is None
+            gen = await protocol.provider_turn(client, messages, offered, limits, item["seed"], budget,
                                       f"{session_id}/{trace['turn']}", trace, turn_from_chat_completion)
             observations.append(messages)
             return gen
@@ -283,9 +285,11 @@ async def trial_episode(plan, item, row, arm, rollout, env, client, tools, tasks
                          refused_call_ids=list(message.refused_call_ids), forced_thinking_cap=forced_cap,
                          finish_reason=trace["finish_reason"], failed_write_or_edit=not trace["T3_no_failed_write_or_edit"])
             saved["reasoning_status"] = trace["reasoning_status"]
+            if trace["summary_only"]:
+                saved["summary_only"] = True
             target = message.to_dict(include_thinking=True)
             try:
-                trace.update(gemma_rows.measure(observations[index], target, tools))
+                trace.update(gemma_rows.measure(observations[index], target, None if trace["summary_only"] else tools))
             except (ValueError, TypeError, KeyError, TemplateError) as exc:
                 trace["training_render_error"] = type(exc).__name__
             trace["T1_gemma_prefix_exact"] = trace.get("gemma_prefix_matches", False)

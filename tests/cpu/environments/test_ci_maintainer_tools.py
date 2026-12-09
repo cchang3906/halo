@@ -138,6 +138,79 @@ def test_late_tool_replies_count_turns_including_empty_turns(episode):
     assert left.endswith('[Turns remaining: 4]') and right.endswith('[Turns remaining: 4]')
 
 
+@pytest.mark.parametrize('ending', ['summary', 'unsolicited_call', 'early'])
+def test_gpt_oss_maintainer_last_request_closes_tools(tmp_path, monkeypatch, ending):
+    import asyncio
+    import httpx
+    from openai import AsyncOpenAI
+    from halo.environments.episodes.episode_scoring import EpisodeGrade
+    from halo.environments.rollout_config import RolloutConfig
+    from halo.environments.rollouts.eval_runner import run_episode
+
+    (tmp_path / 'fixture/B').mkdir(parents=True)
+    for folder in (tmp_path, *tmp_path.parents[:2]):
+        folder.chmod(0o755)
+    env = MaintainerEnvironment(tasks_root=str(tmp_path), sandbox_backend='local', max_turns=30)
+    executed = []
+    env.registry.get('list_files').handler = lambda **kw: executed.append(kw) or 'listed'
+    monkeypatch.setattr(env, '_grade_episode', lambda *args: EpisodeGrade(0))
+    requests = []
+    def respond(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        n = len(requests)
+        message = {'role': 'assistant', 'content': ''}
+        if ending == 'early' or (n == 30 and ending == 'summary'):
+            message['content'] = 'I inspected the tests and made no changes.'
+        elif n > 1:
+            message['tool_calls'] = [dict(type='function', id=f'call-{n}-{i}', function=dict(name='list_files', arguments='{}'))
+                                     for i in range(2 if n == 29 else 1)]
+        return httpx.Response(200, json=dict(id='r', model='gpt-oss', created=0, object='chat.completion',
+            choices=[dict(index=0, message=message, finish_reason='tool_calls' if message.get('tool_calls') else 'stop')],
+            usage=dict(prompt_tokens=12, completion_tokens=6, total_tokens=18)))
+
+    async def play():
+        async with AsyncOpenAI(api_key='fixture', base_url='http://fixture/v1',
+                               http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond))) as client:
+            return await run_episode(env, 'Review this change.', {'id': 'fixture', 'answer': '[]'}, client,
+                                     rollout=RolloutConfig(model_name='gpt-oss'), extra_body={})
+    try:
+        traj = asyncio.run(play())
+    finally:
+        env.close()
+    assert len(requests) == (1 if ending == 'early' else 30)
+    if ending != 'early':
+        assert all(r.get('tools') for r in requests[:29]) and 'tools' not in requests[29]
+        notice = requests[29]['messages'][-1]
+        assert notice['role'] == 'user' and 'Summarize' in notice['content']
+        assert len(executed) == 29
+    assert traj.truncated == (ending == 'unsolicited_call')
+    assert traj.last_assistant_message().calls_rejected == (ending == 'unsolicited_call')
+    assert bool(traj.info.get('final_response')) == (ending != 'unsolicited_call')
+
+
+def test_grpo_rollout_and_trainer_agree_on_offered_tools():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from halo.environments.episodes.messages import Message
+    from halo.environments.rollout_config import RolloutConfig
+    from halo.environments.rollouts.ray_actors import EnvironmentActor
+    from halo.trainers.grpo.environmental.trajectory_tokenize import TrajectoryTokenizeMixin
+
+    env = SimpleNamespace(summary_only_final_turn=True, max_turns=30)
+    tools = [{'type': 'function', 'function': {'name': 'list_files'}}]
+    tokenizer = Mock(return_value={'input_ids': [1]})
+    tokenizer.apply_chat_template.return_value = 'prompt'
+    trainer = SimpleNamespace(_rollout_env=env, _tools_schema=tools, processing_class=tokenizer, _tokenizer=tokenizer)
+    actor = SimpleNamespace(_env=env, _tools_schema=tools)
+    for previous, expected in ((28, tools), (29, None)):
+        messages = [Message.assistant('') for _ in range(previous)] + [Message.user('Next turn')]
+        request = EnvironmentActor.__ray_metadata__.modified_class._build_payload(
+            actor, [m.to_dict() for m in messages], RolloutConfig())
+        TrajectoryTokenizeMixin._render_messages_to_ids(trainer, messages, True, {})
+        assert request.get('tools') == tokenizer.apply_chat_template.call_args.kwargs['tools'] == expected
+
+
 def test_edit_changes_only_the_unique_fragment_of_a_paged_file(episode):
     step, task, _ = episode
     path = "lib/solver_test.py"

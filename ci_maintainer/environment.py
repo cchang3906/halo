@@ -252,6 +252,8 @@ def maintainer_prompt(network, turns, code_timeout):
 
 class MaintainerEnvironment(SweEnvironment):
     save_trajectory_reasoning = True
+    summary_only_final_turn = True
+    rewrites_history_in_view = True
     SHAPING_COMPONENTS = ('ci_penalties',)
     DEFAULT_TOOL_SUCCESS_REWARD = 0.0
     DEFAULT_TOOL_ERROR_PENALTY = 0.0
@@ -311,6 +313,19 @@ class MaintainerEnvironment(SweEnvironment):
             for result in results:
                 result.content += f'\n[Turns remaining: {left}]'
         return super()._record_tool_interaction(results, trajectory)
+
+    def _step_single(self, trajectory, action, context=None):
+        if trajectory.num_turns >= self.max_turns and (context or {}).get('tool_calls'):
+            trajectory.last_assistant_message().calls_rejected = True
+            return StepOutcome(trajectory, 0.0, True, True, {})
+        outcome = super()._step_single(trajectory, action, context)
+        if not outcome.done and trajectory.num_turns == self.max_turns - 1:
+            notice = 'Final turn. Tools are closed. Summarize what you checked, any changes, and any test results.'
+            if trajectory.messages[-1].role == 'user':
+                trajectory.messages[-1].content += '\n' + notice
+            else:
+                trajectory.add_message(Message.user(notice))
+        return outcome
 
     def _folder(self, task_id):
         return f'{self.tasks_root}/{task_id.split("--")[0]}'

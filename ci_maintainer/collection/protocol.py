@@ -53,8 +53,7 @@ def nebius_body(messages, tools, max_tokens, seed):
     return {
         "model": NEBIUS,
         "messages": messages,
-        "tools": tools,
-        "tool_choice": "auto",
+        **({"tools": tools, "tool_choice": "auto"} if tools is not None else {}),
         "reasoning_effort": "low",
         "max_completion_tokens": max_tokens,
         "service_tier": "default",

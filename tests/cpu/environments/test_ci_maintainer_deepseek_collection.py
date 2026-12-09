@@ -814,14 +814,15 @@ def test_correction_teacher_reads_the_fresh_checkout(tmp_path, monkeypatch, shel
     seen = []
     class Client:
         async def post(self, path, *, json, timeout):
-            seen.append(json["messages"][-1]["content"])
+            seen.append((json["messages"], "tools" in json, "tool_choice" in json))
             final = reply(None, [])
             final["choices"][0]["message"]["content"] = "Reviewed."
             return SimpleNamespace(is_success=True, json=lambda: final)
     def grade(trajectory, context=None):
         trajectory.info["grade"] = dict(network_trace_missing=False, network_use=[], verdict="covered", reviewed_cover=True, train_reward=1)
         return EpisodeGrade(1.)
-    env = runner.CorrectionEnvironment(tasks_root=str(task.parent), sandbox_backend="local", max_turns=30, reasoning_effort="low")
+    env = runner.CorrectionEnvironment(tasks_root=str(task.parent), sandbox_backend="local",
+                                       max_turns=30 if shell_edit else 2, reasoning_effort="low")
     def snapshot(session, spec, timeout):
         changed = session.read_file("test_student.py") is not None
         if spec.get("snapshot"):
@@ -839,7 +840,15 @@ def test_correction_teacher_reads_the_fresh_checkout(tmp_path, monkeypatch, shel
                             protocol.NebiusBudget(tmp_path / "ledger"), measure, [], prefix))
     finally:
         env.close()
-    assert seen == ["fresh checkout value"], record.get("error")
+    assert len(seen) == 1, record.get("error")
+    messages, has_tools, automatic = seen[0]
+    assert any(m["role"] == "tool" and m["content"].startswith("fresh checkout value") for m in messages)
+    assert has_tools == automatic == shell_edit
+    if not shell_edit:
+        assert messages[-1]["role"] == "user" and "Summarize" in messages[-1]["content"]
+        assert record["messages"][-1]["summary_only"]
+        exported, = runner.session_turns(record, lambda candidate, tools: 23 if tools is None else None)
+        assert exported["tools"] is None
     assert record.get("student_shell_edit_turn") == (2 if shell_edit else None)
     assert record["scored"] and record["builder_eligible_turns"] == 1, record.get("error")
 

@@ -17,6 +17,7 @@ from halo.environments.episodes.episode_keys import (
 )
 from halo.environments.registry import build_environment
 from halo.environments.rollout_config import VLLM_BACKEND
+from halo.environments.rollouts.engine_wire import tools_for_turn
 from halo.environments.rollouts.episode_loop import RolloutResult
 from halo.log import warn_once
 from halo.models.introspection.context_window import (
@@ -297,11 +298,10 @@ class TrajectoryTokenizeMixin:
         """``include_thinking=False`` emits no reasoning, the probe for a template that hides prior-turn CoT. A stored
         call's wire-form arguments reach a template that renders the mapping parsed, as the engine hands them over."""
         conversation = [m.to_dict(include_thinking=include_thinking) for m in msgs]
+        tools = tools_for_turn(getattr(self, "_rollout_env", None), conversation, self._tools_schema)
         text = self.processing_class.apply_chat_template(
-            resolve_template_conversation(
-                self.processing_class, conversation, with_tools=self._tools_schema is not None
-            ),
-            tools=self._tools_schema,
+            resolve_template_conversation(self.processing_class, conversation, with_tools=tools is not None),
+            tools=tools,
             tokenize=False,
             add_generation_prompt=add_generation_prompt,
             **template_kwargs,
