@@ -575,6 +575,110 @@ def test_topup_reuses_trial_as_first_grade_and_keeps_new_seeds(release, monkeypa
         collection.topup_tasks(release, tasks, rows, trial, packets, {}, launch=True)
 
 
+
+
+@pytest.mark.parametrize("shell_edit", [False, True])
+def test_correction_teacher_reads_the_fresh_checkout(tmp_path, monkeypatch, shell_edit):
+    import hashlib
+    import os
+    from dataclasses import replace
+    from ci_maintainer.collection import runner
+    from halo.environments.episodes.episode_scoring import EpisodeGrade
+
+    if os.name != "posix":
+        pytest.skip("uses the Linux session sandbox")
+    key = "fresh"
+    task = tmp_path / "tasks" / key
+    (task / "B").mkdir(parents=True)
+    (task / "B/value.py").write_text("fresh checkout value")
+    (task / "env/bin").mkdir(parents=True)
+    (task / "env/bin/python").symlink_to(sys.executable)
+    (task / "activate").touch()
+    for folder in (tmp_path, *tmp_path.parents[:2]):
+        folder.chmod(0o755)
+    monkeypatch.setattr(protocol, "OUTPUT", tmp_path)
+    (tmp_path / "deepseek").mkdir()
+    call = {"type": "function", "id": "r", "function": {"name": "read_file", "arguments": '{"path":"value.py"}'}}
+    prefix = dict(turns=[[call]], model="student", revision="a" * 40)
+    if shell_edit:
+        prefix["turns"].append([{"id": "w", "type": "function", "function": {"name": "run_bash_command",
+                                 "arguments": json.dumps({"command": "echo pass > test_student.py"})}}])
+    case = collection.session(key, "covered", 0, {"archive": "archive"})
+    case.update(correction=True, student_prefix_sha256=hashlib.sha256(protocol.encoded(prefix)).hexdigest())
+    plan = {"check": "C", "commit": "b" * 40, "runner_kind": "hf-job", "collector_sha256": "fixture", "sweep": {"stage": "sft"}}
+    seen = []
+    class Client:
+        async def post(self, path, *, json, timeout):
+            seen.append(json["messages"][-1]["content"])
+            final = reply(None, [])
+            final["choices"][0]["message"]["content"] = "Reviewed."
+            return SimpleNamespace(is_success=True, json=lambda: final)
+    def grade(trajectory, context=None):
+        trajectory.info["grade"] = dict(network_trace_missing=False, network_use=[], verdict="covered", reviewed_cover=True, train_reward=1)
+        return EpisodeGrade(1.)
+    env = runner.CorrectionEnvironment(tasks_root=str(task.parent), sandbox_backend="local", max_turns=30, reasoning_effort="low")
+    def snapshot(session, spec, timeout):
+        changed = session.read_file("test_student.py") is not None
+        if spec.get("snapshot"):
+            return {"tests": ["test_student.py"] if changed else []}
+        assert not changed
+        return {}
+    monkeypatch.setattr(env, "_run_grader", snapshot)
+    monkeypatch.setattr(env, "_grade_episode", grade)
+    contract = runner.TrainingContract.load(protocol.RECIPE)
+    limits = replace(contract.async_config.get_rollout_config(stop_token_ids=None, reasoning_end_token_id=None, in_process_group=False), episode_timeout=60)
+    measure = SimpleNamespace(measure=lambda *args: dict(gemma_prefix_matches=True, gemma_row_tokens=23))
+    try:
+        record = asyncio.run(runner.trial_episode(plan, case, dict(prompt="Review the suite", answer="[]"), "deepseek",
+                            limits, env, Client(), env.get_tools_schema(), task.parent,
+                            protocol.NebiusBudget(tmp_path / "ledger"), measure, [], prefix))
+    finally:
+        env.close()
+    assert seen == ["fresh checkout value"], record.get("error")
+    assert record.get("student_shell_edit_turn") == (2 if shell_edit else None)
+    assert record["scored"] and record["builder_eligible_turns"] == 1, record.get("error")
+
+
+def test_student_prefix_strips_old_results_and_stops_before_entire_edit_turn():
+    from ci_maintainer.collection.corrections import replay_prefix
+
+    def call(name):
+        return {"id": "x", "type": "function", "function": {"name": name, "arguments": "{}"}}
+    read = {"role": "assistant", "reasoning": "student-secret", "content": "private", "tool_calls": [call("list_files")]}
+    tool = {"role": "tool", "content": "old-output"}
+    assert replay_prefix([read, tool, {"role": "assistant", "tool_calls": [call("read_file"), call("edit_file")]}]) == [[call("list_files")]]
+    assert replay_prefix([{"role": "assistant", "content": "I would close"}]) == []
+    assert len(replay_prefix([read, tool] * 15)) == 14
+    with pytest.raises(ValueError, match="before the handoff"):
+        replay_prefix([read, tool])
+
+
+def test_correction_roster_uses_whole_hf_training_set_and_separate_seeds(release):
+    from ci_maintainer.collection.corrections import correction_inputs
+
+    tasks, _, _, trial = collection.schedule(release, "full")
+    tasks["sft"] = trial + tasks["sft"]
+    scheduled, _ = correction_inputs(tasks, None)
+    hf = [c for s in ("sft", "reassigned") for c in tasks[s]]
+    archives = {c["id"]: c["archive_sha256"] for c in hf}
+    entries = [dict(id=key, model="student", revision="a" * 40, archive_sha256=digest,
+                    messages=[dict(role="assistant", content="done")]) for key, digest in archives.items()]
+    path = release / "student.jsonl"
+    lines(path, entries)
+    actual, prefixes = correction_inputs(tasks, path)
+    assert set(prefixes) == set(archives) and set(actual) == {"sft", "reassigned"}
+    assert {c["id"] for c in actual["sft"]} == {c["id"] for c in tasks["sft"]}
+    assert not {c["seed"] for c in hf} & {c["seed"] for group in actual.values() for c in group}
+    assert all(c["correction"] for group in actual.values() for c in group)
+    assert len(actual["reassigned"]) == 3 and len(actual["sft"]) == 13 + 18 * 3
+    lines(path, entries[:-1])
+    with pytest.raises(ValueError, match="missing student"):
+        correction_inputs(tasks, path)
+    lines(path, [*entries, dict(entries[0], id="practice-only")])
+    with pytest.raises(ValueError, match="outside"):
+        correction_inputs(tasks, path)
+
+
 def test_versioned_release_rejects_replaced_frozen_list(release):
     tasks, _, sweeps, trial = collection.schedule(release, "full")
     collection.verify_release(release, release, sweeps, tasks, trial, "full")
@@ -583,7 +687,8 @@ def test_versioned_release_rejects_replaced_frozen_list(release):
         collection.verify_release(release, release, sweeps, tasks, trial, "full")
 
 
-def test_worker_archives_the_unreasoned_tool_call_and_closing_reply(tmp_path, monkeypatch):
+@pytest.mark.parametrize("correction", [False, True])
+def test_worker_archives_the_unreasoned_tool_call_and_closing_reply(tmp_path, monkeypatch, correction):
     pytest.importorskip("torch")
     from ci_maintainer.collection import runner
     from halo.environments.episodes.messages import Message
@@ -593,9 +698,12 @@ def test_worker_archives_the_unreasoned_tool_call_and_closing_reply(tmp_path, mo
     action = [{"type": "function", "id": "call-1", "function": {"name": "list_files", "arguments": "{}"}}]
     final = reply(None, [])
     final["choices"][0]["message"]["content"] = "Tests cover it."
-    responses = iter([reply(None, action, "tool_calls"), final])
+    responses = iter([final] if correction else [reply(None, action, "tool_calls"), final])
     class Client:
         async def post(self, *args, **kwargs):
+            if correction:
+                assert kwargs["json"]["messages"][-1]["content"] == "tests"
+                assert all("student-secret" not in str(m) for m in kwargs["json"]["messages"])
             data = next(responses)
             return SimpleNamespace(is_success=True, json=lambda: data)
     limits = SimpleNamespace(max_tokens=64, max_thinking_tokens=None, max_answer_tokens=None, max_episode_tokens=100,
@@ -619,16 +727,28 @@ def test_worker_archives_the_unreasoned_tool_call_and_closing_reply(tmp_path, mo
     plan = {"check": "C", "commit": "a" * 40, "runner_kind": "modal-cpu", "collector_sha256": "collector",
                 "sweep": {"stage": "check"}}
     case = collection.session("case", "covered", 0, {"archive": "archive"})
+    prefix = None
+    if correction:
+        import hashlib
+        prefix = dict(turns=[action], model="student", revision="e" * 40)
+        case.update(correction=True, student_prefix_sha256=hashlib.sha256(protocol.encoded(prefix)).hexdigest())
     budget = protocol.NebiusBudget(tmp_path / "ledger.jsonl")
     row = {"prompt": "visible", "answer": "[]"}
     record = asyncio.run(runner.trial_episode(plan, case, row, "deepseek", limits, SimpleNamespace(max_turns=30),
-                                              Client(), [], tmp_path, budget, measure, []))
+                                              Client(), [], tmp_path, budget, measure, [], prefix))
     assert record["scored"], record.get("error")
     assert record["runner_kind"] == "modal-cpu" and record["commit"] == plan["commit"] and record["done"]
-    assert record["reasoning_valid"] and not record["all_turns_reasoning"] and record["builder_eligible_turns"] == 2
+    assert record["reasoning_valid"] and not record["all_turns_reasoning"] and record["builder_eligible_turns"] == (1 if correction else 2)
     archived = json.loads(gzip.decompress((tmp_path / "deepseek" / (case["session_id"] + ".json.gz")).read_bytes()))
-    assert archived["messages"][2]["tool_calls"] == action and archived["messages"][2]["reasoning_status"] == "missing_tool_call"
+    assert archived["messages"][2]["tool_calls"] == action
+    if correction:
+        assert archived["messages"][2]["replayed_student"] and archived["student_turns_replayed"] == 1
+        assert len(archived["turn_stats"]) == 1
+        assert [r["turn"] for r in runner.session_turns(archived, lambda *_: 30)] == [4]
+    else:
+        assert archived["messages"][2]["reasoning_status"] == "missing_tool_call"
     assert archived["messages"][-1]["reasoning_status"] == "missing" and not budget.stopped
     assert archived["turn_stats"][0]["usable_turn"] and archived["turn_stats"][0]["raw_thinking"] == {"reasoning_content": None}
     summary = runner.readout([case], [record])
-    assert summary["valid"] and summary["missing_no_call_reasoning"] == summary["missing_tool_call_reasoning"] == 1
+    assert summary["valid"] and summary["missing_no_call_reasoning"] == 1
+    assert summary["missing_tool_call_reasoning"] == (0 if correction else 1)

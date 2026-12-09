@@ -22,13 +22,14 @@ from halo.entrypoints.eval_contract import TrainingContract
 from halo.environments.episodes.episode_keys import (
     ANSWER_KEY,
     COMPLETED_KEY,
+    CONTEXT_KEY,
     EPISODE_INVALID_REASON_KEY,
     OUTPUT_BUDGET_EXHAUSTED_KEY,
 )
 from halo.environments.episodes.messages import REASONING_KEYS, task_prompt
 from halo.environments.episodes.reasoning_effort import bind_episode_effort
 from halo.environments.rollouts.engine_wire import turn_from_chat_completion
-from halo.environments.rollouts.episode_loop import play_episode
+from halo.environments.rollouts.episode_loop import TurnGeneration, play_episode
 from halo.environments.rollouts.eval_runner import serialize_trajectory
 
 if __package__:
@@ -148,7 +149,27 @@ def credit(grade):
     return {kind: paid(kind, grade) for kind in CHOICE_KINDS}
 
 
-async def trial_episode(plan, item, row, arm, rollout, env, client, tools, tasks, budget, gemma_rows, literals):
+class PrefixEdit(Exception):
+    pass
+
+
+class CorrectionEnvironment(MaintainerEnvironment):
+    def _run_bash(self, command):
+        state = self.active_trajectory().info[CONTEXT_KEY].get("student_replay")
+        if not state or not state["active"]:
+            return super()._run_bash(command)
+        state["checked"] = False
+        result = super()._run_bash(command)
+        trajectory = self.active_trajectory()
+        spec = {"task_dir": self._task(trajectory), "snapshot": True}
+        snapshot = self._run_grader(self._session_for(trajectory), spec, self.code_timeout)
+        if snapshot["tests"] or snapshot.get("tests_deleted"):
+            state["edited"] = True
+        state["checked"] = True
+        return result
+
+
+async def trial_episode(plan, item, row, arm, rollout, env, client, tools, tasks, budget, gemma_rows, literals, prefix=None):
     key = item["id"]
     session_id = item["session_id"]
     arm_out = protocol.OUTPUT / arm
@@ -162,12 +183,29 @@ async def trial_episode(plan, item, row, arm, rollout, env, client, tools, tasks
         record["admission_commit"] = plan["admission_commit"]
     if "original_archive_sha256" in item:
         record["original_archive_sha256"] = item["original_archive_sha256"]
+    replay = []
+    replayed = 0
+    replay_state = {"active": False, "checked": True, "edited": False}
     if item.get("correction") is True:
-        record["correction"] = True
+        if prefix is None or hashlib.sha256(protocol.encoded(prefix)).hexdigest() != item["student_prefix_sha256"]:
+            raise ValueError("missing or mismatched student prefix")
+        replay = prefix["turns"]
+        record.update(correction=True, student_prefix_sha256=item["student_prefix_sha256"],
+                      student_model=prefix["model"], student_revision=prefix["revision"])
 
     async def turn(messages, limits, effort):
         if any(key in message for message in messages for key in (*REASONING_KEYS, "reasoning", "reasoning_details")):
             raise protocol.RequestError("Halo observation carried previous thinking")
+        nonlocal replayed
+        if replay_state["edited"]:
+            raise PrefixEdit()
+        if not replay_state["checked"]:
+            raise ValueError("student shell replay could not verify the test snapshot")
+        replay_state["active"] = replayed < len(replay)
+        if replay_state["active"]:
+            calls = replay[replayed]
+            replayed += 1
+            return TurnGeneration(text="", tool_calls=calls, reasoning="", tokens=0, finish_reason="tool_calls" if calls else "stop")
         started = time.monotonic()
         trace = {"turn": len(traces) + 1, "max_tokens": limits.max_tokens, "thinking_cap": limits.max_thinking_tokens,
                      "request_dispatched": False, "start_seconds": round(started - start, 3),
@@ -186,13 +224,23 @@ async def trial_episode(plan, item, row, arm, rollout, env, client, tools, tasks
 
     try:
         context = {ANSWER_KEY: row["answer"], "id": key}
+        if replay:
+            context["student_replay"] = replay_state
         effort = bind_episode_effort(context, env, max_tokens=rollout.max_tokens,
                                      max_thinking_tokens=rollout.max_thinking_tokens,
                                      max_episode_tokens=rollout.max_episode_tokens,
                                      max_answer_tokens=rollout.max_answer_tokens)
         async with asyncio.timeout(rollout.episode_timeout):
-            played = await play_episode(env, task_prompt(row["prompt"]), context, effort, turn, rollout,
-                                        log_prefix=f"Check {plan['check']}", keep_lost=lambda exc: True)
+            while True:
+                try:
+                    played = await play_episode(env, task_prompt(row["prompt"]), context, effort, turn, rollout,
+                                                log_prefix=f"Check {plan['check']}", keep_lost=lambda e: not isinstance(e, PrefixEdit))
+                    break
+                except PrefixEdit:
+                    replay = replay[:replayed - 1]
+                    record["student_shell_edit_turn"] = replayed
+                    replayed = 0
+                    replay_state.update(active=False, checked=True, edited=False)
         trajectory = played.trajectory
         grade = trajectory.info.get("grade") or {}
         wire = serialize_trajectory(trajectory, include_reasoning=True)
@@ -212,8 +260,11 @@ async def trial_episode(plan, item, row, arm, rollout, env, client, tools, tasks
         for position, (message, saved) in enumerate(zip(trajectory.messages, wire["messages"], strict=True)):
             if message.role != "assistant":
                 continue
-            index = assistant_index
             assistant_index += 1
+            if assistant_index <= replayed:
+                saved["replayed_student"] = True
+                continue
+            index = assistant_index - replayed - 1
             positions[position] = index
             trace = traces[index]
             calls = tool_marks(message, replies, tasks / key, timing_lines)
@@ -253,7 +304,10 @@ async def trial_episode(plan, item, row, arm, rollout, env, client, tools, tasks
             saved["turn_rules"] = {field: trace[field] for field in (
                 "reasoning_present", "T1_gemma_prefix_exact", "T1_gemma_prefix_approved", "T2_ended_naturally",
                 "T3_no_failed_write_or_edit", "T4_under_32768", "T5_at_most_4000_reasoning", "usable_turn")}
-        emitted = traces[:assistant_index]
+        emitted = traces[:assistant_index - replayed]
+        if item.get("correction"):
+            scored = scored and replayed == len(replay) and bool(emitted)
+            record["student_turns_replayed"] = replayed
         thinking_each_turn = bool(emitted) and all(t["reasoning_present"] for t in emitted)
         reasoning_valid = bool(emitted) and all("reasoning_status" in t for t in emitted)
         last = next((m.content for m in reversed(trajectory.messages) if m.role == "assistant"), "")
@@ -379,7 +433,8 @@ async def main(plan, tasks):
     if config.get("network") != "monitored" or config.get("reasoning_effort") != "low" or config.get("max_turns") != 30:
         raise ValueError("saved environment contract changed")
     config.update(tasks_root=str(tasks), sandbox_backend="local")
-    env = MaintainerEnvironment(**config)
+    env_type = CorrectionEnvironment if plan["phase"] == "correction" else MaintainerEnvironment
+    env = env_type(**config)
     if env.carry_reasoning:
         raise ValueError("saved harness must strip earlier thinking")
     tools = env.get_tools_schema()
@@ -407,6 +462,7 @@ async def main(plan, tasks):
                                               "nebius_request": protocol.nebius_body([], [], 8192, 0),
                                               "provider_seed_verified": False, "earlier_reasoning_in_requests": False})
     literals = [value for value in (secret, os.environ.get("HF_TOKEN")) if value]
+    prefixes = json.loads((protocol.MOUNT / "student-prefixes.json").read_bytes()) if plan["phase"] == "correction" else {}
     gate = asyncio.Semaphore(plan["max_active"])
     summaries = {}
     try:
@@ -420,7 +476,7 @@ async def main(plan, tasks):
                     if budget.stopped:
                         return None
                     return await trial_episode(plan, item, rows[item["id"]], "deepseek", rollout, env, client, tools,
-                                               tasks, budget, rows_tokenizer, literals)
+                                               tasks, budget, rows_tokenizer, literals, prefixes.get(item["id"]))
 
             recorded = await asyncio.gather(*(play(item) for item in plan["tasks"]))
             summary = readout(plan["tasks"], [record for record in recorded if record is not None],

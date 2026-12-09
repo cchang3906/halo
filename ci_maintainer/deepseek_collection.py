@@ -10,6 +10,7 @@ from pathlib import Path
 
 from ci_maintainer.choice_split import CATEGORIES, SEALED_CHECK_SPEED, choice_kind, repository_key
 from ci_maintainer.collection import hosts, receipts
+from ci_maintainer.collection.corrections import correction_inputs
 from ci_maintainer.collection.practice import practice_groups
 from ci_maintainer.collection.topup import LIMIT, decisions, grade_result
 from ci_maintainer.collection.protocol import (
@@ -204,9 +205,11 @@ def runtime_commit(repo, admission):
     return commit
 
 
-def worker_plan(root, repo, stage, phase, cases, rows, sweep, budget, *, repaired=None):
+def worker_plan(root, repo, stage, phase, cases, rows, sweep, budget, *, repaired=None, prefixes=None):
     candidates = {case["id"]: rows[case["id"]] for case in cases}
     files = {"tasks.jsonl": b"".join(encoded(row) for row in candidates.values())}
+    if prefixes:
+        files["student-prefixes.json"] = encoded({key: prefixes[key] for key in candidates})
     for case in cases:
         key = case["id"]
         name = f"tasks/{key}.tgz"
@@ -341,7 +344,7 @@ def run(args):
     if args.trial_only and (args.phase != "topup" or any((args.launch, args.stage_inputs, args.sessions, args.status, args.pull))):
         raise ValueError("--trial-only is a local top-up preview")
     repaired = None
-    if args.phase in ("full", "topup") and not (args.pull or args.status):
+    if args.phase in ("full", "topup", "correction") and not (args.pull or args.status):
         from ci_maintainer.collection.baseline import repaired_archives
 
         repaired = repaired_archives(root / "release/packets/tasks")
@@ -351,6 +354,14 @@ def run(args):
     if args.pull or args.status:
         hosts.pull(state, args.repo, args.bucket, status_only=args.status)
         return
+    prefixes = None
+    if args.phase == "correction":
+        if args.stage == "check":
+            raise ValueError("correction collection uses the two HF training lists")
+        if not args.student_sessions and (args.launch or args.stage_inputs or args.sessions):
+            raise ValueError("--student-sessions is required for correction collection and export")
+        tasks["sft"] = [*trial, *tasks["sft"]]
+        tasks, prefixes = correction_inputs(tasks, args.student_sessions)
     wave_report = None
     if args.phase == "topup":
         tasks, wave_report = topup_tasks(root, tasks, rows, trial, read(root / "release/packets/index.json"),
@@ -359,8 +370,8 @@ def run(args):
         groups = [(args.trial or base / "trial-sft", trial)]
         if args.phase == "full":
             groups.extend((base / f"full-{stage}", cases) for stage, cases in tasks.items())
-        if args.phase == "topup":
-            groups = [(base / f"topup-{stage}", cases) for stage, cases in tasks.items() if cases]
+        if args.phase in ("topup", "correction"):
+            groups = [(base / f"{args.phase}-{stage}", cases) for stage, cases in tasks.items() if cases]
         old_trial = {case["id"]: case for case in trial}
         count = receipts.export_sessions(
             args.sessions, groups, transform=lambda entry: migrated_trial_session(entry, root, rows, old_trial))
@@ -376,7 +387,7 @@ def run(args):
             continue
         budget = (trial_budget(root) if args.phase == "trial" else
                   full_budget(measured, len(cases), stage) if measured is not None else None)
-        plan, files = worker_plan(root, args.repo, stage, args.phase, cases, rows, sweeps[stage], budget, repaired=repaired)
+        plan, files = worker_plan(root, args.repo, stage, args.phase, cases, rows, sweeps[stage], budget, repaired=repaired, prefixes=prefixes)
         prepared[stage] = (plan, files)
     if args.launch or args.stage_inputs:
         if args.stage not in prepared:
@@ -410,11 +421,12 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("phase", choices=("trial", "full", "topup"))
+    parser.add_argument("phase", choices=("trial", "full", "topup", "correction"))
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--repo", type=Path, default=REPO)
     parser.add_argument("--trial", type=Path)
     parser.add_argument("--trial-only", action="store_true")
+    parser.add_argument("--student-sessions", type=Path)
     parser.add_argument("--stage", choices=tuple(HOSTS), default="sft")
     parser.add_argument("--bucket", default="cchang3906/ci-maintainer-check")
     action = parser.add_mutually_exclusive_group()

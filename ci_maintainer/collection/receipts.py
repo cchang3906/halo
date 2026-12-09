@@ -44,7 +44,7 @@ def archives(state, cases, *, include_unscored=False):
             continue
         entry = json.loads(gzip.decompress(path.read_bytes()))
         if (any(entry.get(k) != case.get(k) for k in ("id", "session_id", "seed", "kind", "archive_sha256",
-                                                      "original_archive_sha256", "correction"))
+                                                      "original_archive_sha256", "correction", "student_prefix_sha256"))
                 or entry["commit"] != plan["commit"] or entry["collector_sha256"] != plan["collector_sha256"]
                 or entry.get("admission_commit", entry["commit"]) != plan.get("admission_commit", plan["commit"])
                 or entry["source"] != NEBIUS or entry["model"] != NEBIUS or entry["runner_kind"] != plan["runner_kind"]

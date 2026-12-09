@@ -43,7 +43,7 @@ def session_turns(session, measure):
             long_thought = thought and (message.get('reasoning_tokens') or 0) > MAX_TARGET_REASONING_TOKENS
             completed = (all(c.get('id') in returned for c in calls) if calls else
                          bool(message.get('content')) and i == len(messages) - 1)
-            if (not previous_carried_text_and_call and completed
+            if (not message.get('replayed_student') and not previous_carried_text_and_call and completed
                     and not capped and not long_thought and not write_error and not message.get('truncated')
                     and message.get('finish_reason') != 'length' and not message.get('cut_tool_calls')
                     and not message.get('calls_rejected') and not message.get('refused_call_ids')
