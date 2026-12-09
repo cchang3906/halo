@@ -1,4 +1,5 @@
 model_name_or_path: google/gemma-4-26B-A4B-it
+model_revision: 4d7ae4984b7db7de8f8457170b3f1a419ee76d52
 moe_balancing: none
 chat_template: jinja-templates/gemma4/gemma4-reasoning-effort.jinja
 force_chat_template: true

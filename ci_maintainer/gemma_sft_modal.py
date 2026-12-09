@@ -42,9 +42,11 @@ def shared_rows(root):
 @app.function(image=image, gpu='H200', cpu=2, memory=16384, retries=0, max_containers=1,
               timeout=9000, volumes={'/shared': shared, '/results': results},
               secrets=[modal.Secret.from_name('huggingface-secret')])
-def train(epochs: int):
+def train(epochs: int, rows_sha256: str):
     os.chdir('/workspace')
     folder, digest = shared_rows(Path('/shared'))
+    if digest != rows_sha256:
+        raise ValueError('The shared rows differ from the local Gemma tokenizer check')
     dataset = load_from_disk(str(folder))
     if (set(dataset) != {'train', 'test'} or dataset['train'].features != dataset['test'].features
             or not all(len(rows) for rows in dataset.values())):
@@ -76,7 +78,7 @@ def train(epochs: int):
 
 
 @app.local_entrypoint()
-def main(epochs: int, timeout_seconds: int):
-    if epochs < 1 or timeout_seconds < 1:
-        raise ValueError('Supply the approved training length and timeout')
-    sys.stdout.write(train.with_options(timeout=timeout_seconds).remote(epochs) + '\n')
+def main(epochs: int, timeout_seconds: int, rows_sha256: str):
+    if epochs < 1 or timeout_seconds < 1 or len(rows_sha256) != 64:
+        raise ValueError('Supply the approved epochs, timeout and checked dataset hash')
+    sys.stdout.write(train.with_options(timeout=timeout_seconds).remote(epochs, rows_sha256) + '\n')

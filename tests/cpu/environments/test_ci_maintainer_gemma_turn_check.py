@@ -1,0 +1,31 @@
+import json
+
+import pytest
+
+from ci_maintainer.collection.protocol import GEMMA
+from ci_maintainer.gemma_turn_check import row_checker
+from ci_maintainer.turn_rows import turn_counter
+
+
+def test_real_gemma_masks_only_last_turn():
+    try:
+        check = row_checker()
+    except OSError as exc:
+        pytest.skip(f"Gemma tokenizer unavailable offline: {exc}")
+    measure = turn_counter(GEMMA)
+    tools = [{"type": "function", "function": {"name": "read_file", "parameters": {
+        "type": "object", "properties": {"path": {"type": "string"}}}}}]
+    history = [{"role": "user", "content": "Review this change."},
+               {"role": "assistant", "tool_calls": [{"id": "r", "type": "function", "function": {
+                   "name": "read_file", "arguments": '{"path":"a.py"}'}}]},
+               {"role": "tool", "tool_call_id": "r", "content": "def f(): pass"}]
+    for last in ({"role": "assistant", "content": "Reviewed."},
+                 {"role": "assistant", "content": "Reviewed.", "reasoning_content": "Check the call."},
+                 history[1]):
+        msgs = history + [last]
+        row = dict(id="sample", reasoning_effort="low", messages=json.dumps(msgs), tools=json.dumps(tools),
+                   tokens=measure(msgs, tools))
+        tokens, labels = check(row)
+        assert 0 < labels < tokens == row["tokens"]
+        with pytest.raises(ValueError, match="length"):
+            check(dict(row, tokens=tokens + 1))
