@@ -1,5 +1,6 @@
 import argparse
 import json
+import random
 import subprocess
 from collections import Counter, defaultdict
 from functools import cache
@@ -14,6 +15,21 @@ from ci_maintainer.sft_rows import attempted_source_write, jsonl, supervised
 from ci_maintainer.sweep_admission import verify_dataset
 
 MAX_TARGET_REASONING_TOKENS = 4000
+MAX_SESSION_SHOWINGS = 3
+
+
+def training_order(categories, seed):
+    order = balanced_order(categories, seed)
+    if max(Counter(order).values()) <= MAX_SESSION_SHOWINGS:
+        return order
+    copies = Counter()
+    capped = []
+    for index in order:
+        if copies[index] < MAX_SESSION_SHOWINGS:
+            capped.append(index)
+            copies[index] += 1
+    random.Random(seed).shuffle(capped)
+    return capped
 
 
 def session_turns(session, measure):
@@ -211,10 +227,7 @@ def main():
         if rows:
             pools['test' if repository_key(repo) in held else 'train'].append(rows)
     training = pools['train']
-    order = balanced_order([part[0]['category'] for part in training],args.seed)
-    copies = max(Counter(order).values())
-    if copies > 3:
-        raise ValueError(f'{dict(Counter(g[0]["category"] for g in training))}: balancing would show a session {copies} times')
+    order = training_order([part[0]['category'] for part in training], args.seed)
     if not pools['test']:
         raise ValueError('no validation sessions')
     samples = {'train':[r for i in order for r in training[i]],'test':[r for part in pools['test'] for r in part]}
@@ -227,6 +240,8 @@ def main():
     validation = sorted(k for k in tasks if repository_key(labels[k]['repo']) in held)
     print(json.dumps({'admitted_prs': len(tasks), 'validation_prs': validation,
                       'sessions_passing_provenance': len(eligible),
+                      'train_session_showings': Counter(training[i][0]['category'] for i in order),
+                      'train_max_session_showings': max(Counter(order).values()),
                       'splits': {name: {'sessions_with_rows': len(pools[name]),
                                        'unique_turns': sum(map(len, pools[name])),
                                        'written_rows': len(rows), 'tokens': sum(r['tokens'] for r in rows),

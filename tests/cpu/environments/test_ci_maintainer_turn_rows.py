@@ -1,5 +1,6 @@
 import json
 import sys
+from collections import Counter
 from types import SimpleNamespace
 
 import pytest
@@ -25,6 +26,16 @@ def test_session_caps_apply_before_expanding_turns():
     for kind, expected in [('needs_test', 1), ('speed', 1), ('covered', 2)]:
         chosen = select_sessions([sample(s,kind) for s in [9,5,1]], {'p':kind})
         assert [r['seed'] for r in chosen] == [1,5][:expected]
+
+
+def test_three_showings_keep_every_majority_session_and_cap_the_minority():
+    kinds = ['needs_test'] * 128 + ['covered'] * 10
+    order = turn_rows.training_order(kinds, 0)
+    assert Counter(order) == {i: 1 if kind == 'needs_test' else 3 for i, kind in enumerate(kinds)}
+    assert order == turn_rows.training_order(kinds, 0)
+    assert order != turn_rows.training_order(kinds, 1)
+    balanced = ['needs_test'] * 3 + ['covered']
+    assert turn_rows.training_order(balanced, 0) == turn_rows.balanced_order(balanced, 0)
 
 
 def test_covered_selection_uses_attempt_order_after_credit():
