@@ -13,6 +13,7 @@ MODAL_OVERHEAD_SECONDS = 25
 COMMAND = "umask 077; chmod 700 /root; exec python3 -B -u /root/trial/input/prepare.py"
 HF_IMAGE = "public.ecr.aws/whitecircle/halo:hopper-1.3.0"
 MODAL_IMAGE = "im-2Dk7uKmcI4hjwfxzmTl4lp"
+MODAL_TERMINAL = {"SUCCESS", "FAILURE", "INIT_FAILURE", "TERMINATED", "TIMEOUT"}
 
 
 def claim(state, plan):
@@ -116,6 +117,16 @@ def output_path(folder, name):
     return dest
 
 
+def terminal_modal_pull(state):
+    if not (state / "meter.json").is_file() or not (state / "job.json").is_file():
+        return False
+    job = json.loads((state / "job.json").read_bytes())
+    meter = json.loads((state / "meter.json").read_bytes())
+    return (meter.get("id") == job["id"] and meter.get("group") == job["group"]
+            and meter.get("status") in MODAL_TERMINAL
+            and meter.get("session_archives") == sorted(p.name for p in (state / "results/deepseek").glob("*.json.gz")))
+
+
 def pull(state, repo, bucket, *, status_only=False):
     plan = json.loads((state / "plan.json").read_bytes())
     job = json.loads((state / "job.json").read_bytes())
@@ -151,14 +162,22 @@ def pull(state, repo, bucket, *, status_only=False):
         import modal
         from modal.volume import FileEntryType
 
+        graph = modal.FunctionCall.from_id(job["id"]).get_call_graph()
         if status_only:
-            print(json.dumps({"id": job["id"], "call_graph": str(modal.FunctionCall.from_id(job["id"]).get_call_graph())}))
+            print(json.dumps({"id": job["id"], "call_graph": str(graph)}))
             return
+        statuses = [node.status.name for node in graph if node.function_call_id == job["id"]]
         volume = modal.Volume.from_name(job["volume"])
+        archives = []
         for entry in volume.iterdir("out", recursive=True):
             if entry.type == FileEntryType.FILE and entry.path.startswith("out/"):
                 dest = output_path(out, entry.path.removeprefix("out/"))
                 with dest.open("wb") as stream:
                     volume.read_file_into_fileobj(entry.path, stream)
-        modal.FunctionCall.from_id(job["id"]).get(timeout=0)
+                if dest.parent == out.resolve() / "deepseek" and dest.name.endswith(".json.gz"):
+                    archives.append(dest.name)
+        if len(statuses) != 1 or statuses[0] not in MODAL_TERMINAL:
+            raise ValueError("a terminal Modal call receipt is not available yet")
+        write_json(state / "meter.json", {"group": job["group"], "id": job["id"], "status": statuses[0],
+                                         "session_archives": sorted(archives)})
     print(json.dumps({"group": job["group"], "results": str(out)}))

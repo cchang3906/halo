@@ -336,13 +336,16 @@ def topup_tasks(root, tasks, rows, trial, packets, repaired, *, launch=False, tr
                     entry = migrated_trial_session(entry, root, rows, old_trial)
                     grade = grade_result(entry)
                 attempts.setdefault(case["id"], {})[case["attempt"]] = grade
-            if expected and not ((state / "results/completed.json").exists() or (state / "meter.json").exists()):
-                incomplete.append(folder)
+            if expected:
+                pulled = (hosts.terminal_modal_pull(state) if folder == "full-check" else
+                          (state / "results/completed.json").exists() or (state / "meter.json").exists())
+                if not pulled:
+                    incomplete.append(folder)
+        if incomplete and not trial_only:
+            raise ValueError(f"pull the remaining round-one results before freezing the wave: {incomplete}")
         selected, report = decisions(tasks, attempts)
         wave = {"selected": selected, "report": report}
         if launch:
-            if incomplete:
-                raise ValueError(f"pull the remaining round-one results before freezing the wave: {incomplete}")
             with frozen.open("xb") as stream:
                 stream.write(encoded(wave))
     planned = {}

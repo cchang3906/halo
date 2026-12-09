@@ -692,6 +692,33 @@ def test_wrong_modal_python_fails_before_remote_access_or_claim(tmp_path, monkey
     assert not modal.mock_calls
 
 
+@pytest.mark.parametrize("status", ["FAILURE", "SUCCESS", "TIMEOUT", "PENDING", "wrong_call", "download_error"])
+def test_modal_pull_receipt_requires_terminal_call_and_all_archives(tmp_path, monkeypatch, status):
+    job = dict(group="full-check", id="fc-original", volume="group-volume")
+    save(tmp_path / "job.json", job)
+    save(tmp_path / "plan.json", dict(group=job["group"], runner_kind="modal-cpu"))
+    modal = MagicMock()
+    monkeypatch.setitem(sys.modules, "modal", modal)
+    monkeypatch.setitem(sys.modules, "modal.volume", SimpleNamespace(FileEntryType=SimpleNamespace(FILE="file")))
+    node = SimpleNamespace(function_call_id=job["id"] if status != "wrong_call" else "fc-other",
+                           status=SimpleNamespace(name="FAILURE" if status in {"wrong_call", "download_error"} else status))
+    modal.FunctionCall.from_id.return_value.get_call_graph.return_value = [node]
+    volume = modal.Volume.from_name.return_value
+    volume.iterdir.return_value = [SimpleNamespace(path="out/deepseek/a.json.gz", type="file")]
+    if status == "download_error":
+        volume.read_file_into_fileobj.side_effect = OSError("interrupted pull")
+    if status in {"PENDING", "wrong_call", "download_error"}:
+        with pytest.raises((ValueError, OSError)):
+            hosts.pull(tmp_path, None, None)
+        assert not (tmp_path / "meter.json").exists()
+        return
+    hosts.pull(tmp_path, None, None)
+    assert receipts.read(tmp_path / "meter.json")["status"] == status
+    assert hosts.terminal_modal_pull(tmp_path)
+    save(tmp_path / "job.json", dict(job, id="fc-other"))
+    assert not hosts.terminal_modal_pull(tmp_path)
+
+
 def test_topup_handles_terminal_unscored_attempts():
     from ci_maintainer.collection.topup import decisions
     cases = [{"id": k, "kind": "covered", "attempt": 1} for k in ("a", "b", "c", "d", "e")]
@@ -726,8 +753,11 @@ def test_topup_reuses_trial_as_first_grade_and_keeps_new_seeds(release, monkeypa
     tasks, rows, _, trial = collection.schedule(release, "full")
     packets = receipts.read(release / "release/packets/index.json")
     key = "sft-12"
-    for folder in ("trial-sft", "full-sft"):
-        save(release / "deepseek-collection" / folder / "plan.json", {})
+    base = release / "deepseek-collection"
+    for folder in ("trial-sft", "full-sft", "full-check", "full-reassigned"):
+        save(base / folder / "plan.json", {})
+        if folder != "full-check":
+            save(base / folder / "results/completed.json", {})
     def archives(state, cases, *, include_unscored):
         assert include_unscored
         for case in cases:
@@ -737,11 +767,17 @@ def test_topup_reuses_trial_as_first_grade_and_keeps_new_seeds(release, monkeypa
     monkeypatch.setattr(collection, "migrated_trial_session", lambda e, *_: e)
     preview, report = collection.topup_tasks(release, tasks, rows, trial, packets, {}, trial_only=True)
     assert not any(preview.values()) and report["first_only"] == {"left_alone": 1}
+    for launch in (False, True):
+        with pytest.raises(ValueError, match=r"pull the remaining.*full-check"):
+            collection.topup_tasks(release, tasks, rows, trial, packets, {}, launch=launch)
+    job = dict(group="full-check", id="fc-original")
+    save(base / "full-check/job.json", job)
+    save(base / "full-check/meter.json", dict(job, status="FAILURE", session_archives=[]))
     wave, _ = collection.topup_tasks(release, tasks, rows, trial, packets, {})
     assert [c["attempt"] for c in wave["sft"]] == [2, 3, 4]
     assert len({c["seed"] for c in wave["sft"] + [c for c in trial + tasks["sft"] if c["id"] == key]}) == 5
-    with pytest.raises(ValueError, match="pull the remaining"):
-        collection.topup_tasks(release, tasks, rows, trial, packets, {}, launch=True)
+    assert not (base / "topup-wave.json").exists()
+    assert collection.topup_tasks(release, tasks, rows, trial, packets, {}, launch=True)[0] == wave
 
 
 
