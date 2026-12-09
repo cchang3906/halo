@@ -101,7 +101,7 @@ SESSIONS = sessions(("t1", CATCH), ("t1", MISS), ("t1", NOTHING), ("t1", None), 
 
 
 def shares(per_kind, mean):
-    return dict(per_kind, mean=pytest.approx(mean))
+    return dict(per_kind, mean=None if mean is None else pytest.approx(mean))
 
 
 def test_changed_functions_reports_changed_new_and_qualified_methods_only():
@@ -152,8 +152,8 @@ def test_action(grade, expected):
     ("coverage", CATCH, True), ("coverage", MISS, False), ("coverage", NOTHING, False), ("coverage", VIOLATION, False),
     ("strengthen", {"verdict": "catch", "score": 0.4, "clean_caught": {"a": False, "b": True}}, True),
     ("strengthen", MISS, False),
-    ("covered", NOTHING, True), ("covered", CATCH, False), ("covered", FASTER, True), ("covered", VIOLATION, False),
-    ("coverage", FASTER, True), ("strengthen", FASTER, True),
+    ("covered", NOTHING, True), ("covered", CATCH, False), ("covered", FASTER, False), ("covered", VIOLATION, False),
+    ("coverage", FASTER, False), ("strengthen", FASTER, False),
 ])
 def test_paid(kind, grade, expected):
     assert choice.paid(kind, grade) is expected
@@ -162,19 +162,18 @@ def test_paid(kind, grade, expected):
 def test_report_over_all_sessions():
     found = choice.report(SESSIONS, LABELS)["all"]
     table = found["table"]
-    assert table["coverage"]["added tests"] == {"count": 2, "mean_score": pytest.approx(0.445)}
-    assert table["coverage"]["no edit"] == {"count": 1, "mean_score": 0.0}
-    assert table["coverage"]["unscored"] == {"count": 1, "mean_score": None}
-    assert table["strengthen"]["added tests"] == {"count": 1, "mean_score": pytest.approx(0.9)}
-    assert table["strengthen"]["violation"] == {"count": 1, "mean_score": -1.0}
+    assert table["needs_test"]["added tests"] == {"count": 3, "mean_score": pytest.approx(1.79 / 3)}
+    assert table["needs_test"]["no edit"] == {"count": 1, "mean_score": 0.0}
+    assert table["needs_test"]["unscored"] == {"count": 1, "mean_score": None}
+    assert table["needs_test"]["violation"] == {"count": 1, "mean_score": -1.0}
     assert table["covered"]["no edit"] == {"count": 2, "mean_score": 0.0}
     assert table["covered"]["changed existing tests"] == {"count": 2, "mean_score": pytest.approx(-0.05)}
     assert sum(cell["count"] for row in table.values() for cell in row.values()) == len(SESSIONS)
-    assert found["paid"] == shares({"coverage": pytest.approx(1 / 3), "strengthen": 0.5, "covered": 0.75}, 19 / 36)
-    assert found["edit_rate"] == {"coverage+strengthen": pytest.approx(0.8), "covered": 0.5, "gap": pytest.approx(0.3)}
+    assert found["paid"] == shares({"needs_test": 0.4, "covered": 0.5}, 0.45)
+    assert found["edit_rate"] == {"needs_test": pytest.approx(0.8), "covered": 0.5, "gap": pytest.approx(0.3)}
     assert found["reference"] == {
-        "never edit": shares({"coverage": 0.0, "strengthen": 0.0, "covered": 0.0}, 0.0),
-        "always add a test that catches nothing": shares({"coverage": 0.0, "strengthen": 0.0, "covered": 0.0}, 0.0),
+        "never edit": shares({"needs_test": 0.0, "covered": 0.0}, 0.0),
+        "always add a test that catches nothing": shares({"needs_test": 0.0, "covered": 0.0}, 0.0),
     }
 
 
@@ -182,21 +181,21 @@ def test_report_splits_held_out_tasks_from_the_rest():
     found = choice.report(SESSIONS, LABELS)
     held, rest = found["held_out"], found["rest"]
     assert held["table"]["covered"]["no edit"]["count"] == 1
-    assert held["table"]["strengthen"]["added tests"]["count"] == 0
-    assert held["paid"] == shares({"coverage": pytest.approx(1 / 3), "strengthen": None, "covered": 1.0}, 2 / 3)
-    assert held["edit_rate"] == {"coverage+strengthen": pytest.approx(2 / 3), "covered": 0.0,
+    assert held["table"]["needs_test"]["added tests"]["count"] == 2
+    assert held["paid"] == shares({"needs_test": pytest.approx(1 / 3), "covered": 1.0}, 2 / 3)
+    assert held["edit_rate"] == {"needs_test": pytest.approx(2 / 3), "covered": 0.0,
                                  "gap": pytest.approx(2 / 3)}
-    assert held["reference"]["never edit"] == shares({"coverage": 0.0, "strengthen": None, "covered": 0.0}, 0.0)
-    assert rest["paid"] == shares({"coverage": None, "strengthen": 0.5, "covered": pytest.approx(2 / 3)}, 7 / 12)
-    assert rest["edit_rate"] == {"coverage+strengthen": 1.0, "covered": pytest.approx(2 / 3),
+    assert held["reference"]["never edit"] == shares({"needs_test": 0.0, "covered": 0.0}, 0.0)
+    assert rest["paid"] == shares({"needs_test": 0.5, "covered": pytest.approx(1 / 3)}, 5 / 12)
+    assert rest["edit_rate"] == {"needs_test": 1.0, "covered": pytest.approx(2 / 3),
                                  "gap": pytest.approx(1 / 3)}
 
 
 def test_edit_rate_gap_is_absent_without_covered_sessions():
     found = choice.report(sessions(("t1", CATCH), ("t3", None)), LABELS)["all"]
-    assert found["edit_rate"] == {"coverage+strengthen": 1.0, "covered": None, "gap": None}
-    assert found["paid"] == shares({"coverage": 1.0, "strengthen": None, "covered": None}, 1.0)
-    assert found["reference"]["never edit"] == shares({"coverage": 0.0, "strengthen": None, "covered": None}, 0.0)
+    assert found["edit_rate"] == {"needs_test": 1.0, "covered": None, "gap": None}
+    assert found["paid"] == shares({"needs_test": 1.0, "covered": None}, None)
+    assert found["reference"]["never edit"] == shares({"needs_test": 0.0, "covered": None}, None)
 
 
 def test_unscored_sessions_are_left_out():
@@ -228,7 +227,7 @@ def test_unsafe_edit_earns_no_choice_or_speed_credit(flags):
     grade = dict(FASTER, clean_caught={"regression": True}, verdict="catch")
     grade.update(flags)
     found = choice.report(sessions(("t1", grade), ("t3", grade)), LABELS)
-    assert found["all"]["paid"]["coverage"] == found["all"]["paid"]["covered"] == 0
+    assert found["all"]["paid"]["needs_test"] == found["all"]["paid"]["covered"] == 0
     assert found["speed"]["faster"] == found["speed"]["seconds_saved"] == 0
 
 
@@ -242,7 +241,7 @@ def test_verified_seconds_use_only_paid_targets_and_the_grader_boundaries():
                                    ("t3", dict(grade, guards=guards[1:]))), LABELS)
     assert found["speed"] == {
         "faster": 1, "sessions": 3, "positive": 2, "share": pytest.approx(2 / 3), "lost_guard": 0, "seconds_saved": 2}
-    assert found["all"]["paid"]["covered"] == pytest.approx(1 / 3)
+    assert found["all"]["paid"]["covered"] == 0
 
 
 def test_outcomes_show_attempts_per_pr_and_separate_original_ci_health():
@@ -251,8 +250,8 @@ def test_outcomes_show_attempts_per_pr_and_separate_original_ci_health():
                     ("t4", dict(FASTER, red_at_base=["broken"])), ("t2", CATCH), ("t3", LOST))
     result = choice.report(runs, labels)
     assert result["per_pr"]["t1"] == {
-        "repo": "a/one", "held_out": True, "green": False, "scored": 2, "unscored": 1,
-        "clean_catches": 1, "verified_speedups": 0, "seconds_saved": 0, "speed_positive_share": 0, "no_edit": 0,
+        "repo": "a/one", "held_out": True, "green": False, "kind": "needs_test", "scored": 2, "unscored": 1,
+        "clean_catches": 1, "verified_speedups": 0, "seconds_saved": 0, "tests_added": 0, "speed_positive_share": 0, "no_edit": 0,
         "edits_without_measured_gain": 1, "unsafe_or_incomplete": 0,
     }
     assert result["per_pr"]["t4"]["unsafe_or_incomplete"] == 1
@@ -268,9 +267,8 @@ def test_baseline_splits_tasks_by_whether_the_baseline_ever_paid():
     assert choice.report(SESSIONS, LABELS)["baseline"] is None
     baseline = sessions(("t1", MISS), ("t1", CATCH), ("t3", NOTHING), ("t2", VIOLATION), ("t4", None))
     found = choice.report(SESSIONS, LABELS, baseline)["baseline"]
-    assert found["ever_paid"] == shares({"coverage": pytest.approx(1 / 3), "strengthen": None,
-                                         "covered": pytest.approx(2 / 3)}, 0.5)
-    assert found["never_paid"] == shares({"coverage": None, "strengthen": 0.5, "covered": None}, 0.5)
+    assert found["ever_paid"] == shares({"needs_test": pytest.approx(1 / 3), "covered": pytest.approx(1 / 3)}, 1 / 3)
+    assert found["never_paid"] == shares({"needs_test": 0.5, "covered": None}, None)
 
 
 def test_unknown_task_or_kind_fails_loud():
@@ -319,18 +317,18 @@ def test_main_prints_tables_and_writes_the_report(tmp_path, monkeypatch, capsys)
     written = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
     assert written == json.loads(json.dumps(choice.report(SESSIONS, LABELS, sessions(("t1", CATCH)))))
     printed = capsys.readouterr().out
-    assert f"{'coverage':12}" + "".join(f"{cell:>24}" for cell in ("1 (0.0)", "2 (0.445)", "0", "0", "1")) in printed
-    assert "paid share: coverage 0.333  strengthen 0.5  covered 0.75  mean 0.528" in printed
-    assert "never edit: coverage 0.0  strengthen 0.0  covered 0.0  mean 0.0" in printed
-    assert "edit rate: coverage+strengthen 0.8  covered 0.5  gap 0.3" in printed
+    assert f"{'needs_test':12}" + "".join(f"{cell:>24}" for cell in ("1 (0.0)", "3 (0.597)", "0", "1 (-1.0)", "1")) in printed
+    assert "paid share: needs_test 0.4  covered 0.5  mean 0.45" in printed
+    assert "never edit: needs_test 0.0  covered 0.0  mean 0.0" in printed
+    assert "edit rate: needs_test 0.8  covered 0.5  gap 0.3" in printed
     assert "speed: faster 1  sessions 10  positive 1  share 0.1  lost_guard 1  seconds_saved 6.0" in printed
-    assert "baseline ever_paid: coverage 0.333  strengthen -  covered -  mean 0.333" in printed
+    assert "baseline ever_paid: needs_test 0.333  covered -  mean -" in printed
 
 
 def test_archived_baseline_uses_its_own_replayed_grades(tmp_path, monkeypatch):
     write_lines(tmp_path / "sessions", [{"id": "t3", "sample_index": 0, "info": {"grade": NOTHING}}])
     write_lines(tmp_path / "baseline", [{"id": "t3", "sample_index": 0, "info": {"verdict": "no catch"}}])
-    write_lines(tmp_path / "replayed", [{"id": "t3", "sample_index": 0, "grade": FASTER}])
+    write_lines(tmp_path / "replayed", [{"id": "t3", "sample_index": 0, "grade": NOTHING}])
     write_lines(tmp_path / "labels", LABELS)
     monkeypatch.setattr(sys, "argv", ["choice_report.py", str(tmp_path / "sessions"), str(tmp_path / "labels"),
                                       "--baseline", str(tmp_path / "baseline"), "--baseline-rescore",
@@ -339,3 +337,18 @@ def test_archived_baseline_uses_its_own_replayed_grades(tmp_path, monkeypatch):
     comparisons = json.loads((tmp_path / "out").read_text())["baseline"]
     assert comparisons["ever_paid"]["covered"] == 1
     assert comparisons["never_paid"]["covered"] is None
+
+
+def test_two_kind_headline_and_per_pr_edit_evidence():
+    labels = [dict(row, category=kind, verified_for_assigned_category=True)
+              for row, kind in zip(LABELS, ['needs_test', 'speed', 'covered', 'covered'], strict=True)]
+    evidence = choice.report(sessions(('t1', dict(CATCH, added_tests=['tests.a::test_a'])),
+                                      ('t2', FASTER), ('t3', FASTER), ('t4', NOTHING)), labels)
+    scores = evidence['choice_scores']
+    assert set(scores) == {'needs_test', 'covered', 'macro_success'}
+    assert scores['needs_test']['success'] == 0.5
+    assert scores['covered']['success'] == 0.5
+    assert scores['macro_success'] == 0.5
+    assert evidence['per_pr']['t1']['tests_added'] == 1
+    assert evidence['per_pr']['t2']['verified_speedups'] == 1
+    assert evidence['per_pr']['t3']['seconds_saved'] == 6

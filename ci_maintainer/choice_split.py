@@ -9,6 +9,7 @@ from pathlib import Path
 TRAIN_GROUPS = ("sft", "grpo", "check")
 NEEDS = {"sft": 70, "grpo": 60, "check": 60}
 CATEGORIES = ("needs_test", "speed", "covered")
+CHOICE_KINDS = ("needs_test", "covered")
 SEALED_CHECK_SPEED = frozenset({
     "ESSS__oop-ext-37", "andersbogsnes__ml_tooling-752", "nipype__pydra-261",
     "polkascan__py-scale-codec-72", "scikit-rf__scikit-rf-1256", "unt-libraries__django-invite-66",
@@ -38,6 +39,10 @@ def category(label):
     return "speed" if label["verified_speed"] else "needs_test"
 
 
+def choice_kind(category):
+    return "needs_test" if category in ("speed", "coverage", "strengthen") else category
+
+
 def runnable_in_group(task_id, group):
     if group == "check" and task_id in SEALED_CHECK_SPEED:
         return False
@@ -45,10 +50,11 @@ def runnable_in_group(task_id, group):
 
 
 def balanced_order(categories, seed, block_size=1):
-    pools = {kind: [i for i, value in enumerate(categories) if value == kind] for kind in CATEGORIES}
+    categories = [choice_kind(category) for category in categories]
+    pools = {kind: [i for i, value in enumerate(categories) if value == kind] for kind in CHOICE_KINDS}
     if any(not pool for pool in pools.values()) or sum(map(len, pools.values())) != len(categories):
-        raise ValueError("balanced training requires verified rows for all three categories")
-    quantum = block_size // math.gcd(block_size, len(CATEGORIES))
+        raise ValueError("balanced training requires verified rows for both task kinds")
+    quantum = block_size // math.gcd(block_size, len(CHOICE_KINDS))
     draws = math.ceil(max(map(len, pools.values())) / quantum) * quantum
     rng = random.Random(seed)
     streams = []
@@ -59,8 +65,8 @@ def balanced_order(categories, seed, block_size=1):
             stream.extend(pool)
         streams.append(stream[:draws])
     order = []
-    for triple in zip(*streams, strict=True):
-        order.extend(rng.sample(triple, len(triple)))
+    for pair in zip(*streams, strict=True):
+        order.extend(rng.sample(pair, len(pair)))
     return order
 
 

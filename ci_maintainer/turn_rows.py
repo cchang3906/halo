@@ -1,12 +1,18 @@
 import argparse
 import json
+import subprocess
 from collections import Counter, defaultdict
+from functools import cache
 from itertools import islice
 from pathlib import Path
 
-from ci_maintainer.choice_split import SEALED_CHECK_SPEED, balanced_order, repository_key
+from ci_maintainer import replay_suite
+from ci_maintainer.choice_report import paid
+from ci_maintainer.choice_split import SEALED_CHECK_SPEED, balanced_order, choice_kind, repository_key
 from ci_maintainer.sft_rows import attempted_source_write, jsonl, supervised
 from ci_maintainer.sweep_admission import verify_dataset
+
+MAX_TARGET_REASONING_TOKENS = 4000
 
 
 def session_turns(session, measure):
@@ -15,6 +21,8 @@ def session_turns(session, measure):
     previous_carried_text_and_call = False
     for i, message in enumerate(messages):
         visible = {k: message[k] for k in ('role', 'content', 'name', 'tool_call_id', 'tool_calls') if message.get(k) is not None}
+        if message['role'] == 'user' and isinstance(visible.get('content'), str):
+            visible['content'] = replay_suite.current_request(visible['content'])
         if message['role'] == 'assistant':
             calls = message.get('tool_calls') or []
             replies = []
@@ -31,10 +39,11 @@ def session_turns(session, measure):
             cap = message.get('thinking_cap')
             capped = cap is not None and message.get('reasoning_tokens') is not None and message['reasoning_tokens'] >= cap
             thought = message.get('reasoning_content') or message.get('reasoning')
+            long_thought = thought and (message.get('reasoning_tokens') or 0) > MAX_TARGET_REASONING_TOKENS
             completed = (all(c.get('id') in returned for c in calls) if calls else
                          bool(message.get('content')) and i == len(messages) - 1)
             if (not previous_carried_text_and_call and completed
-                    and not capped and not write_error and not message.get('truncated')
+                    and not capped and not long_thought and not write_error and not message.get('truncated')
                     and message.get('finish_reason') != 'length' and not message.get('cut_tool_calls')
                     and not message.get('calls_rejected') and not message.get('refused_call_ids')
                     and not attempted_source_write([message, *replies])):
@@ -76,14 +85,12 @@ def select_sessions(sessions, categories):
                 or g.get('network_trace_missing') is not False
                 or g['verdict'] not in ('catch','no catch','covered') or g['train_reward'] <= 0):
             continue
-        kind = categories[task]
-        if {'needs_test':g['verdict']=='catch' and g.get('main',0)>0, 'covered':g['verdict']=='covered' and g.get('reviewed_cover'),
-            'speed':g.get('speed',0)>0}[kind]:
-            groups[task].append(s)
+        if paid(categories[task], g):
+            groups[task, s.get('correction') is True].append(s)
     result = []
-    for task, group in sorted(groups.items()):
-        kind = categories[task]
-        group.sort(key=lambda s: (-s['grade']['train_reward'], -(kind=='speed' and timing_before_edit(s)),
+    for (task, _), group in sorted(groups.items()):
+        kind = choice_kind(categories[task])
+        group.sort(key=lambda s: (-s['grade']['train_reward'], -(s['grade'].get('speed', 0) > 0 and timing_before_edit(s)),
                                   s.get('stats',{}).get('completion_tokens',float('inf')), s['seed']))
         result.extend(group[:1 if kind=='needs_test' else 2])
     return result
@@ -100,6 +107,9 @@ def turn_counter(model):
                                 GenerationConfig.from_pretrained(model,local_files_only=True))
     fields = dict(conversation_field='messages', tools_field='tools', reasoning_effort_field='reasoning_effort')
     def measure(messages, tools):
+        thought = messages[-1].get('reasoning_content')
+        if thought and len(tokenizer.encode(thought, add_special_tokens=False)) > MAX_TARGET_REASONING_TOKENS:
+            return None
         row = dict(tools=tools, reasoning_effort='low')
         prompt = render_conversation(tokenizer,messages[:-1],row,add_generation_prompt=True,**fields)
         prefix = tokenize_rendered(tokenizer,prompt,for_generation=True)['input_ids']
@@ -109,6 +119,15 @@ def turn_counter(model):
             prefix = tokenize_rendered(tokenizer,prompt.removesuffix('<|channel>thought\n'),for_generation=True)['input_ids']
         return len(tokens) if tokens[:len(prefix)] == prefix else None
     return measure
+
+
+@cache
+def runtime_is_admitted(admission, runtime):
+    if admission == runtime:
+        return True
+    git = ['git', '-C', str(Path(__file__).resolve().parents[1]), 'merge-base', '--is-ancestor']
+    return all(subprocess.run([*git, before, after], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+               for before, after in [(admission, runtime), (runtime, 'HEAD')])
 
 
 def main():
@@ -159,7 +178,9 @@ def main():
         k = s['id']
         if k in grpo_ids:
             continue
-        if (k not in tasks or s['commit'] not in provenance[k][1] or s['network']!='monitored'
+        admission = s.get('admission_commit', s['commit'])
+        if (k not in tasks or admission not in provenance[k][1] or not runtime_is_admitted(admission, s['commit'])
+                or s['network']!='monitored'
                 or (former is not None and s.get('runner_kind') != provenance[k][0])
                 or s['reasoning_effort']!='low' or s['tools']!=tools or s['messages'][0]!={'role':'system','content':prompt}):
             raise ValueError(f'{k}: session does not match the frozen SFT sweep and harness')
@@ -168,7 +189,7 @@ def main():
             continue
         eligible.append(s)
     measure = turn_counter(args.model)
-    categories = {k:labels[k]['category'] for k in tasks}
+    categories = {k:choice_kind(labels[k]['category']) for k in tasks}
     pools = {'train':[], 'test':[]}
     for s in select_sessions(eligible,categories):
         k = s['id']

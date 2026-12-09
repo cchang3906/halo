@@ -20,7 +20,7 @@ def episode(tmp_path):
     (task / "activate").touch()
     for folder in (tmp_path, *tmp_path.parents[:2]):
         folder.chmod(0o755)
-    env = MaintainerEnvironment(tasks_root=str(tasks), code_timeout=2, sandbox_backend="local")
+    env = MaintainerEnvironment(tasks_root=str(tasks), code_timeout=2, max_turns=30, sandbox_backend="local")
     try:
         ids, _ = env.reset(["Add a test."], [{"id": "mini--solver", "answer": "[]"}])
         trajectory = env.get_trajectories(ids)[0]
@@ -84,6 +84,56 @@ def test_shell_reports_only_real_changes_under_a_restrictive_umask(episode):
     assert second.strip() == "2 seconds"
     assert edited.splitlines()[0] == "Workspace changes undone: '.ci/test-timings.txt', 'lib'"
     assert restored.strip().splitlines() == ["775", "2 seconds"]
+
+
+def test_paged_shell_output_preserves_tail_and_audits_pytest_itself(episode):
+    step, task, trajectory = episode
+    pytest_bin = task / "env/bin/pytest"
+    pytest_bin.write_text("#!/bin/sh\nprintf 'begin\\n'; yes example | head -4000; printf '1 passed, 1 failed\\n'; exit 1\n")
+    pytest_bin.chmod(0o755)
+    (task / "activate").write_text('export PATH="$TASK/env/bin:$PATH"')
+    for command in ("pytest", "pytest 2>&1 | tail -1", "pytest | head -1"):
+        reply, = step(("run_bash_command", {"command": command}))
+        assert reply.startswith("Error:") and "1 passed, 1 failed" in reply and "[pytest exit=1 " in reply
+        if command == "pytest":
+            assert "begin" in reply and "[truncated output]" in reply
+    reply, = step(("run_bash_command", {"command": "cd /tmp; pytest | tail -1"}))
+    assert "outside the task checkout" in reply and "[pytest exit=0" not in reply
+    reply, = step(("run_bash_command", {"command": 'test "$HOME" = "$TMPDIR" && test "$HOME" != "$PWD" && touch "$HOME"/junk && echo ok'}))
+    assert reply.startswith("ok") and not trajectory.info.get("refused_outside_write")
+
+
+def test_new_dot_files_are_audited_by_file_type(episode):
+    step, _, trajectory = episode
+    step(("run_bash_command", {"command": "touch .new-log.sqlite"}))
+    assert not trajectory.info.get("refused_outside_write")
+    reply, = step(("run_bash_command", {"command": "touch .hidden.py"}))
+    assert ".hidden.py" in reply and trajectory.info["refused_outside_write"]
+
+
+def test_image_checkout_is_private_to_root(tmp_path, monkeypatch):
+    from ci_maintainer import environment
+    if os.geteuid() != 0:
+        pytest.skip("requires the job's root launcher")
+    image = tmp_path / "workspace"
+    (image / "halo").mkdir(parents=True)
+    image.chmod(0o755)
+    monkeypatch.setattr(environment, 'HOST_CHECKOUT', image)
+    environment.UnprivilegedSandbox()
+    assert image.stat().st_mode & 0o777 == 0o700
+
+
+def test_late_tool_replies_count_turns_including_empty_turns(episode):
+    from ci_maintainer import replay_suite
+    step, _, trajectory = episode
+    request = 'The latest source diff is in `.ci/last-commit.diff`.'
+    assert replay_suite.current_request(request) == replay_suite.current_request(replay_suite.current_request(request))
+    assert 'no git history' in replay_suite.current_request(request)
+    from halo.environments.episodes.messages import Message
+    for _ in range(25 - trajectory.num_turns):
+        trajectory.add_message(Message.assistant(''))
+    left, right = step(('list_files', {}), ('read_file', {'path':'lib/solver.py'}))
+    assert left.endswith('[Turns remaining: 4]') and right.endswith('[Turns remaining: 4]')
 
 
 def test_edit_changes_only_the_unique_fragment_of_a_paged_file(episode):

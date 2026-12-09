@@ -14,7 +14,7 @@ from pathlib import Path
 
 from ci_maintainer.grader import GUARD_BUDGET, VIOLATION_SCORE, unchanged_grade
 from ci_maintainer.network import ISOLATED_ENV, OFFLINE_ENV, NetworkTrace
-from ci_maintainer.replay_suite import plain_pytest, writable_test
+from ci_maintainer.replay_suite import current_request, pytest_command, writable_test
 from ci_maintainer.sft_rows import settle_covered_review
 from halo.environments.episodes.episode_keys import ANSWER_KEY, CONTEXT_KEY, SANDBOX_FAULT_KEY, SOLVE_RATE_KEY
 from halo.environments.episodes.episode_scoring import EpisodeGrade
@@ -64,6 +64,7 @@ UID_BASE = 60_001
 UID_LIMIT = 61_184
 UID_LEASES = Path('/run/halo-ci-maintainer-uids')
 PASSWD = Path('/etc/passwd')
+HOST_CHECKOUT = Path('/workspace')
 
 
 def successful_grade(report):
@@ -168,6 +169,11 @@ class UnprivilegedSandbox(LocalSubprocessSandbox):
         super().__init__(**kwargs)
         self.network = network
         self.network_trace = None
+        host_checkout = HOST_CHECKOUT
+        if os.geteuid() == 0 and (host_checkout / 'halo').is_dir():
+            if host_checkout.stat().st_uid != 0:
+                raise SandboxInfraError('The Halo image checkout must be owned by root.')
+            host_checkout.chmod(0o700)
         self.strace = shutil.which('strace') if network == 'monitored' else None
         if network == 'monitored' and (os.geteuid() != 0 or self.strace is None):
             raise ValueError('monitored CI maintainer training needs root and strace')
@@ -287,6 +293,21 @@ class MaintainerEnvironment(SweEnvironment):
         write.description = 'Create a test file or rewrite one created in this session. Use edit_file for existing tests.'
         self.registry = NativeToolRegistry.combine(file_tools, NativeToolRegistry().register(read).register(bash).register(edit))
 
+    def _reset_single(self, prompt, context=None):
+        trajectory = super()._reset_single(prompt, context)
+        for message in reversed(trajectory.messages):
+            if message.role == 'user':
+                message.content = current_request(message.content)
+                break
+        return trajectory
+
+    def _record_tool_interaction(self, results, trajectory):
+        left = self.max_turns - trajectory.num_turns
+        if 0 <= left <= 5:
+            for result in results:
+                result.content += f'\n[Turns remaining: {left}]'
+        return super()._record_tool_interaction(results, trajectory)
+
     def _folder(self, task_id):
         return f'{self.tasks_root}/{task_id.split("--")[0]}'
 
@@ -343,7 +364,7 @@ class MaintainerEnvironment(SweEnvironment):
         if not result.ok:
             raise SandboxInfraError(f'The file tool could not finish: {reply}')
         if reply != 'OK':
-            if not writable_test(path):
+            if not writable_test(path) and not reply.endswith(' is a new non-test artifact.'):
                 trajectory.info['refused_outside_write'] = True
             raise ToolCallRefused(reply)
         return session
@@ -354,26 +375,37 @@ class MaintainerEnvironment(SweEnvironment):
         task = self._task(trajectory)
         session = self._session_for(trajectory)
         limit = round(self.code_timeout)
+        suite = pytest_command(command)
+        if suite is not None:
+            command = suite.shell()
         script = (f'TASK={shlex.quote(task)}; . "$TASK/activate"\n'
                   'scratch=$(/usr/bin/mktemp -d /tmp/halo-ci-pytest.XXXXXXXX) || exit 1\n'
                   'trap \'/bin/rm -rf -- "$scratch"\' EXIT\n'
-                  'export PYTEST_DEBUG_TEMPROOT="$scratch"\n'
+                  'export HOME="$scratch" TMPDIR="$scratch" PYTEST_DEBUG_TEMPROOT="$scratch"\n'
                   'export TZ=UTC PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$PWD"\n'
                   f'timeout -k 5 {limit} bash -c {shlex.quote(command)}\n'
                   f'status=$?; [ $status -eq 124 ] && echo "stopped: the command ran longer than {limit} seconds" >&2; exit $status')
         try:
             output = run_code_via_sandbox(script, session, timeout=self.code_timeout * CPU_SECONDS_PER_SECOND, language='bash')
         finally:
-            suite = plain_pytest(command)
-            notices, refused = self._restore(session, task, task_id, suite)
+            notices, refused = self._restore(session, task, task_id)
             if refused:
                 trajectory.info['refused_outside_write'] = True
         prefix = 'Test artifacts cleared' if suite and not refused else 'Workspace changes undone'
-        return f'{prefix}: {", ".join(map(repr, notices))}\n{output}' if notices else output
+        output = f'{prefix}: {", ".join(map(repr, notices))}\n{output}' if notices else output
+        cap = self.max_observation_chars
+        if cap and len(output) > cap:
+            marker = '\n…[truncated output]…\n'
+            if cap <= len(marker):
+                return output[-cap:]
+            keep = cap - len(marker)
+            head = keep // 2
+            output = output[:head] + marker + output[len(output) - (keep - head):]
+        return output
 
-    def _restore(self, session, task, task_id, suite=False):
+    def _restore(self, session, task, task_id):
         argv = [f'{task}/env/bin/python', '-I', '-S', '-', '--restore-workspace', f'{task}/B', task_id, '--write-audit']
-        restore = shlex.join(argv + (['--pytest-artifacts'] if suite else []))
+        restore = shlex.join(argv)
         result = session.run(f'exec {restore}', stdin=REPLAY, language='bash', timeout=self.code_timeout)
         if result.agent_fault or result.stderr.startswith('working directory tampered:'):
             raise SandboxAgentFault(result.agent_fault or result.stderr[:300])

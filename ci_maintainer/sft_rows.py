@@ -8,16 +8,16 @@ import shlex
 import sys
 import tarfile
 from collections import Counter
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 if __package__:
-    from .choice_split import CATEGORIES, balanced_order, rank, repository_key
+    from .choice_split import CHOICE_KINDS, balanced_order, choice_kind, rank, repository_key
     from .choice_report import clean_grade, saved_seconds
-    from .replay_suite import plain_pytest, writable_test
+    from .replay_suite import plain_pytest, pytest_command, writable_test
 else:
-    from choice_split import CATEGORIES, balanced_order, rank, repository_key
+    from choice_split import CHOICE_KINDS, balanced_order, choice_kind, rank, repository_key
     from choice_report import clean_grade, saved_seconds
-    from replay_suite import plain_pytest, writable_test
+    from replay_suite import plain_pytest, pytest_command, writable_test
 
 
 def jsonl(path):
@@ -60,7 +60,20 @@ def usable_tool_calls(messages, tool_names):
     return True
 
 
-def attempted_source_write(messages):
+def restored_paths(message):
+    first = (message.get('content') or '').partition('\n')[0]
+    prefix = 'Workspace changes undone: '
+    if not first.startswith(prefix):
+        return ()
+    try:
+        return ast.literal_eval('(' + first[len(prefix):] + ',)')
+    except (ValueError, SyntaxError):
+        return ()
+
+
+def attempted_source_write(messages, base_files=None):
+    replies = {m.get('tool_call_id'): (m.get('content') or '').splitlines()[:1]
+               for m in messages if m.get('role') == 'tool'}
     shell_calls = {}
     for m in messages:
         for call in m.get('tool_calls', ()):
@@ -79,42 +92,58 @@ def attempted_source_write(messages):
                 except ValueError:
                     continue
                 if isinstance(args, dict) and isinstance(args.get('path'), str) and not writable_test(args['path']):
-                    return True
+                    path = PurePosixPath(args['path'])
+                    if any(line.endswith(' is a new non-test artifact.') for line in replies.get(call.get('id'), ())):
+                        continue
+                    if base_files is None or path.suffix == '.py' or path.as_posix() in base_files:
+                        return True
         if m.get('role') == 'tool' and m.get('tool_call_id') in shell_calls:
-            first = (m.get('content') or '').partition('\n')[0]
-            prefix = 'Workspace changes undone: '
-            if first.startswith(prefix):
-                try:
-                    paths = ast.literal_eval('(' + first[len(prefix):] + ',)')
-                except (ValueError, SyntaxError):
+            for p in restored_paths(m):
+                if not isinstance(p, str) or writable_test(p):
                     continue
-                if any(isinstance(p, str) and Path(p).suffix == '.py' and not writable_test(p)
-                       and not (shell_calls[m['tool_call_id']] and re.match(r'^pytest-of-[^/]+/pytest-\d+/', p))
-                       for p in paths):
+                if base_files is not None and p in base_files:
+                    return True
+                scratch = shell_calls[m['tool_call_id']] and re.match(r'^pytest-of-[^/]+/pytest-\d+/', p)
+                if PurePosixPath(p).suffix == '.py' and not scratch:
                     return True
     return False
 
 
-def pytest_witness(words, content, key):
-    if words[:3] == ['python', '-m', 'pytest']:
-        words = words[2:]
-    if not words or words[0] != 'pytest' or not re.search(r'\b[1-9]\d* passed\b', content):
+def pytest_witness(command, content, key, workspace=None):
+    if isinstance(command, list):
+        command = shlex.join(command)
+    run = pytest_command(command)
+    summary = re.findall(r'(?m)^[= \t]*(?:\d+ [\w-]+(?:, )?)+(?: in [\d.]+s(?: \([^\n]*\))?)?[= \t]*$', content)
+    if not run or '--collect-only' in run.argv or not summary or not re.search(r'\b[1-9]\d* passed\b', summary[-1]):
         return False
-    args = [w for w in words[1:] if w not in ('-q', '-v', '-vv', '-s', '--verbose', '--disable-warnings', '2>&1')]
-    if not args or any(not re.fullmatch(r'[^\s;&|`$<>]+\.py(?:::[^;&|`$<>]+)?', arg) for arg in args):
+    if re.search(r'\b[1-9]\d* (?:failed|errors?|xpassed|deselected)\b|^\s*(?:FAILED |ERROR |Error:)', content, re.M):
         return False
+    receipt = re.search(r'(?m)^\[pytest exit=(\d+) root=(/[^]\n]+) cwd=([^]\n]*)\]\s*(?:\[Turns remaining: \d+\])?\s*\Z', content)
+    directory = PurePosixPath(run.directory)
+    if receipt:
+        if int(receipt[1]) != 0 or (directory.is_absolute() and not directory.is_relative_to(receipt[2])):
+            return False
+        directory = PurePosixPath(receipt[3].lstrip('/'))
+    elif directory.is_absolute():
+        if not workspace or not directory.is_relative_to(workspace):
+            return False
+        directory = directory.relative_to(workspace)
     owner, _, test = key.partition('::')
-    for arg in args:
-        path, _, selected = arg.removeprefix('./').partition('::')
-        module = path[:-3].replace('/', '.')
-        if owner != module and not owner.startswith(module + '.'):
+    verbose = re.findall(r'(?m)^\s*(\S+\.py)::(.+?)\s+(PASSED|SKIPPED|XFAIL)\b', content)
+    if verbose:
+        return any(status == 'PASSED' and
+                   (str(directory / path)[:-3].replace('/', '.') + '::' + node).replace('::', '.') == key.replace('::', '.')
+                   for path, node, status in verbose)
+    if run.selected:
+        return False
+    for arg in run.targets or ['.']:
+        path, _, selected = arg.partition('::')
+        target = directory / path
+        module = '.'.join(target.with_suffix('').parts) if target.suffix == '.py' else '.'.join(target.parts)
+        if module and owner != module and not owner.startswith(module + '.'):
             continue
-        node = '::'.join([*owner[len(module):].strip('.').split('.'), test]).lstrip(':')
-        pattern = rf'(?m)^\s*(?:\./)?{re.escape(path)}::{re.escape(node)}\s+PASSED\b'
-        if re.search(pattern, content):
-            return True
-        if (not selected or selected in (node, node.partition('[')[0])) and not re.search(
-                r'\b\d+ (?:skipped|failed|errors?|xfailed|xpassed|deselected)\b|^\s*(?:FAILED|ERROR)\s', content, re.M):
+        node = '::'.join(filter(None, [*owner[len(module):].strip('.').split('.'), test]))
+        if not selected or selected in (node, node.partition('[')[0]) or node.startswith(selected + '::'):
             return True
     return False
 
@@ -125,6 +154,7 @@ def reviewed_cover(messages, changed, catches):
     calls = {call['id']: call['function'] for m in messages if m['role'] == 'assistant'
              for call in m.get('tool_calls', []) if call.get('id')}
     reviewed_change = ran_test = False
+    workspace = None
     for m in messages:
         if m['role'] != 'tool' or not (call := calls.get(m.get('tool_call_id'))):
             continue
@@ -148,7 +178,9 @@ def reviewed_cover(messages, changed, catches):
                 continue
             while words and re.fullmatch(r'(?:DJANGO_SETTINGS_MODULE=[\w.]+|PYTHONPATH=[\w./:]+)', words[0]):
                 words = words[1:]
-            if not words or words[0] not in {'cat', 'head', 'tail', 'sed', 'rg', 'grep', 'pytest', 'python', 'git'}:
+            if words == ['pwd'] and re.fullmatch(r'/[^\s\n]+', content.splitlines()[0]):
+                workspace = content.splitlines()[0]
+            if not words or (not plain_pytest(args.get('command')) and words[0] not in {'cat', 'head', 'tail', 'sed', 'rg', 'grep', 'git'}):
                 continue
             paths = [word.partition('::')[0] for word in words[1:]]
             reads_contents = words[0] in {'cat', 'head', 'tail', 'sed'}
@@ -165,7 +197,7 @@ def reviewed_cover(messages, changed, catches):
             name = node.partition('[')[0]
             if not name or not re.search(rf'(?<!\w){re.escape(name)}(?!\w)', messages[-1]['content']):
                 continue
-            if pytest_witness(words, content, key):
+            if call['name'] == 'run_bash_command' and pytest_witness(args.get('command'), content, key, workspace):
                 ran_test = True
     return reviewed_change and ran_test
 
@@ -175,12 +207,26 @@ def cover_evidence(futures):
             {k for f in futures if f.get('caught_by_suite') for k in f.get('suite_catches', ())})
 
 
-def settle_covered_review(report, messages, futures):
+def settle_covered_review(report, messages, futures, base_files=None):
     if report.get('verdict') == 'covered':
-        reviewed = (not report.get('refused_outside_write') and not attempted_source_write(messages)
+        reviewed = (not report.get('refused_outside_write') and not attempted_source_write(messages, base_files)
                     and reviewed_cover(messages, *cover_evidence(futures)))
         report.update(reviewed_cover=reviewed, train_reward=float(reviewed))
     return report
+
+
+def rescore_transcript_grade(report, messages, futures, base_files):
+    from ci_maintainer.grader import unchanged_grade
+
+    grade = report.copy()
+    if grade.get('refused_outside_write'):
+        reported = [p for m in messages if m.get('role') == 'tool' for p in restored_paths(m)]
+        if (reported and not any(re.fullmatch(r'\(\d+ more\)', p) for p in reported)
+                and not attempted_source_write(messages, base_files)):
+            grade['refused_outside_write'] = False
+            if grade['verdict'] == 'no change':
+                grade.update(unchanged_grade(futures))
+    return settle_covered_review(grade, messages, futures, base_files)
 
 
 def actions(grade, label, messages, evidence):
@@ -278,20 +324,26 @@ def supervised_splits(rows, labels, seed=0, validation_fraction=0.05):
         kind = action_category(row)
         if kind == 'speed' and not label.get('verified_speed'):
             raise ValueError(f"{row['id']} lacks a verified speed reference")
-        if kind != label['category']:
+        if kind == 'speed' and 'catch' not in row['actions']:
+            continue
+        if choice_kind(kind) != choice_kind(label['category']):
             continue
         if row['id'] in unique:
-            raise ValueError(f"duplicate SFT demonstration: {row['id']}")
+            previous = unique[row['id']]
+            if action_category(previous) == kind:
+                raise ValueError(f"duplicate SFT demonstration: {row['id']}")
+            if len(previous['actions']) >= len(row['actions']):
+                continue
         unique[row['id']] = row
     ordered = [unique[k] for k in sorted(unique)]
     by_repo = {}
     for label in labels.values():
         if label['group'] == 'sft' and label.get('verified_for_assigned_category', True):
-            by_repo.setdefault(repository_key(label['repo']), set()).add(label['category'])
+            by_repo.setdefault(repository_key(label['repo']), set()).add(choice_kind(label['category']))
     eligible = sorted(set(by_repo) - grpo_repos, key=lambda r: rank(f'{seed}:{r}'))
     size = max(1, math.ceil(len(by_repo) * validation_fraction))
     held = set()
-    for kind in CATEGORIES:
+    for kind in CHOICE_KINDS:
         if any(kind in by_repo[r] for r in held):
             continue
         match = next((r for r in eligible if kind in by_repo[r]), None)

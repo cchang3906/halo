@@ -211,7 +211,7 @@ def test_only_the_frozen_sft_group_can_export_a_demonstration(tmp_path):
 
 
 @pytest.mark.parametrize("summary,expected", [
-    ("9 passed in 0.3s",True), ("9 passed, 1 skipped",False), ("9 passed, 1 xfailed",False),
+    ("9 passed in 0.3s",True), ("9 passed, 1 skipped",True), ("9 passed, 1 xfailed",True),
     ("9 passed, 1 xpassed",False), ("9 passed, 1 deselected",False), ("9 passed, 1 error",False),
     ("9 passed, 1 failed",False), ("no tests ran",False),
 ])
@@ -237,3 +237,22 @@ def test_verbose_witness_counts_even_when_another_test_is_skipped():
     content = 'tests/test_api.py::test_roundtrip PASSED [50%]\n1 passed, 1 skipped'
     assert sft_rows.pytest_witness(args, content, 'tests.test_api::test_roundtrip')
     assert not sft_rows.pytest_witness(args, content, 'tests.test_api::test_other')
+
+
+@pytest.mark.parametrize('command,summary,ok', [
+    ('python3 -m pytest tests --tb=short | tail -10', '3 passed, 1 xfailed', True),
+    ('pytest -q | head -n 5', '3 passed, 1 skipped', True),
+    ('cd tests; pytest test_api.py -x 2>&1 | tail -4', '3 passed', True),
+    ('cd tests && pytest -q', '3 passed', True),
+    ('cd missing && pytest -q', '3 passed', False),
+    ('cd /workspace && pytest -q', '3 passed', False),
+    ('pytest -k unrelated', '3 passed', False),
+    ('pytest --collect-only', '3 passed', False),
+    ('pytest | tail -10', '3 passed, 1 deselected', False),
+    ('pytest | tail -10', '2 passed\n[pytest exit=1 root=/tmp/task cwd=]', False),
+    ('pytest -s', 'The README says 2 passed yesterday.', False),
+    ('cd /workspace; pytest', '2 passed\n[pytest exit=0 root=/tmp/task cwd=]', False),
+    ('printf "3 passed" | tail -2', '3 passed', False),
+])
+def test_shared_pytest_command_evidence(command, summary, ok):
+    assert sft_rows.pytest_witness(command, summary, 'tests.test_api::test_roundtrip', '/tmp/task') is ok

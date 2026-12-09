@@ -43,8 +43,10 @@ def archives(state, cases, *, include_unscored=False):
         if path is None:
             continue
         entry = json.loads(gzip.decompress(path.read_bytes()))
-        if (any(entry[k] != case[k] for k in ("id", "session_id", "seed", "kind", "archive_sha256"))
+        if (any(entry.get(k) != case.get(k) for k in ("id", "session_id", "seed", "kind", "archive_sha256",
+                                                      "original_archive_sha256", "correction"))
                 or entry["commit"] != plan["commit"] or entry["collector_sha256"] != plan["collector_sha256"]
+                or entry.get("admission_commit", entry["commit"]) != plan.get("admission_commit", plan["commit"])
                 or entry["source"] != NEBIUS or entry["model"] != NEBIUS or entry["runner_kind"] != plan["runner_kind"]
                 or entry["network"] != "monitored" or entry["admission_stage"] != plan["sweep"]["stage"]):
             raise ValueError(f"{case['session_id']} differs from its plan")
@@ -68,7 +70,7 @@ def archives(state, cases, *, include_unscored=False):
             yield entry
 
 
-def export_sessions(output, groups):
+def export_sessions(output, groups, *, transform=None):
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as folder:
         tmp = Path(folder) / "sessions.jsonl"
@@ -80,7 +82,7 @@ def export_sessions(output, groups):
                     if key in seen:
                         raise ValueError(f"duplicate session {key}")
                     seen.add(key)
-                    stream.write(encoded(entry))
+                    stream.write(encoded(transform(entry) if transform else entry))
         if output.exists():
             raise FileExistsError(output)
         os.link(tmp, output)
@@ -98,7 +100,8 @@ def measured_trial(state, cases, sweep, *, required):
     except FileNotFoundError as error:
         raise ValueError("complete trial archives, cost ledger and terminal HF job receipt are required") from error
     if (plan["phase"] != "trial" or plan["model"] != NEBIUS or plan["runner_kind"] != "hf-job"
-            or plan["tasks"] != cases or plan["sweep"] != sweep or plan["commit"] not in sweep["commits"]
+            or plan["tasks"] != cases or plan["sweep"] != sweep
+            or plan.get("admission_commit", plan["commit"]) not in sweep["commits"]
             or len(cases) != 30):
         raise ValueError("the trial completion receipt differs from the admitted cohort")
     timed_out = meter["status"] in {"TIMEOUT", "TIMED_OUT"} or (

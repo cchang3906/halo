@@ -2,6 +2,8 @@ import asyncio
 import gzip
 import json
 import sys
+import tarfile
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -10,7 +12,8 @@ import httpx
 import pytest
 
 from ci_maintainer import deepseek_collection as collection
-from ci_maintainer.collection import hosts, protocol, receipts
+from ci_maintainer.collection import baseline, hosts, protocol, receipts
+from ci_maintainer.choice_split import choice_kind
 
 
 def save(path, value):
@@ -81,10 +84,11 @@ def test_full_counts_matching_trial_inside_quotas(release):
     trial, _, _, cohort = collection.schedule(release, "trial")
     full, _, sweep, credited = collection.schedule(release, "full")
     assert credited == trial["sft"] == cohort
-    assert len(cohort) == 30 and len(full["sft"]) == 61 and len(full["check"]) == 4
+    assert len(cohort) == 30 and len(full["sft"]) == 37 and len(full["check"]) == 4
+    assert {case["kind"] for cases in full.values() for case in cases} == {"needs_test", "covered"}
     all_slots = cohort + full["sft"] + full["check"]
     assert len({(s["id"], s["seed"]) for s in all_slots}) == len(all_slots)
-    assert all(sum(s["id"] == row["id"] for s in all_slots) == collection.REPEATS[row["kind"]] for row in all_slots)
+    assert all(sum(s["id"] == row["id"] for s in all_slots) == collection.REPEATS[choice_kind(row["kind"])] for row in all_slots)
     assert {k: v["runner_kind"] for k, v in sweep.items()} == collection.HOSTS
     budget = collection.trial_budget(release)
     assert budget["nebius_cap_nusd"] == 11_975_354_080 and budget["timeout_seconds"] == 114 * 60
@@ -122,19 +126,72 @@ def test_visible_packet_tamper_rejected_before_dispatch(release):
         collection.worker_plan(release, collection.REPO, "sft", "trial", tasks["sft"], rows, sweeps["sft"], {})
 
 
+def test_worker_plan_uses_committed_runtime_and_a_separate_admission_pin(release, monkeypatch):
+    repaired = {"sft-12": b"repaired archive"}
+    tasks, rows, sweeps, trial = collection.schedule(release, "full", repaired=repaired)
+    monkeypatch.setattr(collection, "grader_commit", lambda repo, sweep: sweep["commit"])
+    monkeypatch.setattr(collection, "runtime_commit", lambda repo, admission: "e" * 40)
+    monkeypatch.setattr(collection.subprocess, "check_output", lambda cmd: cmd[-1].encode())
+    plan, files = collection.worker_plan(release, release, "sft", "full", tasks["sft"], rows, sweeps["sft"], {},
+                                         repaired=repaired)
+    assert plan["commit"] == "e" * 40 and plan["admission_commit"] == sweeps["sft"]["commit"]
+    assert files["runner.py"] == f"{plan['commit']}:ci_maintainer/collection/runner.py".encode()
+    original = next(case for case in trial if case["id"] == "sft-12")
+    planned = [case for case in plan["tasks"] if case["id"] == "sft-12"]
+    assert len(planned) == 2 and all(case["original_archive_sha256"] == original["archive_sha256"] for case in planned)
+    assert files["tasks/sft-12.tgz"] == repaired["sft-12"]
+
+
+def test_legacy_trial_migration_uses_the_original_base_without_rewriting_receipts(tmp_path, monkeypatch):
+    from ci_maintainer import sft_rows
+
+    key = "p"
+    base = tmp_path / "release/packets/tasks/p.tgz"
+    base.parent.mkdir(parents=True)
+    with tarfile.open(base, "w:gz") as archive:
+        for path in ("B/tests/test_guard.py", "P/tests/test_future.py"):
+            member = tarfile.TarInfo(path)
+            member.size = 1
+            archive.addfile(member, BytesIO(b"x"))
+    messages = [{"role": "assistant", "content": "test_guard"}]
+    grade = {"verdict": "no change", "train_reward": 0}
+    entry = dict(id=key, seed=7, grade=grade, kind="covered", messages=messages,
+                 E1_sft_training_admitted=True, E2_frozen_harness=True, E4_closed_naturally=True,
+                 E5_no_flagged_network=True)
+    trial = {key: dict(seed=7, archive_sha256=protocol.digest(base))}
+    rows = {key: {"answer": "[{}]"}}
+
+    def rescore(report, transcript, futures, base_files):
+        assert report == grade and transcript == messages
+        assert futures == [{}] and base_files == {"tests/test_guard.py"}
+        return {"verdict": "covered", "reviewed_cover": True, "train_reward": 1}
+
+    monkeypatch.setattr(sft_rows, "rescore_transcript_grade", rescore)
+    migrated = collection.migrated_trial_session(entry, tmp_path, rows, trial)
+    assert migrated["own_kind_credit"] and migrated["rows_session_eligible"]
+    assert migrated["grade"]["reviewed_cover"] and entry["grade"] == grade
+    former_speed = collection.migrated_trial_session(dict(entry, kind="speed"), tmp_path, rows, trial)
+    assert former_speed["kind"] == "needs_test" and not former_speed["own_kind_credit"]
+    assert protocol.digest(base) == trial[key]["archive_sha256"]
+    current = dict(entry, admission_commit="current")
+    assert collection.migrated_trial_session(current, tmp_path, rows, trial) is current
+
+
 def test_dry_cli_has_no_provider_dependencies(release, monkeypatch, capsys):
     for name in ("modal", "huggingface_hub", "dotenv"):
         monkeypatch.setitem(sys.modules, name, None)
     monkeypatch.setattr(collection, "grader_commit", lambda repo, sweep: sweep["commit"])
+    monkeypatch.setattr(collection, "runtime_commit", lambda repo, admission: admission)
     monkeypatch.setattr(collection, "REPO", release)
     monkeypatch.setattr(collection.subprocess, "check_output", lambda *a, **kw: b"frozen template")
+    monkeypatch.setattr(baseline, "repaired_archives", lambda _: {})
     for phase in ("trial", "full"):
         monkeypatch.setattr(sys, "argv", ["deepseek_collection", phase, "--root", str(release)])
         collection.main()
         result = json.loads(capsys.readouterr().out)
         assert result["player"] == protocol.NEBIUS and result["trial_sessions"] == 30
         if phase == "full":
-            assert result["total_sessions"] == 95 and result["hosts"]["modal-cpu"]["nebius_cap_nusd"] is None
+            assert result["total_sessions"] == 71 and result["hosts"]["modal-cpu"]["nebius_cap_nusd"] is None
     monkeypatch.setattr(sys, "argv", ["deepseek_collection", "full", "--root", str(release), "--launch"])
     with pytest.raises(ValueError, match="terminal HF job receipt"):
         collection.main()

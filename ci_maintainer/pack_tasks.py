@@ -68,7 +68,7 @@ def pack(case, out):
     prompt = PROMPT.format(package=spec['package'])
     if spec.get('cut_pr'):
         if all((case / 'B' / rel).is_file() for rel in cc.REVIEW_FILES):
-            prompt += PR_REVIEW
+            prompt = rs.current_request(prompt + PR_REVIEW)
     elif spec.get('recent_changes'):
         prompt += RECENT.format(files='\n'.join(f'- {f}' for f in spec['recent_changes']))
     folder(case, out, case / 'base-outcomes.json', spec)

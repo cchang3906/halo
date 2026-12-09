@@ -121,8 +121,9 @@ async def test_sixteen_slots_and_equal_kind_headline(monkeypatch):
     monkeypatch.setattr(evaluation, "run_episode", episode)
     scores = await asyncio.wait_for(evaluation.score_sessions(rows, labels, 1, None, None, None), timeout=3)
     assert peak == evaluation.WORKERS == 16
-    assert [scores[k]["credited_prs"] for k in ("needs_test", "speed", "covered")] == [1, 1, 0]
-    assert scores["macro_success"] == pytest.approx((1 / 16 + 1) / 3)
+    assert [scores[k]["credited_prs"] for k in ("needs_test", "covered")] == [1, 0]
+    assert scores["macro_success"] == pytest.approx(1 / 34)
+    assert scores["per_pr"]["16"]["verified_speedups"] == 1
 
 
 @pytest.mark.parametrize("host_error", [True, False])
@@ -150,14 +151,12 @@ async def test_session_timeout_counts_as_zero_only_at_deadline(monkeypatch, host
     monkeypatch.setattr(evaluation, "run_episode", episode)
     scores = await evaluation.score_sessions(rows, labels, 12, None, None, None)
     assert cancelled == ["0"]
-    assert scores["needs_test"]["timed_out"] == scores["needs_test"]["scored_prs"] == 1
-    assert scores["needs_test"]["unscored_sessions"] == scores["needs_test"]["success"] == 0
-    assert scores["speed"]["timed_out"] == 0 and scores["speed"]["unscored_sessions"] == int(host_error)
+    assert scores["needs_test"]["timed_out"] == 1
+    assert scores["needs_test"]["scored_prs"] == 2 - int(host_error)
+    assert scores["needs_test"]["unscored_sessions"] == int(host_error)
+    assert scores["needs_test"]["success"] == 0
     assert scores["covered"]["credited_prs"] == 1
-    if host_error:
-        assert scores["macro_success"] is None
-    else:
-        assert scores["macro_success"] == pytest.approx(1 / 3)
+    assert scores["macro_success"] == 0.5
 
 
 def test_deadline_ends_blocking_subprocess_even_before_start_marker(tmp_path):
@@ -290,7 +289,8 @@ def test_score_command_verifies_roster_pins_recipe_and_emits_one_aggregate(tmp_p
             },
             kinds,
         )
-        assert scores["macro_success"] == pytest.approx(1 / 3)
+        assert scores["macro_success"] == 0.25
+        scores["per_pr"] = {"0": {"tests_added": 1, "verified_speedups": 0}}
         return scores
 
     monkeypatch.setattr(evaluation, "score_sessions", score_fixture)
@@ -303,8 +303,9 @@ def test_score_command_verifies_roster_pins_recipe_and_emits_one_aggregate(tmp_p
     report = json.loads(capsys.readouterr().out)
     assert report["dataset_sha256"] == checksum and report["sessions"] == 4 and report["workers"] == 16
     assert report["seed"] == 3 and report["complete"] == timeout
-    assert report["headline"] == (pytest.approx(1 / 3) if timeout else None)
-    assert [report["by_kind"][kind]["success"] for kind in final_sample.CATEGORIES] == [1, 0, 0]
+    assert report["headline"] == (0.25 if timeout else None)
+    assert [report["by_kind"][kind]["success"] for kind in ("needs_test", "covered")] == [0.5, 0]
+    assert report["per_pr"]["0"] == {"tests_added": 1, "verified_speedups": 0}
 
 
 def test_modal_worker_builds_partial_cohort_checks_survivors_and_returns_no_names(tmp_path, monkeypatch):

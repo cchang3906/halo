@@ -4,10 +4,11 @@ import json
 import math
 import re
 import subprocess
+import tarfile
 from collections import Counter
 from pathlib import Path
 
-from ci_maintainer.choice_split import SEALED_CHECK_SPEED, repository_key
+from ci_maintainer.choice_split import CATEGORIES, SEALED_CHECK_SPEED, choice_kind, repository_key
 from ci_maintainer.collection import hosts, receipts
 from ci_maintainer.collection.protocol import (
     NEBIUS,
@@ -23,9 +24,8 @@ from ci_maintainer.collection.protocol import (
 from ci_maintainer.sweep_admission import verify_dataset
 
 REPO = Path(__file__).resolve().parents[1]
-SCRIPTS = Path(__file__).resolve().parent / "collection"
 HOSTS = {"sft": "hf-job", "check": "modal-cpu"}
-REPEATS = {"needs_test": 1, "speed": 3, "covered": 3}
+REPEATS = {"needs_test": 1, "covered": 3}
 WORKER_FILES = ("protocol.py", "prepare.py", "runner.py")
 
 
@@ -50,7 +50,7 @@ def load_admitted(root, stage, index, packets):
         label, packet = index[key], packets[key]
         control = read(root / "release/packets/controls" / (key + ".json"))
         if (key in rows or key in SEALED_CHECK_SPEED or label["group"] != stage or label["held_out"]
-                or not label["verified_for_assigned_category"] or label["category"] not in REPEATS
+                or not label["verified_for_assigned_category"] or label["category"] not in CATEGORIES
                 or (packet["stage"], packet["category"]) != (stage, label["category"])
                 or (control["stage"], control["category"], control["row"]) != (stage, label["category"], row)):
             raise ValueError(f"{key} differs from its admitted {stage} control")
@@ -81,7 +81,7 @@ def session(key, kind, attempt, packet):
                 "session_id": f"deepseek__{key}__{seed}"}
 
 
-def schedule(root, phase):
+def schedule(root, phase, *, repaired=None):
     index_rows = read_rows(root / "entrants/index.jsonl")
     index = {row["id"]: row for row in index_rows}
     if len(index) != len(index_rows):
@@ -93,13 +93,17 @@ def schedule(root, phase):
         if group.keys() & rows.keys():
             raise ValueError("training lists overlap")
         rows.update(group)
-        tasks[stage] = [session(key, index[key]["category"], attempt, packets[key])
-                        for attempt in range(3) for key in group if attempt < REPEATS[index[key]["category"]]]
+        tasks[stage] = [session(key, choice_kind(index[key]["category"]), attempt, packets[key])
+                        for attempt in range(max(REPEATS.values())) for key in group
+                        if attempt < REPEATS[choice_kind(index[key]["category"])]]
     cohort = trial_cohort(root, {case["id"] for case in tasks["sft"]}, index, packets)
-    first = {case["id"]: case for case in tasks["sft"] if case["attempt"] == 0}
-    trial = [first[key] for key in cohort]
+    trial = [session(key, index[key]["category"], 0, packets[key]) for key in cohort]
     reused = {t["session_id"] for t in trial}
     tasks["sft"] = trial if phase == "trial" else [t for t in tasks["sft"] if t["session_id"] not in reused]
+    if phase == "full" and repaired:
+        for case in (case for stage in tasks.values() for case in stage if case["id"] in repaired):
+            case["original_archive_sha256"] = case["archive_sha256"]
+            case["archive_sha256"] = hashlib.sha256(repaired[case["id"]]).hexdigest()
     return tasks, rows, sweeps, trial
 
 
@@ -112,6 +116,7 @@ def verify_release(root, repo, sweeps, tasks, trial, phase):
     members = verify_dataset(manifest, {"grpo"}, runner_kind="hf-job", network="monitored")
     if len(members) != practice["admitted"] or digest(manifest) != practice["dataset_sha256"]:
         raise ValueError("the GRPO practice list differs from its frozen receipt")
+    packets = read(root / "release/packets/index.json")
     for stage, sweep in sweeps.items():
         expected = versioned["groups"]["sft" if stage == "sft" else "sft_former_check"]
         if (sweep["dataset_sha256"] != expected["dataset_sha256"] or sweep["runner_kind"] != expected["runner_kind"]
@@ -119,7 +124,9 @@ def verify_release(root, repo, sweeps, tasks, trial, phase):
             raise ValueError(f"the {stage} list differs from the versioned training receipt")
         if phase == "full":
             distinct = {s["id"]: s["kind"] for s in tasks[stage] + (trial if stage == "sft" else [])}
-            if len(distinct) != expected["admitted"] or Counter(distinct.values()) != expected["kinds"]:
+            raw_kinds = {key: packets[key]["category"] for key in distinct}
+            if (len(distinct) != expected["admitted"] or Counter(raw_kinds.values()) != expected["kinds"]
+                    or any(choice_kind(kind) != choice_kind(raw_kinds[key]) for key, kind in distinct.items())):
                 raise ValueError(f"the {stage} quota differs from the versioned training receipt")
 
 
@@ -178,7 +185,13 @@ def grader_commit(repo, sweep):
     return pin
 
 
-def worker_plan(root, repo, stage, phase, cases, rows, sweep, budget):
+def runtime_commit(repo, admission):
+    commit = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", admission, commit], check=True)
+    return commit
+
+
+def worker_plan(root, repo, stage, phase, cases, rows, sweep, budget, *, repaired=None):
     candidates = {case["id"]: rows[case["id"]] for case in cases}
     files = {"tasks.jsonl": b"".join(encoded(row) for row in candidates.values())}
     for case in cases:
@@ -186,24 +199,36 @@ def worker_plan(root, repo, stage, phase, cases, rows, sweep, budget):
         name = f"tasks/{key}.tgz"
         if name not in files:
             path = root / "release/packets" / name
-            if digest(path) != case["archive_sha256"]:
+            if digest(path) != case.get("original_archive_sha256", case["archive_sha256"]):
                 raise ValueError(f"{key} visible archive differs from its frozen receipt")
-            files[name] = path
-    pin = grader_commit(repo, sweep)
-    files["gemma-template.jinja"] = subprocess.check_output(["git", "-C", str(repo), "show", f"{pin}:{TEMPLATE}"])
+            files[name] = repaired[key] if "original_archive_sha256" in case else path
+            if isinstance(files[name], bytes) and hashlib.sha256(files[name]).hexdigest() != case["archive_sha256"]:
+                raise ValueError(f"{key} repaired archive differs from its plan")
+    admission = grader_commit(repo, sweep)
+    pin = runtime_commit(repo, admission)
+    git = ["git", "-C", str(repo), "show"]
+    files["gemma-template.jinja"] = subprocess.check_output([*git, f"{pin}:{TEMPLATE}"])
     for script in WORKER_FILES:
-        files[script] = (SCRIPTS / script).read_bytes().replace(b"\r\n", b"\n")
+        files[script] = subprocess.check_output([*git, f"{pin}:ci_maintainer/collection/{script}"])
     checksums = {name: (digest(data) if isinstance(data, Path) else hashlib.sha256(data).hexdigest())
                  for name, data in files.items()}
     collector = hashlib.sha256(encoded({s: checksums[s] for s in WORKER_FILES})).hexdigest()
     group = f"ci-deepseek-{phase}-{stage}-{sweep['dataset_sha256'][:12]}"
     plan = dict(group=group, check="C", phase=phase, model=NEBIUS, arms=["deepseek"], max_active=4,
-                runner_kind=HOSTS[stage], tasks=cases, sweep=sweep, commit=pin, recipe=RECIPE, grader_bundle=True,
+                runner_kind=HOSTS[stage], tasks=cases, sweep=sweep, commit=pin, admission_commit=admission,
+                recipe=RECIPE, grader_bundle=True,
                 collector_sha256=collector, provider_preflight=preflight(root), files=checksums, **(budget or {}))
     return plan, files
 
 
 def attach_bundle(root, repo, state, plan, files):
+    git = ["git", "-C", str(repo)]
+    dirty = subprocess.check_output([*git, "status", "--porcelain", "--untracked-files=all", "--",
+                                     "ci_maintainer", "halo", "scripts", RECIPE, TEMPLATE])
+    if dirty:
+        raise ValueError("commit the collection runtime sources before staging or dispatch")
+    if subprocess.check_output([*git, "rev-parse", "work"], text=True).strip() != plan["commit"]:
+        raise ValueError("the committed collection runtime must be the tip of work")
     old = root / "repo.bundle"
     heads = subprocess.check_output(["git", "-C", str(repo), "bundle", "list-heads", str(old), "refs/heads/work"],
                                     text=True).split()
@@ -216,13 +241,45 @@ def attach_bundle(root, repo, state, plan, files):
     files["plan.json"] = encoded(plan)
 
 
+def migrated_trial_session(entry, root, rows, trial):
+    key = entry["id"]
+    if key not in trial or entry.get("admission_commit") or entry["seed"] != trial[key]["seed"]:
+        return entry
+    from ci_maintainer.choice_report import paid
+    from ci_maintainer.choice_split import CHOICE_KINDS
+    from ci_maintainer.sft_rows import rescore_transcript_grade
+
+    path = root / "release/packets/tasks" / f"{key}.tgz"
+    if digest(path) != trial[key]["archive_sha256"]:
+        raise ValueError(f"{key} original trial archive differs from its frozen receipt")
+    with tarfile.open(path, "r:gz") as archive:
+        base_files = {member.name.removeprefix("B/") for member in archive
+                      if member.name.startswith("B/") and member.isfile()}
+    grade = rescore_transcript_grade(entry["grade"], entry["messages"], json.loads(rows[key]["answer"]), base_files)
+    credits = {kind: paid(kind, grade) for kind in CHOICE_KINDS}
+    kind = choice_kind(entry["kind"])
+    own_kind_credit = credits[kind]
+    accepted_grade = own_kind_credit and grade["train_reward"] > 0 and not grade.get("restored_files")
+    entry = dict(entry, kind=kind, grade=grade, credits=credits, own_kind_credit=own_kind_credit,
+                 E3_own_kind_credit=accepted_grade)
+    entry["rows_session_eligible"] = all(entry.get(name) for name in (
+        "E1_sft_training_admitted", "E2_frozen_harness", "E3_own_kind_credit", "E4_closed_naturally",
+        "E5_no_flagged_network"))
+    return entry
+
+
 def run(args):
     root = args.root.resolve()
     base = root / "deepseek-collection"
     state = base / f"{args.phase}-{args.stage}"
     if args.phase == "trial" and args.stage != "sft":
         raise ValueError("the trial uses only the HF training list")
-    tasks, rows, sweeps, trial = schedule(root, args.phase)
+    repaired = None
+    if args.phase == "full" and not (args.pull or args.status):
+        from ci_maintainer.collection.baseline import repaired_archives
+
+        repaired = repaired_archives(root / "release/packets/tasks")
+    tasks, rows, sweeps, trial = schedule(root, args.phase, repaired=repaired)
     verify_release(root, args.repo, sweeps, tasks, trial, args.phase)
     if args.pull or args.status:
         hosts.pull(state, args.repo, args.bucket, status_only=args.status)
@@ -231,7 +288,9 @@ def run(args):
         groups = [(args.trial or base / "trial-sft", trial)]
         if args.phase == "full":
             groups.extend((base / f"full-{stage}", cases) for stage, cases in tasks.items())
-        count = receipts.export_sessions(args.sessions, groups)
+        old_trial = {case["id"]: case for case in trial}
+        count = receipts.export_sessions(
+            args.sessions, groups, transform=lambda entry: migrated_trial_session(entry, root, rows, old_trial))
         print(json.dumps({"exported": count, "scheduled": sum(len(c) for _, c in groups), "output": str(args.sessions)}))
         return
     measured = None
@@ -242,7 +301,7 @@ def run(args):
     for stage, cases in tasks.items():
         budget = (trial_budget(root) if args.phase == "trial" else
                   full_budget(measured, len(cases), stage) if measured is not None else None)
-        plan, files = worker_plan(root, args.repo, stage, args.phase, cases, rows, sweeps[stage], budget)
+        plan, files = worker_plan(root, args.repo, stage, args.phase, cases, rows, sweeps[stage], budget, repaired=repaired)
         prepared[stage] = (plan, files)
     if args.launch or args.stage_inputs:
         plan, files = prepared[args.stage]
@@ -259,6 +318,7 @@ def run(args):
                   "measured_trial": measured, "hosts": {}}
     for stage, (plan, _) in prepared.items():
         result["hosts"][HOSTS[stage]] = {"scheduled": len(plan["tasks"]), "grader": plan["commit"],
+            "admission_commit": plan["admission_commit"],
             "kinds": dict(Counter(t["kind"] for t in plan["tasks"])), "nebius_cap_nusd": plan.get("nebius_cap_nusd"),
             "compute_cap_nusd": plan.get("compute_cap_nusd"), "timeout_seconds": plan.get("timeout_seconds")}
         if measured:

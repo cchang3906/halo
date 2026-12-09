@@ -13,14 +13,16 @@ pytestmark = pytest.mark.cpu
 def sample(seed, kind='needs_test'):
     return dict(id='p', seed=seed, source='gemma', reasoning_effort='low', done=True, truncated=False,
                 messages=[dict(role='user', content='review'), dict(role='assistant', content='Done', reasoning_content='Reviewed.')],
-                tools=[], grade=dict(verdict={'needs_test':'catch','speed':'no catch','covered':'covered'}[kind],
-                main=float(kind=='needs_test'), speed=float(kind=='speed'), reviewed_cover=kind=='covered',
+                tools=[], grade=dict(verdict='covered' if kind=='covered' else 'catch',
+                main=float(kind!='covered'), speed=float(kind=='speed'), reviewed_cover=kind=='covered',
+                clean_caught={'P': kind!='covered'},
+                guards=[dict(reason=None, lost=[], seconds_before=9, seconds_after=1)] if kind=='speed' else [],
                 train_reward=1, network_use=[], network_trace_missing=False))
 
 
 def test_session_caps_apply_before_expanding_turns():
     from ci_maintainer.turn_rows import select_sessions
-    for kind, expected in [('needs_test', 1), ('speed', 2), ('covered', 2)]:
+    for kind, expected in [('needs_test', 1), ('speed', 1), ('covered', 2)]:
         chosen = select_sessions([sample(s,kind) for s in [9,5,1]], {'p':kind})
         assert [r['seed'] for r in chosen] == [1,5][:expected]
 
@@ -99,7 +101,8 @@ def test_export_splits_sft_and_grpo_by_pr(tmp_path, monkeypatch, include_grpo_se
         return
     turn_rows.main()
     dataset = load_from_disk(str(output))
-    assert sorted(dataset['train']['task_id']) == ['a-1', 'b-1', 'c-1']
+    assert sorted(dataset['train']['task_id']) == ['a-1', 'b-1', 'c-1', 'c-1']
+    assert sorted(dataset['train']['category']) == ['covered', 'covered', 'needs_test', 'needs_test']
     assert list(dataset['test']['task_id']) == ['v-1']
 
 
@@ -148,7 +151,7 @@ def test_former_check_export_only_accepts_the_admitted_modal_sessions(tmp_path, 
     else:
         turn_rows.main()
         dataset = load_from_disk(str(output))
-        assert sorted(dataset['train']['task_id']) == ['covered', 'fast', 'need']
+        assert sorted(dataset['train']['task_id']) == ['covered', 'covered', 'fast', 'need']
         assert list(dataset['test']['task_id']) == ['val']
 
 
@@ -167,3 +170,40 @@ def test_exact_first_turn_needs_no_reasoning_and_only_write_errors_drop_the_requ
     s['messages'][1:1]=[dict(role='assistant',tool_calls=[call],reasoning_content='Inspect it.'),
                         dict(role='tool',tool_call_id='r',content=reply)]
     assert [r['turn'] for r in session_turns(s,lambda m,t:32)] == expected
+
+
+def test_reasoning_limit_drops_only_the_assistant_target():
+    s = sample(1)
+    call = dict(id='read', type='function', function=dict(name='read_file', arguments='{"path":"test_a.py"}'))
+    s['messages'][1:1] = [dict(role='assistant', tool_calls=[call], reasoning_content='Long.', reasoning_tokens=4001),
+                          dict(role='tool', tool_call_id='read', content='Found the file.')]
+    s['messages'][-1]['reasoning_tokens'] = 4000
+    rows = list(turn_rows.session_turns(s, lambda m, t: 20))
+    assert [row['turn'] for row in rows] == [3]
+    assert rows[0]['messages'][1]['tool_calls'] == [call]
+    assert 'reasoning_content' not in rows[0]['messages'][1]
+    assert rows[0]['messages'][-1]['reasoning_content'] == 'Reviewed.'
+    s['messages'][-1].pop('reasoning_content')
+    s['messages'][-1]['reasoning_tokens'] = 4001
+    assert [row['turn'] for row in turn_rows.session_turns(s, lambda m, t: 20)] == [3]
+
+
+def test_rows_render_the_current_request_without_mutating_the_archived_message():
+    s = sample(1)
+    old = 'The latest source diff is in `.ci/last-commit.diff`.'
+    s['messages'][0]['content'] = old
+    rows = list(turn_rows.session_turns(s, lambda m, t: 20))
+    assert 'There is no git history.' in rows[0]['messages'][0]['content']
+    assert s['messages'][0]['content'] == old
+
+
+def test_correction_sessions_have_their_own_caps():
+    for kind, expected in [('needs_test', [1, 4]), ('speed', [1, 4]), ('covered', [1, 2, 4, 5])]:
+        sessions = [dict(sample(i, kind), correction=i >= 4) for i in range(1, 7)]
+        assert [s['seed'] for s in turn_rows.select_sessions(sessions, {'p': kind})] == expected
+
+
+def test_speedup_only_is_reported_but_is_not_eligible_for_catch_training():
+    s = sample(1, 'speed')
+    s['grade'].update(verdict='no catch', main=0, clean_caught={'P': False})
+    assert turn_rows.select_sessions([s], {'p': 'speed'}) == []

@@ -16,6 +16,7 @@ import tokenize
 import xml.etree.ElementTree as ET
 from collections import Counter
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import NamedTuple
 
 RANK = {'passed': 0, 'skipped': 1, 'failed': 2, 'error': 3}
 LINE_ENDING = r'(?:\r\n|(?<!\r)\n|\r(?!\n))'
@@ -39,16 +40,56 @@ def writable_test(name):
             and '.git' not in rel.parts and rel.parts[0] not in RESERVED)
 
 
-def plain_pytest(command):
+def current_request(text):
+    original = 'The latest source diff is in `.ci/last-commit.diff`'
+    return text.replace(original, 'There is no git history. The only record of the change is `.ci/last-commit.diff`')
+
+
+class PytestRun(NamedTuple):
+    directory: str
+    argv: list
+    display: list
+    targets: list
+    selected: bool
+
+    def shell(self):
+        display = shlex.join(self.display) if self.display else 'cat'
+        summary = 'tail -n 1 "$TMPDIR/pytest-output"; ' if self.display[:1] == ['head'] else ''
+        return (
+            'root=$(pwd -P); '
+            f'cd -- {shlex.quote(self.directory)} && here=$(pwd -P) || exit 1; '
+            'case "$here/" in "$root/"*) ;; *) echo "Error: pytest directory is outside the task checkout" >&2; exit 1;; esac; '
+            f'env {shlex.join(self.argv)} >"$TMPDIR/pytest-output" 2>&1; status=$?; '
+            f'{display} "$TMPDIR/pytest-output"; {summary}'
+            'printf "\\n[pytest exit=%s root=%s cwd=%s]\\n" "$status" "$root" "${here#"$root"}"; exit "$status"'
+        )
+
+
+def pytest_command(command):
     if not isinstance(command, str):
-        return False
-    command = command.strip().removesuffix('2>&1').rstrip()
+        return None
+    command = command.strip()
+    if '\n' in command or '\r' in command:
+        return None
+    cd = re.match(r'''cd\s+("[^"]*"|'[^']*'|[\w./-]+|\$\(pwd\)|\$PWD)\s*(?:&&|;)\s*''', command)
+    directory = shlex.split(cd[1])[0] if cd else '.'
+    if directory in ('$PWD', '$(pwd)'):
+        directory = '.'
+    if not re.fullmatch(r'[\w./ -]+', directory) or '..' in PurePosixPath(directory).parts:
+        return None
+    command = command[cd.end():] if cd else command
+    pipe = re.search(r'\s*\|\s*(tail|head)\s+(-\d+|-n\s+\d+)\s*$', command)
+    display = [pipe[1], *pipe[2].split()] if pipe else []
+    command = (command[:pipe.start()] if pipe else command).rstrip().removesuffix('2>&1').rstrip()
     if not command or re.search(r'[\n\r;&|<>$`\\]', command):
-        return False
+        return None
     try:
         args = shlex.split(command)
     except ValueError:
-        return False
+        return None
+    argv = args.copy()
+    targets = []
+    selected = False
     while args and (re.fullmatch(r'DJANGO_SETTINGS_MODULE=[\w.]+', args[0]) or
                     (re.fullmatch(r'PYTHONPATH=[\w./:]+', args[0]) and
                      all(p and not p.startswith('/') and '..' not in PurePosixPath(p).parts
@@ -57,18 +98,24 @@ def plain_pytest(command):
     if args[:3] in (['python', '-m', 'pytest'], ['python3', '-m', 'pytest']):
         args = args[2:]
     if not args or args.pop(0) != 'pytest':
-        return False
+        return None
     while args:
         arg = args.pop(0)
         if arg in ('-q', '-v', '-vv', '-s', '-x', '--verbose', '--disable-warnings', '--collect-only', '--tb=short'):
             continue
         if arg in ('-k', '-m') and args and re.fullmatch(r'[\w .()-]+', args[0]):
+            selected = True
             args.pop(0)
             continue
         if (arg.startswith(('/', '-')) or '..' in PurePosixPath(arg).parts
                 or not re.fullmatch(r'[\w./:\[\],-]+', arg)):
-            return False
-    return True
+            return None
+        targets.append(arg)
+    return PytestRun(directory, argv, display, targets, selected)
+
+
+def plain_pytest(command):
+    return pytest_command(command) is not None
 
 
 def edit_mismatch(text, old):
@@ -105,6 +152,10 @@ def edit_mismatch(text, old):
 
 def apply_test_edit(base, name, old, new, insert_before=None):
     if not writable_test(name):
+        path = PurePosixPath(name)
+        if (not path.is_absolute() and '..' not in path.parts and path.suffix != '.py'
+                and (base / path).resolve().is_relative_to(base.resolve()) and not os.path.lexists(base / path)):
+            return f'Write refused: {name!r} is a new non-test artifact.'
         return f'Write refused: {name!r} is outside the allowed test files.'
     path = Path(name)
     if old is None and insert_before is None:
@@ -175,7 +226,7 @@ def apply_test_edit(base, name, old, new, insert_before=None):
     return None
 
 
-def restore_workspace(base, work, task_id, suite_artifacts=None):
+def restore_workspace(base, work, task_id, refused_paths=None):
     if not base.is_dir() or base == work or base in work.parents or work in base.parents:
         raise ValueError('workspace restoration requires a separate, existing base checkout')
     changed = []
@@ -229,8 +280,6 @@ def restore_workspace(base, work, task_id, suite_artifacts=None):
                 if old is None and not any(dst.iterdir()):
                     dst.rmdir()
                     changed.append(rel.as_posix())
-                    if suite_artifacts is not None:
-                        suite_artifacts.add(rel.as_posix())
                 else:
                     if old and after == stat.S_IFDIR and live_mode not in (mode, mode | 0o700):
                         changed.append(rel.as_posix())
@@ -250,12 +299,8 @@ def restore_workspace(base, work, task_id, suite_artifacts=None):
             remove(dst, new)
             if old:
                 shutil.copy2(src, dst, follow_symlinks=False)
-                if (suite_artifacts is not None and before == after == stat.S_IFREG and new.st_nlink == 1
-                    and rel.parts[-4:-1] == ('.pytest_cache', 'v', 'cache')
-                    and name in ('nodeids', 'lastfailed', 'stepwise')):
-                    suite_artifacts.add(rel.as_posix())
-            elif suite_artifacts is not None and after == stat.S_IFREG and new.st_nlink == 1:
-                suite_artifacts.add(rel.as_posix())
+            if refused_paths is not None and not writable_test(rel.as_posix()) and (old or rel.suffix == '.py'):
+                refused_paths.add(rel.as_posix())
             changed.append(rel.as_posix())
 
     visit(Path(), {p.name: p.lstat() for p in base.iterdir()})
@@ -363,23 +408,13 @@ if __name__ == '__main__':
         if sys.argv[0] != '-' or not sys.flags.isolated:
             sys.exit('Workspace restoration runs only through the isolated sandbox input.')
         base = Path(sys.argv[2]).resolve(strict=True)
-        artifacts = set()
-        suite = '--pytest-artifacts' in sys.argv[4:]
-        paths = restore_workspace(base, Path.cwd(), sys.argv[3], artifacts if suite else None)
+        refused_paths = set()
+        paths = restore_workspace(base, Path.cwd(), sys.argv[3], refused_paths)
         restored = [p for p in paths
-                    if not p.startswith('.') or (base / p.split('/')[0]).exists()]
+                    if p in refused_paths or not p.startswith('.') or (base / p.split('/')[0]).exists()]
         notices = restored[:8] + ([f'({len(restored) - 8} more)'] if len(restored) > 8 else [])
         if '--write-audit' in sys.argv[4:]:
-            if artifacts:
-                submitted = {p for p in files(Path.cwd()) if writable_test(p.as_posix())}
-                inherited = {p for p in files(base) if writable_test(p.as_posix())}
-                if submitted != inherited or any(not filecmp.cmp(base / p, p, shallow=False) for p in submitted):
-                    artifacts.clear()
-            refused = any(not writable_test(p) and (
-                (base / p).exists() or not ({'__pycache__', '.pytest_cache'} & set(Path(p).parts)
-                                            or Path(p).name == '.coverage' or Path(p).name.startswith('.coverage.')))
-                          for p in paths if p not in artifacts)
-            response = {'notices': notices, 'refused_outside_write': refused}
+            response = {'notices': notices, 'refused_outside_write': bool(refused_paths)}
         else:
             response = notices
         sys.stdout.write(json.dumps(response) + '\n')

@@ -23,7 +23,12 @@ def recorded_bundle(plan, work):
     subprocess.run(["git", "-C", str(checkout), "checkout", "-q", "--detach", plan["commit"]], check=True)
     actual = subprocess.check_output(["git", "-C", str(checkout), "rev-parse", "HEAD"]).decode().strip()
     if actual != plan["commit"]:
-        raise ValueError("the mounted bundle disagrees with the admitted grader commit")
+        raise ValueError("the mounted bundle disagrees with the committed runtime")
+    if "admission_commit" in plan:
+        admission = plan["admission_commit"]
+        if admission != plan["sweep"]["commit"] or admission not in plan["sweep"]["commits"]:
+            raise ValueError("the plan differs from the frozen admission")
+        subprocess.run(["git", "-C", str(checkout), "merge-base", "--is-ancestor", admission, actual], check=True)
     return checkout
 
 

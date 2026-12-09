@@ -5,18 +5,19 @@ import json
 import os
 import re
 import time
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import asdict, replace
 
 import httpx
 from jinja2.exceptions import TemplateError
 
-from ci_maintainer.choice_report import clean_grade, saved_seconds
+from ci_maintainer.choice_report import mean, outcome_counts, paid
+from ci_maintainer.choice_split import CHOICE_KINDS, choice_kind
 from ci_maintainer.environment import MaintainerEnvironment, successful_grade
 from ci_maintainer.replay_suite import writable_test
 from ci_maintainer.session_archive import hidden_literals
 from ci_maintainer.sft_rows import attempted_source_write, cover_evidence
-from ci_maintainer.turn_rows import session_turns
+from ci_maintainer.turn_rows import MAX_TARGET_REASONING_TOKENS, session_turns
 from halo.entrypoints.eval_contract import TrainingContract
 from halo.environments.episodes.episode_keys import (
     ANSWER_KEY,
@@ -144,12 +145,7 @@ def protect(value, literals):
 
 
 def credit(grade):
-    okay = clean_grade(grade) and successful_grade(grade)
-    return {
-        "needs_test": bool(okay and grade["verdict"] == "catch" and any(grade.get("clean_caught", {}).values())),
-        "speed": bool(okay and saved_seconds(grade) > 0),
-        "covered": bool(okay and grade["verdict"] == "covered" and grade.get("reviewed_cover")),
-    }
+    return {kind: paid(kind, grade) for kind in CHOICE_KINDS}
 
 
 async def trial_episode(plan, item, row, arm, rollout, env, client, tools, tasks, budget, gemma_rows, literals):
@@ -162,6 +158,12 @@ async def trial_episode(plan, item, row, arm, rollout, env, client, tools, tasks
                   "kind": item["kind"], "network": "monitored", "commit": plan["commit"], "tools": tools,
                   "runner_kind": plan["runner_kind"], "collector_sha256": plan["collector_sha256"],
                   "admission_stage": plan["sweep"]["stage"], "archive_sha256": item["archive_sha256"]}
+    if "admission_commit" in plan:
+        record["admission_commit"] = plan["admission_commit"]
+    if "original_archive_sha256" in item:
+        record["original_archive_sha256"] = item["original_archive_sha256"]
+    if item.get("correction") is True:
+        record["correction"] = True
 
     async def turn(messages, limits, effort):
         if any(key in message for message in messages for key in (*REASONING_KEYS, "reasoning", "reasoning_details")):
@@ -239,12 +241,18 @@ async def trial_episode(plan, item, row, arm, rollout, env, client, tools, tasks
             trace["T1_gemma_prefix_approved"] = bool(trace["T1_gemma_prefix_exact"] or
                                                      trace.get("approved_empty_thought_prefix"))
             trace["T4_under_32768"] = (trace.get("gemma_row_tokens") or 32769) <= 32768
+            thought = message.thinking
+            thought_count = message.reasoning_tokens
+            local_count = len(gemma_rows.tokenizer.encode(thought, add_special_tokens=False)) if thought else 0
+            trace["T5_at_most_4000_reasoning"] = (
+                not thought or max(thought_count or 0, local_count) <= MAX_TARGET_REASONING_TOKENS
+            )
             trace["usable_turn"] = all(trace[field] for field in (
                 "T1_gemma_prefix_approved", "T2_ended_naturally",
-                "T3_no_failed_write_or_edit", "T4_under_32768"))
+                "T3_no_failed_write_or_edit", "T4_under_32768", "T5_at_most_4000_reasoning"))
             saved["turn_rules"] = {field: trace[field] for field in (
                 "reasoning_present", "T1_gemma_prefix_exact", "T1_gemma_prefix_approved", "T2_ended_naturally",
-                "T3_no_failed_write_or_edit", "T4_under_32768", "usable_turn")}
+                "T3_no_failed_write_or_edit", "T4_under_32768", "T5_at_most_4000_reasoning", "usable_turn")}
         emitted = traces[:assistant_index]
         thinking_each_turn = bool(emitted) and all(t["reasoning_present"] for t in emitted)
         reasoning_valid = bool(emitted) and all("reasoning_status" in t for t in emitted)
@@ -255,12 +263,13 @@ async def trial_episode(plan, item, row, arm, rollout, env, client, tools, tasks
         end = ("request_error" if played.lost_turn else "closing_message" if completed
                else "token_budget" if trajectory.info.get(OUTPUT_BUDGET_EXHAUSTED_KEY)
                else "turn_limit" if len(played.turns) == env.max_turns else "ended_early")
-        record.update(wire, grade=grade, scored=scored, own_kind_credit=bool(scored and credited[item["kind"]]),
+        kind_credit = bool(scored and credited[choice_kind(item["kind"])])
+        record.update(wire, grade=grade, scored=scored, own_kind_credit=kind_credit,
                       credits=credited, timing_before_first_edit=saw_timing_before, protecting_test_named=named,
                       end=end, turn_stats=traces, tokens_generated=played.generated, all_turns_reasoning=thinking_each_turn,
                       reasoning_valid=reasoning_valid, stats={"completion_tokens": played.generated, "generations": len(played.turns)},
                       E1_sft_training_admitted=plan["check"] == "C", E2_frozen_harness=True,
-                      E3_own_kind_credit=bool(scored and credited[item["kind"]]),
+                      E3_own_kind_credit=bool(kind_credit and successful_grade(grade)),
                       E4_closed_naturally=completed and not trajectory.truncated,
                       E5_no_flagged_network=bool(clean_network and not grade["network_use"]),
                       refused_outside_write=bool(trajectory.info.get("refused_outside_write")),
@@ -268,7 +277,8 @@ async def trial_episode(plan, item, row, arm, rollout, env, client, tools, tasks
         def measured(candidate, _tools):
             index = positions[len(candidate) - 1]
             trace = traces[index]
-            if trace["T1_gemma_prefix_approved"] and candidate[:-1] == observations[index]:
+            if (trace["T1_gemma_prefix_approved"] and trace["T5_at_most_4000_reasoning"]
+                    and candidate[:-1] == observations[index]):
                 return trace.get("gemma_row_tokens")
             return None
 
@@ -301,12 +311,21 @@ def readout(expected, records, minimum=None):
     tools = [call for turn in turns for call in turn.get("calls", [])]
     writes = [call for call in tools if call["name"] in EDIT_TOOLS and call["executed"]]
     failed = Counter(call["error"] for call in writes if call["error"] is not None)
+    got = {item["session_id"]: item["grade"] for item in scored}
+    by_pr = defaultdict(list)
+    pr_kinds = {}
+    for item in expected:
+        key = item["id"]
+        by_pr[key].append(got.get(item["session_id"]))
+        pr_kinds[key] = choice_kind(item["kind"])
     kinds = {}
-    for kind in {task["kind"] for task in expected}:
-        all_kind = [item for item in scored if item["kind"] == kind]
-        credited = [item for item in all_kind if item["own_kind_credit"]]
+    for kind in CHOICE_KINDS:
+        all_kind = [item for item in scored if choice_kind(item["kind"]) == kind]
+        credited = [item for item in all_kind if paid(kind, item["grade"])]
         credited_turns = [turn for item in credited for turn in item["turn_stats"] if "finish_reason" in turn]
-        kinds[kind] = {"expected": sum(task["kind"] == kind for task in expected), "scored": len(all_kind),
+        kinds[kind] = {"expected": sum(choice_kind(task["kind"]) == kind for task in expected), "scored": len(all_kind),
+                           "success": mean([mean([paid(kind, g) for g in grades]) for key, grades in by_pr.items()
+                                            if pr_kinds[key] == kind]),
                            "credited": len(credited), "rows_session_eligible": sum(item["rows_session_eligible"] for item in credited),
                            "credited_turns": len(credited_turns), "usable_credited_turns": sum(bool(turn.get("usable_turn"))
                                                                                        for turn in credited_turns),
@@ -320,12 +339,13 @@ def readout(expected, records, minimum=None):
     valid = len(scored) >= (len(expected) if minimum is None else minimum)
     valid &= all(item["reasoning_valid"] for item in scored)
     missing_tool_reasoning = sum(t.get("reasoning_status") == "missing_tool_call" for t in turns)
+    successes = [group["success"] for group in kinds.values()]
     return {"valid": valid, "scheduled": len(expected), "started": len(records), "scored": len(scored), "failed_requests": request_fails,
                 "blocked_requests": sum(item["blocked_requests"] for item in records),
                 "missing_tool_call_reasoning": missing_tool_reasoning,
                 "missing_no_call_reasoning": sum(t.get("reasoning_status") == "missing" for t in turns),
-                "kinds": kinds, "equal_weight_headline": (sum(group["credited"] / group["expected"] for group in kinds.values())
-                                                   / len(kinds) if valid else None),
+                "kinds": kinds, "equal_weight_headline": mean(successes) if valid and None not in successes else None,
+                "per_pr": {key: dict(kind=pr_kinds[key], **outcome_counts(grades)) for key, grades in by_pr.items()},
                 "failed_edit_calls": dict(failed), "write_and_edit_calls": len(writes),
                 "unexecuted_write_and_edit_calls": sum(call["name"] in EDIT_TOOLS and not call["executed"] for call in tools),
                 "failed_share": sum(failed.values()) / len(writes) if writes else None,

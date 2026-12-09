@@ -46,14 +46,15 @@ def test_sft_validation_is_by_repository_before_sampling_and_excludes_grpo_repos
     rows.extend([dict(rows[10], actions=["catch"])])
     train, validation = sft_rows.supervised_splits(rows, labels, 13)
     assert (train, validation) == sft_rows.supervised_splits(list(reversed(rows)), labels, 13)
-    assert len(set(Counter(sft_rows.action_category(r) for r in train).values())) == 1
+    kinds = Counter(choice_split.choice_kind(sft_rows.action_category(r)) for r in train)
+    assert kinds["needs_test"] == kinds["covered"]
     assert {r["repo"] for r in validation}.isdisjoint({r["repo"] for r in train} | {"org/a0"})
-    assert set(map(sft_rows.action_category, validation)) == set(choice_split.CATEGORIES)
+    assert {choice_split.choice_kind(sft_rows.action_category(r)) for r in validation} == set(choice_split.CHOICE_KINDS)
     assert len(validation) == len({(r["id"], tuple(r["actions"])) for r in validation})
     assert set(r["id"] for r in rows) == set(r["id"] for r in train + validation)
 
 
-def test_grpo_preserves_rollout_groups_and_balances_each_three_prompt_draws():
+def test_grpo_preserves_rollout_groups_and_balances_each_two_prompt_draws():
     categories = ["needs_test"] * 42 + ["speed"] * 10 + ["covered"] * 14
     geometry = SimpleNamespace(mini_repeat_count=8, batch_size=4, repeat_count=2)
     sampler = ChoiceSampler(categories, geometry, 0)
@@ -68,12 +69,14 @@ def test_grpo_preserves_rollout_groups_and_balances_each_three_prompt_draws():
                 prompts.append(full[offset])
         return prompts
     first = draw()
-    assert Counter(categories[i] for i in first[:96]) == {kind: 32 for kind in choice_split.CATEGORIES}
+    assert Counter(choice_split.choice_kind(categories[i]) for i in first) == {kind: 52 for kind in choice_split.CHOICE_KINDS}
+    for i in range(0, len(first), 2):
+        assert {choice_split.choice_kind(categories[j]) for j in first[i:i+2]} == set(choice_split.CHOICE_KINDS)
     assert set(first) == set(range(66))
     assert first != draw()
     sampler.set_epoch(0)
     assert draw() == first
-    with pytest.raises(ValueError, match="three categories"):
+    with pytest.raises(ValueError, match="both task kinds"):
         choice_split.balanced_order(["speed"], 0)
 
 
@@ -104,7 +107,7 @@ def test_choice_score_weights_prs_then_categories_and_exposes_missing_sessions()
     speed = {"verdict": "no catch", "speed": 1,
              "guards": [{"target": "test_a.py", "lost": [], "reason": None, "seconds_before": 5, "seconds_after": 1}]}
     scores = choice_report.choice_scores({"a": [catch, catch], "b": [blind], "c": [blind], "d": [speed, None]}, labels)
-    assert scores["needs_test"]["success"] == 0.5
-    assert scores["speed"]["unscored_sessions"] == 1 and scores["speed"]["success"] == 1
+    assert scores["needs_test"]["success"] == pytest.approx(1 / 3)
+    assert scores["needs_test"]["unscored_sessions"] == 1 and "speed" not in scores
     assert scores["covered"]["success"] == 0
-    assert scores["macro_success"] == 0.5
+    assert scores["macro_success"] == pytest.approx(1 / 6)

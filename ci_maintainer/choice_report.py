@@ -6,11 +6,12 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 if __package__:
+    from .choice_split import CHOICE_KINDS, choice_kind
     from .grader import MIN_SAVED_SECONDS, MIN_SAVED_SHARE
 else:
+    from choice_split import CHOICE_KINDS, choice_kind
     from grader import MIN_SAVED_SECONDS, MIN_SAVED_SHARE
 
-KINDS = ('coverage', 'strengthen', 'covered')
 ACTIONS = ('no edit', 'added tests', 'changed existing tests', 'violation', 'unscored')
 POLICIES = {'never edit': {'verdict': 'no change'}, 'always add a test that catches nothing': {'verdict': 'no catch'}}
 
@@ -85,12 +86,11 @@ def saved_seconds(grade):
 def paid(kind, grade):
     if not clean_grade(grade):
         return False
-    if saved_seconds(grade) > 0:
-        return True
-    if kind == 'covered':
+    if choice_kind(kind) == 'covered':
         return (action(grade) == 'no edit' and grade.get('reviewed_cover') is True
                 and not grade.get('refused_outside_write'))
-    return grade['verdict'] == 'catch' and any(grade.get('clean_caught', {}).values())
+    return (choice_kind(kind) == 'needs_test'
+            and grade['verdict'] == 'catch' and any(grade.get('clean_caught', {}).values()))
 
 
 def outcome_counts(grades):
@@ -101,6 +101,7 @@ def outcome_counts(grades):
     savings = [saved_seconds(g) for g in edits]
     return {'scored': len(scored), 'unscored': len(grades) - len(scored),
             'clean_catches': sum(catches), 'verified_speedups': sum(s > 0 for s in savings), 'seconds_saved': sum(savings),
+            'tests_added': sum(len(g.get('added_tests') or ()) for g in scored),
             'speed_positive_share': mean([bool(g and g.get('speed', 0) > 0) for g in grades]),
             'no_edit': len(clean) - len(edits), 'unsafe_or_incomplete': len(scored) - len(clean),
             'edits_without_measured_gain': sum(not caught and not saved for caught, saved in zip(catches, savings))}
@@ -110,27 +111,25 @@ def mean(values):
     return sum(values) / len(values) if values else None
 
 
+def label_kind(label):
+    return choice_kind(label.get('category', label.get('kind')))
+
+
 def choice_scores(by_pr, labels):
     result = {}
-    for category in ('needs_test', 'speed', 'covered'):
+    for category in CHOICE_KINDS:
         per_pr = []
         n = missing = 0
         for task, grades in by_pr.items():
-            if labels[task].get('category') != category or not labels[task].get('verified_for_assigned_category'):
+            label = labels[task]
+            if label_kind(label) != category or not label.get('verified_for_assigned_category', 'category' not in label):
                 continue
             n += 1
             valid = [g for g in grades if g is not None]
             missing += len(grades) - len(valid)
             if not valid:
                 continue
-            if category == 'speed':
-                successes = [saved_seconds(g) > 0 for g in valid]
-            elif category == 'covered':
-                successes = [paid('covered', g) for g in valid]
-            else:
-                successes = [clean_grade(g) and g['verdict'] == 'catch' and any(g.get('clean_caught', {}).values())
-                             for g in valid]
-            per_pr.append(mean(successes))
+            per_pr.append(mean([paid(category, g) for g in valid]))
         result[category] = dict(prs=n, scored_prs=len(per_pr), unscored_sessions=missing, success=mean(per_pr))
     scores = [v['success'] for v in result.values()]
     result['macro_success'] = mean(scores) if all(s is not None for s in scores) else None
@@ -138,23 +137,23 @@ def choice_scores(by_pr, labels):
 
 
 def shares(pairs):
-    found = {k: mean([paid(k, grade) for label, grade in pairs if label['kind'] == k and grade is not None])
-             for k in KINDS}
-    return dict(found, mean=mean([share for share in found.values() if share is not None]))
+    found = {k: mean([paid(k, grade) for label, grade in pairs if label_kind(label) == k and grade is not None])
+             for k in CHOICE_KINDS}
+    return dict(found, mean=mean(list(found.values())) if None not in found.values() else None)
 
 
 def summary(pairs):
-    table = {k: {a: [] for a in ACTIONS} for k in KINDS}
+    table = {k: {a: [] for a in ACTIONS} for k in CHOICE_KINDS}
     for label, grade in pairs:
-        table[label['kind']][action(grade)].append(grade)
+        table[label_kind(label)][action(grade)].append(grade)
     scored = [(label, grade) for label, grade in pairs if grade is not None]
-    needs = mean([action(grade) != 'no edit' for label, grade in scored if label['kind'] != 'covered'])
-    covered = mean([action(grade) != 'no edit' for label, grade in scored if label['kind'] == 'covered'])
+    needs = mean([action(grade) != 'no edit' for label, grade in scored if label_kind(label) == 'needs_test'])
+    covered = mean([action(grade) != 'no edit' for label, grade in scored if label_kind(label) == 'covered'])
     return {
         'table': {k: {a: {'count': len(grades), 'mean_score': mean([g['score'] for g in grades if g is not None])}
                       for a, grades in row.items()} for k, row in table.items()},
         'paid': shares(pairs),
-        'edit_rate': {'coverage+strengthen': needs, 'covered': covered,
+        'edit_rate': {'needs_test': needs, 'covered': covered,
                       'gap': None if needs is None or covered is None else needs - covered},
         'reference': {name: shares([(label, policy) for label, _ in scored]) for name, policy in POLICIES.items()},
     }
@@ -169,6 +168,7 @@ def report(sessions, labels, baseline=None):
     for label, grade in pairs:
         by_pr[label['id']].append(grade)
     per_pr = {task: dict(repo=by_id[task]['repo'], held_out=by_id[task]['held_out'], green=by_id[task].get('green'),
+                         kind=label_kind(by_id[task]),
                          **outcome_counts(grades)) for task, grades in by_pr.items()}
     speed_ids = [t for t in per_pr if by_id[t].get('category') == 'speed'
                  and by_id[t].get('verified_for_assigned_category')]
@@ -177,7 +177,8 @@ def report(sessions, labels, baseline=None):
         'prs': len(speed_ids),
         'repositories': len({by_id[t]['repo'].lower() for t in speed_ids}),
         'prs_with_speedup': sum(per_pr[t]['verified_speedups'] > 0 for t in speed_ids),
-        'mean_pr_session_success': scored_choices['speed']['success'],
+        'mean_pr_session_success': mean([mean([saved_seconds(g) > 0 for g in by_pr[t] if g is not None])
+                                         for t in speed_ids if per_pr[t]['scored']]),
         'unscored': sum(per_pr[t]['unscored'] for t in speed_ids),
     }
     health = {}
@@ -201,7 +202,7 @@ def report(sessions, labels, baseline=None):
     }
     if baseline is not None:
         scored = [s for s in baseline if s['grade'] is not None]
-        ever = {s['id'] for s in scored if paid(by_id[s['id']]['kind'], s['grade'])}
+        ever = {s['id'] for s in scored if paid(label_kind(by_id[s['id']]), s['grade'])}
         never = {s['id'] for s in scored} - ever
         found['baseline'] = {'ever_paid': shares([p for p in pairs if p[0]['id'] in ever]),
                              'never_paid': shares([p for p in pairs if p[0]['id'] in never])}
@@ -249,6 +250,11 @@ def main():
         for name, shared in block['reference'].items():
             write(f'{name}: {figures(shared)}\n')
         write(f'edit rate: {figures(block["edit_rate"])}\n')
+    scores = found['choice_scores']
+    headline = dict(headline=scores['macro_success'], **{k: scores[k]['success'] for k in CHOICE_KINDS})
+    write(f'\nHeadline and kind success  {figures(headline)}\n')
+    for task, counts in found['per_pr'].items():
+        write(f'{task}  {figures({k: counts[k] for k in ("tests_added", "verified_speedups", "seconds_saved")})}\n')
     write(f'\nspeed: {figures(found["speed"])}\n')
     for name, counts in found['held_out_ci'].items():
         if counts['prs']:

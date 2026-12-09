@@ -9,8 +9,8 @@ from contextvars import ContextVar
 from dataclasses import replace
 from pathlib import Path
 
-from ci_maintainer.choice_report import choice_scores, rows
-from ci_maintainer.choice_split import CATEGORIES
+from ci_maintainer.choice_report import choice_scores, outcome_counts, rows
+from ci_maintainer.choice_split import CATEGORIES, CHOICE_KINDS, choice_kind
 from ci_maintainer.collection.protocol import RECIPE, SESSION_SECONDS
 from ci_maintainer.environment import MaintainerEnvironment, UnprivilegedSandbox
 from ci_maintainer.network import install_strace
@@ -100,12 +100,13 @@ async def score_sessions(dataset, labels, seed, env, rollout, client):
 
     results = await asyncio.gather(*(one(row) for row in dataset))
     scores = choice_scores({key: [grade] for key, grade, _ in results}, labels)
-    for kind in CATEGORIES:
+    for kind in CHOICE_KINDS:
         counts = scores[kind]
         counts["credited_prs"] = round((counts["success"] or 0) * counts["scored_prs"])
         counts["timed_out"] = sum(
-            state == "timed_out" and labels[key]["category"] == kind for key, _, state in results
+            state == "timed_out" and choice_kind(labels[key]["category"]) == kind for key, _, state in results
         )
+    scores["per_pr"] = {key: outcome_counts([grade]) for key, grade, _ in results}
     return scores
 
 
@@ -151,8 +152,9 @@ def score(argv):
     finally:
         env.close()
         sandbox.close()
-    complete = all(scores[kind]["unscored_sessions"] == 0 for kind in CATEGORIES)
+    complete = all(scores[kind]["unscored_sessions"] == 0 for kind in CHOICE_KINDS)
     measured = scores.pop("macro_success")
+    per_pr = scores.pop("per_pr")
     headline = measured if complete else None
     sys.stdout.write(
         json.dumps(
@@ -166,6 +168,7 @@ def score(argv):
                 "complete": complete,
                 "headline": headline,
                 "by_kind": scores,
+                "per_pr": per_pr,
             }
         )
         + "\n"
