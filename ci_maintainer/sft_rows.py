@@ -109,48 +109,121 @@ def attempted_source_write(messages, base_files=None):
     return False
 
 
-def pytest_witness(command, content, key, workspace=None):
+def witness_location(key):
+    owner, _, test = key.partition('::')
+    parts = owner.split('.')
+    end = len(parts)
+    while end > 1 and parts[end - 1][:1].isupper():
+        end -= 1
+    return PurePosixPath(*parts[:end]).with_suffix('.py'), '::'.join([*parts[end:], test])
+
+
+def pytest_witness(command, content, key, workspace=None, *, require_file=False):
     if isinstance(command, list):
         command = shlex.join(command)
     run = pytest_command(command)
-    summary = re.findall(r'(?m)^[= \t]*(?:\d+ [\w-]+(?:, )?)+(?: in [\d.]+s(?: \([^\n]*\))?)?[= \t]*$', content)
-    if not run or '--collect-only' in run.argv or not summary or not re.search(r'\b[1-9]\d* passed\b', summary[-1]):
+    if not run or '--collect-only' in run.argv:
         return False
-    if re.search(r'\b[1-9]\d* (?:failed|errors?|xpassed|deselected)\b|^\s*(?:FAILED |ERROR |Error:)', content, re.M):
-        return False
-    receipt = re.search(r'(?m)^\[pytest exit=(\d+) root=(/[^]\n]+) cwd=([^]\n]*)\]\s*(?:\[Turns remaining: \d+\])?\s*\Z', content)
+    content = re.sub(r'\n\[Turns remaining: \d+\]\s*\Z', '', content.strip()).rstrip()
+    receipt = re.search(r'(?m)^\[pytest exit=(\d+) root=(/[^]\n]+) cwd=([^]\n]*)\]\s*\Z', content)
     directory = PurePosixPath(run.directory)
     if receipt:
-        stayed = (run.continue_on_cd_failure and not receipt[3]
-                  and content[:receipt.start()].rstrip().endswith('[pytest cd stayed at root]'))
-        if int(receipt[1]) != 0 or (directory.is_absolute() and not directory.is_relative_to(receipt[2]) and not stayed):
+        if int(receipt[1]) != 0:
             return False
-        directory = PurePosixPath(receipt[3].lstrip('/'))
-    elif (run.quiet_cd and run.continue_on_cd_failure and directory.is_relative_to('/root')
-          and not (workspace and directory.is_relative_to(workspace))):
-        directory = PurePosixPath('.')
+        root = PurePosixPath(receipt[2])
+        if workspace and root != PurePosixPath(workspace):
+            return False
+        actual = PurePosixPath(receipt[3].lstrip('/'))
+        content = content[:receipt.start()].rstrip()
+        stayed = content.endswith('[pytest cd stayed at root]')
+        if stayed:
+            if not run.continue_on_cd_failure or actual != PurePosixPath('.'):
+                return False
+            content = content.removesuffix('[pytest cd stayed at root]').rstrip()
+        elif not run.git_root and root / actual != root / directory:
+            return False
+        if '..' in actual.parts:
+            return False
+        directory = actual
+    elif run.show_directory:
+        lines = content.splitlines()
+        if lines and lines[0].startswith(('Workspace changes undone: ', 'Test artifacts cleared: ')):
+            lines = lines[1:]
+        printed = lines[0] if lines and lines[0].startswith('/') else ''
+        root = PurePosixPath(workspace or (printed if directory == PurePosixPath('.') else '.'))
+        if not printed or not root.is_absolute():
+            return False
+        actual = PurePosixPath(printed)
+        if actual != root / directory or not actual.is_relative_to(root):
+            return False
+        directory = actual.relative_to(root)
     elif directory.is_absolute():
-        if not workspace or not directory.is_relative_to(workspace):
+        if run.continue_on_cd_failure or not workspace or not directory.is_relative_to(workspace):
             return False
         directory = directory.relative_to(workspace)
-    owner, _, test = key.partition('::')
-    verbose = re.findall(r'(?m)^\s*(\S+\.py)::(.+?)\s+(PASSED|SKIPPED|XFAIL)\b', content)
-    if verbose:
-        return any(status == 'PASSED' and
-                   (str(directory / path)[:-3].replace('/', '.') + '::' + node).replace('::', '.') == key.replace('::', '.')
-                   for path, node, status in verbose)
-    if run.selected:
+    elif run.continue_on_cd_failure and directory != PurePosixPath('.'):
         return False
+    summary = content.rpartition('\n')[2]
+    if not re.fullmatch(r'[= \t]*(?:\d+ [\w-]+(?:, )?)+(?: in [\d.]+s(?: \([^\n]*\))?)?[= \t]*', summary):
+        return False
+    if (not re.search(r'\b[1-9]\d* passed\b', summary)
+            or re.search(r'\b[1-9]\d* (?:failed|errors?|xpassed)\b|^\s*(?:FAILED |ERROR |Error:)', content, re.M)):
+        return False
+    verbose = re.findall(r'(?m)^\s*(\S+\.py)::(.+?)\s+(PASSED|SKIPPED|XFAIL(?:ED)?)\b', content)
+    if verbose:
+        for path, node, status in verbose:
+            name, bracket, parameter = node.partition('[')
+            classes, _, test = name.rpartition('::')
+            owner = '.'.join((directory / path).with_suffix('').parts)
+            if classes:
+                owner += '.' + classes.replace('::', '.')
+            if status == 'PASSED' and f'{owner}::{test}{bracket}{parameter}' == key:
+                return True
+        return False
+    if re.search(r'\b[1-9]\d* (?:skipped|xfailed)\b', summary):
+        return False
+    if not run.selected and re.search(r'\b[1-9]\d* deselected\b', summary):
+        return False
+    file, node = witness_location(key)
+    if run.selected:
+        keyword = ' '.join(run.keyword.split())
+        test_name = key.partition('::')[2].casefold()
+        if (not re.fullmatch(r'(?!and\b|or\b|not\b)[\w.-]+'
+                             r'(?:\s+(?:and|or)\s+(?!and\b|or\b|not\b)[\w.-]+)*',
+                             keyword)
+                or not any(all(word.casefold() in test_name for word in branch.split(' and '))
+                           for branch in keyword.split(' or '))):
+            return False
     for arg in run.targets or ['.']:
         path, _, selected = arg.partition('::')
         target = directory / path
-        module = '.'.join(target.with_suffix('').parts) if target.suffix == '.py' else '.'.join(target.parts)
-        if module and owner != module and not owner.startswith(module + '.'):
-            continue
-        node = '::'.join(filter(None, [*owner[len(module):].strip('.').split('.'), test]))
-        if not selected or selected in (node, node.partition('[')[0]) or node.startswith(selected + '::'):
+        if target == file and (not selected or selected in (node, node.partition('[')[0])
+                               or node.startswith(selected + '::')):
+            return True
+        if not (require_file or run.selected or selected) and target in file.parents:
             return True
     return False
+
+
+def named_witnesses(answer, catches):
+    answer = re.sub(r'```[\s\S]*?```', '', answer)
+    answer = re.sub(r'`([^`\n]*)`', lambda span: '' if re.search(r'\bpytest\s', span[1]) else span[1], answer)
+    answer = re.sub(r'(?m)^\s*(?:python3? -m )?pytest [^\n]+', '', answer)
+    path_refs = r'(?<![\w./-])([\w./-]+\.py)(?:::(\w+(?:::\w+)*)(?:\[[^\]\n]*\])?)?(?![\w/-])'
+    paths = {(path.removeprefix('./'), node) for path, node in re.findall(path_refs, answer)}
+    prose = re.sub(path_refs, '', answer)
+    files = {witness_location(key)[0] for key in catches}
+    basenames = Counter(file.name for file in files)
+    for key in catches:
+        file, node = witness_location(key)
+        node = node.partition('[')[0]
+        method = node.split('::')[-1]
+        refs = {path for path, ref in paths if ref in ('', node, method)}
+        names = {method, node.replace('::', '.'), key.partition('[')[0].replace('::', '.')}
+        if file.as_posix() in refs or any(re.search(rf'(?<![\w.:]){re.escape(name)}(?!\w)', prose) for name in names):
+            yield key, False
+        elif file.name in refs and basenames[file.name] == 1:
+            yield key, True
 
 
 def reviewed_cover(messages, changed, catches):
@@ -159,6 +232,7 @@ def reviewed_cover(messages, changed, catches):
     calls = {call['id']: call['function'] for m in messages if m['role'] == 'assistant'
              for call in m.get('tool_calls', []) if call.get('id')}
     reviewed_change = ran_test = False
+    named = tuple(named_witnesses(messages[-1]['content'], catches))
     workspace = None
     for m in messages:
         if m['role'] != 'tool' or not (call := calls.get(m.get('tool_call_id'))):
@@ -197,13 +271,10 @@ def reviewed_cover(messages, changed, catches):
         reviewed_change |= ((reads_contents and bool(paths & changed))
                             or bool(paged_diff)
                             or ('\n@@' in content and any(f'diff --git a/{p} b/{p}' in content for p in changed)))
-        for key in catches:
-            _, _, node = key.partition('::')
-            name = node.partition('[')[0]
-            if not name or not re.search(rf'(?<!\w){re.escape(name)}(?!\w)', messages[-1]['content']):
-                continue
-            if call['name'] == 'run_bash_command' and pytest_witness(args.get('command'), content, key, workspace):
-                ran_test = True
+        if call['name'] == 'run_bash_command' and any(
+                pytest_witness(args.get('command'), content, key, workspace, require_file=bare_file)
+                for key, bare_file in named):
+            ran_test = True
     return reviewed_change and ran_test
 
 

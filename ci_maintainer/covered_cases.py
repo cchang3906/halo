@@ -26,6 +26,7 @@ from choice_split import repository_key
 from rebench_cases import ANCILLARY, PLAIN_FILES, folder_id, held_out
 
 LICENSES = {'MIT', 'Apache-2.0', 'BSD-3-Clause', 'BSD-2-Clause', 'ISC', '0BSD', 'BSL-1.0'}
+AUTO_CONFIG = {'python': '3.11', 'scope': ['--rootdir=.'], 'requirements': [], 'install': True}
 FIX_QUERIES = (
     '"make tests pass"', '"fix failing tests"', '"fix failing unit test"', '"broken tests on"',
     '"fix failing CI"', '"fix test failure"', '"fixes failing tests"', '"all tests pass"',
@@ -339,7 +340,7 @@ def build_case(row, config, out):
         write_review(b, diff, proof / 'fixed-1.xml', spec['suite_seconds'])
         write_review(p, diff, proof / 'fixed-1.xml', spec['suite_seconds'])
         write_json(work / 'task.json', dict(spec, breaking=['P'], harmless=[], recent_changes=changed, cut_pr=True,
-                                           caught_by_suite=['P'], suite_catches={'P': witnesses}))
+                                           caught_by_suite=['P'], suite_catches={'P': witnesses}, benchmark_scope=scope))
         write_json(work / 'status.json', {'python': version})
         write_json(work / 'base-outcomes.json', fixed)
         row_data, = pt.pack(work, work.parent)
@@ -382,7 +383,7 @@ def main():
     if sys.argv[1:2] == ['verify']:
         parser = argparse.ArgumentParser()
         parser.add_argument('source', type=Path)
-        parser.add_argument('config', type=Path)
+        parser.add_argument('config', type=Path, nargs='?')
         parser.add_argument('out', type=Path)
         parser.add_argument('--repo', required=True)
         parser.add_argument('--side', choices=('train', 'test'), required=True)
@@ -392,7 +393,7 @@ def main():
         source = json.loads(args.source.read_text(encoding='utf-8'))
         if source['repo'].lower() != args.repo.lower():
             parser.error('source repository differs from the requested repository')
-        label = build_case(source, json.loads(args.config.read_text(encoding='utf-8')), args.out)
+        label = build_case(source, json.loads(args.config.read_text(encoding='utf-8')) if args.config else AUTO_CONFIG, args.out)
         sys.stdout.write(json.dumps(label) + '\n')
         return
     parser = argparse.ArgumentParser()
@@ -406,7 +407,9 @@ def main():
     parser.add_argument('--query', action='append')
     parser.add_argument('--snapshot', type=Path)
     parser.add_argument('--resume', action='store_true')
-    parser.add_argument('--build-configs', type=Path)
+    build = parser.add_mutually_exclusive_group()
+    build.add_argument('--build', action='store_true', help='verify selected PRs with full pytest discovery and repository-declared dependencies')
+    build.add_argument('--build-configs', type=Path)
     args = parser.parse_args()
     if args.limit < 1 or args.time_seconds <= 0 or (args.before is None and args.snapshot is None):
         parser.error('positive limit and time budget required, with either --before or --snapshot')
@@ -440,15 +443,15 @@ def main():
     selected = select_candidates(candidates, used, held=held, seed=args.seed, limit=args.limit)
     write_json(args.out / 'source-eligibility.json', ledger)
     write_json(args.out / 'source-candidates.json', selected)
-    if args.build_configs is not None:
-        configurations = json.loads(args.build_configs.read_text(encoding='utf-8'))
+    if args.build or args.build_configs is not None:
+        configurations = json.loads(args.build_configs.read_text(encoding='utf-8')) if args.build_configs else {}
         replayed = {}
         for row in selected:
             key = pr_key(row['repo'], row['pr'])
-            if key not in configurations:
+            if not args.build and key not in configurations:
                 continue
             try:
-                label = build_case(row, configurations[key], args.out)
+                label = build_case(row, AUTO_CONFIG if args.build else configurations[key], args.out)
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
                 replayed[key] = {'status': 'not qualified', 'reason': str(error)}
             else:

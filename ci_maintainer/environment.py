@@ -9,7 +9,8 @@ import shutil
 import signal
 import tempfile
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 from ci_maintainer.grader import GUARD_BUDGET, VIOLATION_SCORE, unchanged_grade
@@ -65,6 +66,32 @@ UID_LIMIT = 61_184
 UID_LEASES = Path('/run/halo-ci-maintainer-uids')
 PASSWD = Path('/etc/passwd')
 HOST_CHECKOUT = Path('/workspace')
+
+
+_grading_checkpoint = ContextVar('ci_grading_checkpoint', default=None)
+
+
+@contextmanager
+def preserve_grading_input(path):
+    state = {}
+    def save(**fields):
+        state.update(fields)
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as out:
+            json.dump(state, out, ensure_ascii=True)
+        os.replace(out.name, path)
+    token = _grading_checkpoint.set(save if path is not None else None)
+    try:
+        yield
+    finally:
+        _grading_checkpoint.reset(token)
+
+
+def checkpoint_messages(trajectory):
+    checkpoint = _grading_checkpoint.get()
+    if checkpoint:
+        checkpoint(id=trajectory.info[CONTEXT_KEY]['id'],
+                   messages=[m.to_dict(include_thinking=True) for m in trajectory.messages])
 
 
 def successful_grade(report):
@@ -447,6 +474,7 @@ class MaintainerEnvironment(SweEnvironment):
         session = self._sessions.get(info['episode_id'])
         last_turn = last_turn or trajectory.num_turns >= self.max_turns
         if session is not None and not last_turn and not info.get('red_reminder') and SANDBOX_FAULT_KEY not in info:
+            checkpoint_messages(trajectory)
             task = self._task(trajectory)
             try:
                 if isinstance(session, MaintainerSession):
@@ -479,6 +507,7 @@ class MaintainerEnvironment(SweEnvironment):
         row = info[CONTEXT_KEY]
         futures = json.loads(row[ANSWER_KEY])
         session = self._sessions.get(info['episode_id'])
+        checkpoint_messages(trajectory)
         try:
             if SANDBOX_FAULT_KEY in info:
                 raise SandboxInfraError('session stopped after a sandbox fault')
@@ -508,6 +537,9 @@ class MaintainerEnvironment(SweEnvironment):
         spec = {'task_dir': self._folder(task_id), 'futures': futures, 'run_timeout': self.run_timeout,
                 'refused_outside_write': bool(info.get('refused_outside_write'))}
         report = self._run_grader(session, dict(spec, snapshot=True), self.code_timeout)
+        checkpoint = _grading_checkpoint.get()
+        if checkpoint:
+            checkpoint(tests=report.get('files', {}), refused_outside_write=spec['refused_outside_write'])
         if 'verdict' not in report:
             info['tests'] = report['files']
             runs = 5 + 2 * len(futures) + sum(bool(f['reproduces']) for f in futures)

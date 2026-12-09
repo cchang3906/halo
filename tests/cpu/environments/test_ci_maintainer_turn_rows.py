@@ -84,6 +84,22 @@ def test_missing_network_evidence_cannot_select_a_session():
     assert select_sessions([s], {'p':'needs_test'}) == []
 
 
+COVERED_ANSWER = json.dumps([dict(reproduces=True, files={'src/core.py': ''}, caught_by_suite=True,
+                                  suite_catches=['tests.test_api::test_guard'])])
+
+
+def add_review_evidence(episode):
+    review = [('read_file', {'path': 'src/core.py'}, 'def public(): pass'),
+              ('run_bash_command', {'command': 'timeout 30 pytest tests/test_api.py -q'}, '1 passed')]
+    calls = [dict(type='function', id=str(i), function=dict(name=name, arguments=json.dumps(args)))
+             for i, (name, args, _) in enumerate(review)]
+    replies = [dict(role='tool', tool_call_id=str(i), content=reply)
+               for i, (_, _, reply) in enumerate(review)]
+    episode['messages'][-1:-1] = [dict(role='assistant', tool_calls=calls), *replies]
+    episode['messages'][-1]['content'] = 'tests/test_api.py already guards the change.'
+    episode['grade'].update(reviewed_cover=False, train_reward=0)
+
+
 @pytest.mark.parametrize(('include_grpo_session', 'validation_repo'), [
     (False, 'validation'), (True, 'validation'), (True, 'shared'),
 ])
@@ -95,7 +111,8 @@ def test_export_splits_sft_and_grpo_by_pr(tmp_path, monkeypatch, include_grpo_se
                                                   ('index.jsonl', 'manifest.jsonl', 'sessions.jsonl', 'previous', 'out')]
     index.write_text(''.join(json.dumps({'id': k, 'repo': r, 'group': g, 'category': c, 'held_out': False}) + '\n'
                              for k, r, g, c in labels))
-    manifest.write_text(''.join(json.dumps({'id': k, 'answer': '[]'}) + '\n' for k, _, g, _ in labels if g == 'sft'))
+    manifest.write_text(''.join(json.dumps({'id': k, 'answer': COVERED_ANSWER if c == 'covered' else '[]'}) + '\n'
+                                for k, _, g, c in labels if g == 'sft'))
     manifest.with_suffix('.sweep.json').write_text(json.dumps({'commit': 'pin'}))
     DatasetDict({'test': Dataset.from_dict({'repo': [validation_repo]})}).save_to_disk(str(previous))
     prompt = {'role': 'system', 'content': 'Review the tests.'}
@@ -104,6 +121,8 @@ def test_export_splits_sft_and_grpo_by_pr(tmp_path, monkeypatch, include_grpo_se
         if group == 'grpo' and not include_grpo_session:
             continue
         episode = dict(sample(1, category), id=task_id, commit='pin', network='monitored')
+        if category == 'covered':
+            add_review_evidence(episode)
         episode['messages'].insert(0, prompt)
         episodes.append(episode)
     sessions.write_text(''.join(json.dumps(s) + '\n' for s in episodes))
@@ -118,8 +137,8 @@ def test_export_splits_sft_and_grpo_by_pr(tmp_path, monkeypatch, include_grpo_se
         return
     turn_rows.main()
     dataset = load_from_disk(str(output))
-    assert sorted(dataset['train']['task_id']) == ['a-1', 'b-1', 'c-1', 'c-1']
-    assert sorted(dataset['train']['category']) == ['covered', 'covered', 'needs_test', 'needs_test']
+    assert sorted(dataset['train']['task_id']) == ['a-1', 'b-1', 'c-1', 'c-1', 'c-1', 'c-1']
+    assert sorted(dataset['train']['category']) == ['covered', 'covered', 'covered', 'covered', 'needs_test', 'needs_test']
     assert list(dataset['test']['task_id']) == ['v-1']
 
 
@@ -136,7 +155,7 @@ def test_former_check_export_only_accepts_the_admitted_modal_sessions(tmp_path, 
     hf = tmp_path / 'sft-tasks.jsonl'
     for path, stage, host, pins in [(modal, 'check', 'modal-cpu', ['old']), (hf, 'sft', 'hf-job', ['old', 'repair'])]:
         ids = [k for k, g, _ in cases if g == stage and k != 'outside']
-        path.write_text(''.join(json.dumps(dict(id=k, answer='[]')) + '\n' for k in ids))
+        path.write_text(''.join(json.dumps(dict(id=k, answer=COVERED_ANSWER if k == 'covered' else '[]')) + '\n' for k in ids))
         sweep = dict(ids=ids, stage=stage, runner_kind=host, commit=pins[-1], commits=pins,
                      network='monitored', dataset_sha256=replay_suite.sha(path))
         if stage == 'sft':
@@ -151,6 +170,8 @@ def test_former_check_export_only_accepts_the_admitted_modal_sessions(tmp_path, 
             continue
         episode = dict(sample(1, c), id=k, network='monitored', commit='repair' if g=='sft' else 'old',
                        runner_kind='hf-job' if g=='sft' else 'modal-cpu')
+        if c == 'covered':
+            add_review_evidence(episode)
         episode['messages'].insert(0, prompt)
         if k == 'covered' and fault == 'wrong host':
             episode['runner_kind'] = 'hf-job'
@@ -168,7 +189,7 @@ def test_former_check_export_only_accepts_the_admitted_modal_sessions(tmp_path, 
     else:
         turn_rows.main()
         dataset = load_from_disk(str(output))
-        assert sorted(dataset['train']['task_id']) == ['covered', 'covered', 'fast', 'need']
+        assert sorted(dataset['train']['task_id']) == ['covered', 'covered', 'covered', 'covered', 'fast', 'need']
         assert list(dataset['test']['task_id']) == ['val']
 
 

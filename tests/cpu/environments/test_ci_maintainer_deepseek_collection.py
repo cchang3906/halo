@@ -187,10 +187,10 @@ def test_legacy_trial_migration_uses_the_original_base_without_rewriting_receipt
     assert collection.migrated_trial_session(current, tmp_path, rows, trial) is current
 
 
-def test_pulled_round_one_review_can_gain_credit_and_existing_credit_is_preserved(tmp_path):
+def test_pulled_round_one_review_rescores_prior_credit(tmp_path):
     key = "example"
     calls = [("read_file", {"path": "src/public.py"}, "def public(): pass"),
-             ("run_bash_command", {"command": "cd /root/workspace 2>/dev/null; python -m pytest tests/test_api.py -q 2>&1 | tail -20"},
+             ("run_bash_command", {"command": "python -m pytest tests/test_api.py -q 2>&1 | tail -20"},
               "1 passed in 0.1s")]
     messages = []
     for i, (name, args, reply) in enumerate(calls):
@@ -203,7 +203,9 @@ def test_pulled_round_one_review_can_gain_credit_and_existing_credit_is_preserve
     updated = collection.migrated_trial_session(row, tmp_path, {key: {"answer": json.dumps(futures)}}, {})
     assert updated["own_kind_credit"] and updated["grade"]["train_reward"] == 1
     assert row["grade"]["train_reward"] == 0
-    assert collection.migrated_trial_session(dict(updated, messages=[]), tmp_path, {}, {})["own_kind_credit"]
+    assert not collection.migrated_trial_session(dict(updated, messages=[]), tmp_path,
+                                                 {key: {"answer": json.dumps(futures)}}, {})["own_kind_credit"]
+    assert updated["own_kind_credit"]
 
 
 def test_dry_cli_has_no_provider_dependencies(release, monkeypatch, capsys):

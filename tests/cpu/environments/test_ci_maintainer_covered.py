@@ -42,6 +42,28 @@ def test_source_intake_rejects_test_fixture_edits(covered):
             covered.source_candidate(candidate("encode/starlette", 11, ["starlette/responses.py", path]))
 
 
+def test_builds_eligible_source_without_a_pr_config(covered, tmp_path, monkeypatch):
+    record = candidate("jlchen5/fmd5sum", 11, ["fmd5sum/main.py"])
+    key = covered.pr_key("jlchen5/fmd5sum", 11)
+    snapshot = tmp_path / "snapshot.json"
+    snapshot.write_text(json.dumps({"records": {key: record}, "leads": {key: {}}, "attempts": []}))
+    used = tmp_path / "used.jsonl"
+    used.touch()
+    out = tmp_path / "out"
+    seen = []
+
+    def build(row, config, folder):
+        seen.append((row["pr"], config, folder))
+        return {"kind": "covered"}
+
+    monkeypatch.setattr(covered, "build_case", build)
+    monkeypatch.setattr(sys, "argv", ["covered_cases.py", str(out), "--split", "train", "--used", str(used),
+                                     "--snapshot", str(snapshot), "--build"])
+    covered.main()
+    assert seen == [(11, covered.AUTO_CONFIG, out)]
+    assert json.loads((out / "replay-results.json").read_bytes())[key]["status"] == "verified"
+
+
 @pytest.mark.cpu
 def test_held_out_candidates_ignore_used_prs_and_input_order(covered):
     inputs = [

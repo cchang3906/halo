@@ -87,6 +87,10 @@ def paid(kind, grade):
     if not clean_grade(grade):
         return False
     if choice_kind(kind) == 'covered':
+        if grade.get('refused_outside_write'):
+            return False
+        if grade.get('covered_edit', {}).get('status') == 'incremental catch':
+            return grade['verdict'] == 'catch' and bool(grade.get('clean_caught', {}).get('benchmark'))
         return (action(grade) == 'no edit' and grade.get('reviewed_cover') is True
                 and not grade.get('refused_outside_write'))
     return (choice_kind(kind) == 'needs_test'

@@ -38,6 +38,8 @@ def pytest_collection_modifyitems(config, items):
     from _pytest.junitxml import mangle_test_address
 
     selection = json.loads(os.environ.get('CI_GRADE_SELECTION', '{}'))
+    scope_file = os.environ.get('CI_GRADE_ARCHIVED_SCOPE')
+    only = set(json.loads(Path(scope_file).read_bytes())) if scope_file else None
     editable = os.environ.get('CI_GRADE_EDIT_TREE')
     if editable and Path.cwd() != Path(editable):
         selection = {}
@@ -52,6 +54,9 @@ def pytest_collection_modifyitems(config, items):
         name = getattr(item, 'originalname', None) or parts[-1].partition('[')[0]
         owner = '.'.join(([prefix] if prefix else []) + parts[:-1])
         raw = owner + '::' + parts[-1]
+        if only is not None and raw not in only:
+            drop.append(item)
+            continue
         if path in shadows:
             shadow = shadows[path]
             if name in shadow['inherited']:

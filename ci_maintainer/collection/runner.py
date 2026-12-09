@@ -13,7 +13,7 @@ from jinja2.exceptions import TemplateError
 
 from ci_maintainer.choice_report import mean, outcome_counts, paid
 from ci_maintainer.choice_split import CHOICE_KINDS, choice_kind
-from ci_maintainer.environment import MaintainerEnvironment, successful_grade
+from ci_maintainer.environment import MaintainerEnvironment, preserve_grading_input, successful_grade
 from ci_maintainer.replay_suite import writable_test
 from ci_maintainer.session_archive import hidden_literals
 from ci_maintainer.sft_rows import attempted_source_write, cover_evidence
@@ -173,6 +173,7 @@ async def trial_episode(plan, item, row, arm, rollout, env, client, tools, tasks
     key = item["id"]
     session_id = item["session_id"]
     arm_out = protocol.OUTPUT / arm
+    grade_input = arm_out / "grade-inputs" / (session_id + ".json")
     traces, observations = [], []
     start = time.monotonic()
     record = {"id": key, "session_id": session_id, "seed": item["seed"], "source": protocol.NEBIUS, "model": protocol.NEBIUS, "arm": arm,
@@ -232,17 +233,18 @@ async def trial_episode(plan, item, row, arm, rollout, env, client, tools, tasks
                                      max_thinking_tokens=rollout.max_thinking_tokens,
                                      max_episode_tokens=rollout.max_episode_tokens,
                                      max_answer_tokens=rollout.max_answer_tokens)
-        async with asyncio.timeout(rollout.episode_timeout):
-            while True:
-                try:
-                    played = await play_episode(env, task_prompt(row["prompt"]), context, effort, turn, rollout,
-                                                log_prefix=f"Check {plan['check']}", keep_lost=lambda e: not isinstance(e, PrefixEdit))
-                    break
-                except PrefixEdit:
-                    replay = replay[:replayed - 1]
-                    record["student_shell_edit_turn"] = replayed
-                    replayed = 0
-                    replay_state.update(active=False, checked=True, edited=False)
+        with preserve_grading_input(grade_input):
+            async with asyncio.timeout(rollout.episode_timeout):
+                while True:
+                    try:
+                        played = await play_episode(env, task_prompt(row["prompt"]), context, effort, turn, rollout,
+                                                    log_prefix=f"Check {plan['check']}", keep_lost=lambda e: not isinstance(e, PrefixEdit))
+                        break
+                    except PrefixEdit:
+                        replay = replay[:replayed - 1]
+                        record["student_shell_edit_turn"] = replayed
+                        replayed = 0
+                        replay_state.update(active=False, checked=True, edited=False)
         trajectory = played.trajectory
         grade = trajectory.info.get("grade") or {}
         wire = serialize_trajectory(trajectory, include_reasoning=True)
@@ -345,6 +347,9 @@ async def trial_episode(plan, item, row, arm, rollout, env, client, tools, tasks
             traces[index]["accepted_by_row_builder"] = position in builder_eligible
         record["builder_eligible_turns"] = len(builder_eligible)
     except Exception as exc:
+        if grade_input.is_file():
+            saved = json.loads(grade_input.read_bytes())
+            record.update(messages=saved["messages"], info={"tests": saved.get("tests")})
         record.update(scored=False, error_type=type(exc).__name__, error=str(exc)[:400], turn_stats=traces)
     record["wall_seconds"] = round(time.monotonic() - start, 3)
     record["request_failures"] = sum(turn["request_dispatched"] and "request_error" in turn for turn in traces)

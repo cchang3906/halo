@@ -11,7 +11,7 @@ from ci_maintainer import replay_suite
 from ci_maintainer.collection.practice import practice_groups
 from ci_maintainer.choice_report import paid
 from ci_maintainer.choice_split import SEALED_CHECK_SPEED, balanced_order, choice_kind, repository_key
-from ci_maintainer.sft_rows import attempted_source_write, jsonl, supervised
+from ci_maintainer.sft_rows import attempted_source_write, jsonl, settle_covered_review, supervised
 from ci_maintainer.sweep_admission import verify_dataset
 
 MAX_TARGET_REASONING_TOKENS = 4000
@@ -88,6 +88,28 @@ def timing_before_edit(session):
     return False
 
 
+def demonstrated_kind(session, category):
+    if session['grade'].get('covered_edit', {}).get('status') == 'incremental catch':
+        return 'needs_test'
+    return choice_kind(category)
+
+
+def apply_covered_receipt(session, receipt):
+    from ci_maintainer.covered_judge import grade_receipt
+    from ci_maintainer.covered_replay import session_digest, verifier_hash
+
+    if (receipt['id'] != session['id'] or receipt['session_id'] != session['session_id']
+            or receipt['archive_sha256'] != session['archive_sha256'] or choice_kind(session['kind']) != 'covered'
+            or receipt['verifier_sha256'] != verifier_hash()):
+        raise ValueError('covered replay receipt does not match the session or verifier')
+    if receipt['status'] == 'incremental catch':
+        if (not all(receipt.get(k) is True for k in ('archive_matched', 'historical_control', 'unchanged_control'))
+                or receipt.get('session_sha256') != session_digest(session)):
+            raise ValueError('covered replay is missing matched controls or transcript')
+        return dict(session, grade=grade_receipt(session['grade'], receipt))
+    return session
+
+
 def select_sessions(sessions, categories):
     groups = defaultdict(list)
     seen = set()
@@ -104,10 +126,9 @@ def select_sessions(sessions, categories):
                 or g['verdict'] not in ('catch','no catch','covered') or g['train_reward'] <= 0):
             continue
         if paid(categories[task], g):
-            groups[task, s.get('correction') is True].append(s)
+            groups[task, demonstrated_kind(s, categories[task]), s.get('correction') is True].append(s)
     result = []
-    for (task, _), group in sorted(groups.items()):
-        kind = choice_kind(categories[task])
+    for (task, kind, _), group in sorted(groups.items()):
         if kind == 'covered':
             group.sort(key=lambda s: (s.get('attempt', 0), s['seed']))
         else:
@@ -162,7 +183,18 @@ def main():
     parser.add_argument('--seed',type=int,default=0)
     parser.add_argument('--former-check-manifest', type=Path)
     parser.add_argument('--reassigned-manifest', type=Path)
+    parser.add_argument('--covered-replays', type=Path)
     args = parser.parse_args()
+    receipts = {}
+    if args.covered_replays:
+        for receipt in jsonl(args.covered_replays):
+            key = receipt['session_id']
+            if key in receipts:
+                raise ValueError(f'duplicate covered replay receipt: {key}')
+            receipts[key] = receipt
+    verifiers = {r['verifier_sha256'] for r in receipts.values()}
+    if len(verifiers) > 1:
+        raise ValueError('covered replay receipts must come from one verifier')
     labels = {r['id']:r for r in jsonl(args.index)}
     tasks, provenance = {}, {}
     manifests = [(args.manifest, 'sft', 'hf-job')]
@@ -212,10 +244,17 @@ def main():
                 or (former is not None and s.get('runner_kind') != provenance[k][0])
                 or s['reasoning_effort']!='low' or s['tools']!=tools or s['messages'][0]!={'role':'system','content':prompt}):
             raise ValueError(f'{k}: session does not match the frozen SFT sweep and harness')
+        if s.get('session_id') in receipts:
+            s = apply_covered_receipt(s, receipts.pop(s['session_id']))
         text = json.dumps(s['messages'],ensure_ascii=False)
         if '[REDACTED]' in text or any(json.dumps(h,ensure_ascii=False)[1:-1] in text for h in hidden_literals(tasks[k]['answer'])):
             continue
+        if s['grade'].get('verdict') == 'covered':
+            grade = settle_covered_review(s['grade'].copy(), s['messages'], json.loads(tasks[k]['answer']))
+            s = dict(s, grade=grade)
         eligible.append(s)
+    if receipts:
+        raise ValueError(f'{len(receipts)} covered replay receipts lack an admitted session')
     measure = turn_counter(args.model)
     categories = {k:choice_kind(labels[k]['category']) for k in tasks}
     pools = {'train':[], 'test':[]}
@@ -224,7 +263,7 @@ def main():
         rows = list(session_turns(s,measure))
         repo = labels[k]['repo']
         for row in rows:
-            row.update(repo=repo,category=categories[k],tools=json.dumps(row['tools'],ensure_ascii=False))
+            row.update(repo=repo,category=demonstrated_kind(s, categories[k]),tools=json.dumps(row['tools'],ensure_ascii=False))
         if rows:
             pools['test' if repository_key(repo) in held else 'train'].append(rows)
     training = pools['train']
@@ -239,7 +278,7 @@ def main():
                                                 features=features) for k,part in samples.items()})
     dataset.save_to_disk(str(args.output))
     validation = sorted(k for k in tasks if repository_key(labels[k]['repo']) in held)
-    print(json.dumps({'admitted_prs': len(tasks), 'validation_prs': validation,
+    print(json.dumps({'covered_verifier_sha256': next(iter(verifiers), None), 'admitted_prs': len(tasks), 'validation_prs': validation,
                       'sessions_passing_provenance': len(eligible),
                       'train_session_showings': Counter(training[i][0]['category'] for i in order),
                       'train_max_session_showings': max(Counter(order).values()),

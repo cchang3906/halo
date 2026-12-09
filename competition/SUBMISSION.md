@@ -24,9 +24,13 @@ count, model, sequence length, batch size, seed, repeats. Then one line per meas
 
 ## How to reproduce
 
+Run the evaluation from the root of the submission checkout inside the Halo image. Set `VLLM_SERVER_URL` to the OpenAI-compatible endpoint including `/v1`, `MODEL` to the served model name, and `SEED` to the evaluation seed. Mount the frozen evaluation dataset, its sweep receipt and task directories under `/tasks`. Use the same command and seeds for both models.
+
 ```bash
-# the one command from run.command in submission.yaml
+PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" python -P -m ci_maintainer.eval score --base_url "$VLLM_SERVER_URL" --model "$MODEL" --seed "$SEED"
 ```
+
+The checkout takes precedence over the image's installed Halo. Before opening the dataset or contacting the model, the command prints the loaded runner path and checks that turn 29 offers tools and turn 30 reserves the reply for a summary. A failed check stops evaluation. For edited covered PRs, a separate CPU check replays the saved tests against faults derived from the PR. A repeated catch earns credit if the archived suite misses it and the harmless controls pass. The report distinguishes a repository-wide check from one confirmed only within the archived benchmark scope. The model receives no more turns during grading. Private pre-grading transcripts and test snapshots go under `eval-receipts/` by default.
 
 <!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
 

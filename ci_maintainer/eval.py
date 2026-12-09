@@ -4,21 +4,30 @@ import hashlib
 import json
 import logging
 import sys
+import tempfile
 import time
 from contextvars import ContextVar
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+from openai import AsyncOpenAI
 
 from ci_maintainer.choice_report import choice_scores, outcome_counts, rows
 from ci_maintainer.choice_split import CATEGORIES, CHOICE_KINDS, choice_kind
 from ci_maintainer.collection.protocol import RECIPE, SESSION_SECONDS
-from ci_maintainer.environment import MaintainerEnvironment, UnprivilegedSandbox
+from ci_maintainer.covered_judge import check_closed
+from ci_maintainer.environment import MaintainerEnvironment, UnprivilegedSandbox, preserve_grading_input
 from ci_maintainer.network import install_strace
 from ci_maintainer.sweep_admission import verify_dataset, verify_evaluation_roster
 from halo.entrypoints.eval_contract import TrainingContract
 from halo.environments.episodes.episode_keys import ANSWER_KEY, EPISODE_ERROR_KEY
 from halo.environments.episodes.messages import task_prompt
+from halo.environments.episodes.reasoning_effort import EpisodeEffort
 from halo.environments.registry import register_environment
+from halo.environments.rollout_config import RolloutConfig
+from halo.environments.rollouts import eval_runner
 from halo.environments.rollouts.eval_runner import run_episode
 from halo.environments.sandbox.local import LAUNCH_TIMEOUT_SECONDS
 from halo.inference.openai_client import build_openai_client
@@ -29,6 +38,56 @@ WORKERS = 16
 ROOT = Path(__file__).resolve().parents[1]
 LABELS = ROOT / "ci_maintainer/tasks/choice-split.jsonl"
 session_deadline = ContextVar("ci_maintainer_eval_deadline")
+
+
+def require_checkout_runner():
+    path = Path(eval_runner.__file__).resolve()
+    expected = (ROOT / "halo/environments/rollouts/eval_runner.py").resolve()
+    if path != expected:
+        raise SystemExit(
+            f"Loaded Halo eval runner from {path}; expected {expected}. Put the submission checkout first on PYTHONPATH."
+        )
+
+    tools = [{"type": "function", "function": {"name": "probe", "parameters": {"type": "object", "properties": {}}}}]
+    env = SimpleNamespace(
+        max_turns=30,
+        summary_only_final_turn=MaintainerEnvironment.summary_only_final_turn,
+        get_tools_schema=lambda: tools,
+    )
+    offered = []
+
+    def capture(request):
+        body = json.loads(request.content)
+        offered.append(body.get("tools", "absent"))
+        return httpx.Response(
+            200,
+            json={
+                "id": "probe",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "probe",
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": "done"}, "finish_reason": "stop"}
+                ],
+            },
+        )
+
+    async def probe():
+        async with AsyncOpenAI(
+            base_url="http://in-memory/v1",
+            api_key="probe",
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(capture)),
+        ) as client:
+            rollout = RolloutConfig(model_name="probe", max_tokens=1)
+            effort = EpisodeEffort(level=None, thinking_cap=None, max_tokens=1)
+            for prior_turns in (28, 29):
+                messages = [{"role": "assistant", "content": "ok"}] * prior_turns
+                await eval_runner._request_turn(client, env, {}, messages, rollout, effort)
+
+    asyncio.run(probe())
+    if offered != [tools, "absent"]:
+        raise SystemExit("Halo eval preflight failed: turn 29 must offer tools and turn 30 must omit them.")
+    print(f"Halo eval preflight passed (turns 29 and 30): {path}", file=sys.stderr)
 
 
 class EvaluationSandbox(UnprivilegedSandbox):
@@ -66,17 +125,21 @@ async def score_sessions(dataset, labels, seed, env, rollout, client):
     async def one(row):
         key = row["id"]
         async with slots:
+            postgrade = False
             token = session_deadline.set(time.monotonic() + SESSION_SECONDS)
             try:
-                async with asyncio.timeout(SESSION_SECONDS):
-                    trajectory = await run_episode(
-                        env,
-                        task_prompt(row["prompt"]),
-                        {"id": key, ANSWER_KEY: row[ANSWER_KEY]},
-                        client,
-                        rollout=rollout,
-                        extra_body={"seed": task_seed(seed, key)},
-                    )
+                receipts = getattr(env, "grade_inputs", None)
+                path = receipts / (hashlib.sha256(key.encode()).hexdigest() + ".json") if receipts else None
+                with preserve_grading_input(path):
+                    async with asyncio.timeout(SESSION_SECONDS):
+                        trajectory = await run_episode(
+                            env,
+                            task_prompt(row["prompt"]),
+                            {"id": key, ANSWER_KEY: row[ANSWER_KEY]},
+                            client,
+                            rollout=rollout,
+                            extra_body={"seed": task_seed(seed, key)},
+                        )
                 if time.monotonic() >= session_deadline.get():
                     return key, {"verdict": "timed_out"}, "timed_out"
                 grade = trajectory.info.get("grade")
@@ -88,9 +151,19 @@ async def score_sessions(dataset, labels, seed, env, rollout, client):
                     and not grade.get("network_use")
                 ):
                     return key, None, "unscored"
+                if choice_kind(labels[key]["category"]) == "covered" and grade["verdict"] == "no catch":
+                    postgrade = True
+                    deadline = time.monotonic() + SESSION_SECONDS
+                    session_deadline.set(deadline)
+                    grade = await asyncio.to_thread(check_closed, env, key, json.loads(row[ANSWER_KEY]),
+                                                    trajectory.info.get("tests"), grade, deadline)
+                    if path is not None and "covered_edit" in grade:
+                        path.with_suffix(".grade.json").write_text(json.dumps(grade), encoding="utf-8")
+                    if grade.get("network_trace_missing") and not grade.get("network_use"):
+                        return key, None, "unscored"
                 return key, grade, "scored"
             except TimeoutError:
-                if time.monotonic() >= session_deadline.get():
+                if not postgrade and time.monotonic() >= session_deadline.get():
                     return key, {"verdict": "timed_out"}, "timed_out"
                 return key, None, "unscored"
             except Exception:
@@ -107,6 +180,10 @@ async def score_sessions(dataset, labels, seed, env, rollout, client):
             state == "timed_out" and choice_kind(labels[key]["category"]) == kind for key, _, state in results
         )
     scores["per_pr"] = {key: outcome_counts([grade]) for key, grade, _ in results}
+    for key, grade, _ in results:
+        if grade and "covered_edit" in grade:
+            receipt = grade["covered_edit"]
+            scores["per_pr"][key]["covered_edit"] = {k: receipt[k] for k in ("status", "scope", "reason") if k in receipt}
     return scores
 
 
@@ -115,8 +192,10 @@ def score(argv):
     parser.add_argument("--seed", type=int, required=True)
     parser.add_argument("--dataset", type=Path, default=Path("/tasks/final-tasks.jsonl"))
     parser.add_argument("--tasks-root", type=Path, default=Path("/tasks/tasks"))
+    parser.add_argument("--receipts-dir", type=Path, default=Path("eval-receipts"))
     add_openai_endpoint_args(parser, model_help="Served model name.")
     args = parser.parse_args(argv)
+    require_checkout_runner()
     ids = verify_dataset(args.dataset, {"grpo", "final"}, network="monitored")
     manifest = json.loads(args.dataset.with_suffix(".sweep.json").read_bytes())
     dataset = rows(args.dataset)
@@ -137,6 +216,9 @@ def score(argv):
     env = build_eval_environment(dict(config, tasks_root=str(args.tasks_root), sandbox=sandbox))
     try:
         env.verify_backend()
+        args.receipts_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        env.grade_inputs = Path(tempfile.mkdtemp(prefix=f"seed-{args.seed}-", dir=args.receipts_dir)).resolve()
+        print(f"Private pre-grading transcripts and test snapshots: {env.grade_inputs}", file=sys.stderr)
         rollout = replace(contract.rollout_config(env), model_name=args.model, episode_timeout=SESSION_SECONDS)
 
         async def run():
@@ -182,6 +264,7 @@ def main():
     register_environment("ci_maintainer", build_eval_environment, override=True)
     configure_cli_logging()
     args = parse_args()
+    require_checkout_runner()
     network = json.loads(args.env_kwargs).get("network", "monitored")
     verify_dataset(args.dataset, {"grpo", "check", "final"}, network=network)
     if network == "monitored":

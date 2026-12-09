@@ -211,7 +211,7 @@ def test_only_the_frozen_sft_group_can_export_a_demonstration(tmp_path):
 
 
 @pytest.mark.parametrize("summary,expected", [
-    ("9 passed in 0.3s",True), ("9 passed, 1 skipped",True), ("9 passed, 1 xfailed",True),
+    ("9 passed in 0.3s",True), ("9 passed, 1 skipped",False), ("9 passed, 1 xfailed",False),
     ("9 passed, 1 xpassed",False), ("9 passed, 1 deselected",False), ("9 passed, 1 error",False),
     ("9 passed, 1 failed",False), ("no tests ran",False),
 ])
@@ -240,12 +240,12 @@ def test_verbose_witness_counts_even_when_another_test_is_skipped():
 
 
 @pytest.mark.parametrize('command,summary,ok', [
-    ('python3 -m pytest tests --tb=short | tail -10', '3 passed, 1 xfailed', True),
-    ('pytest -q | head -n 5', '3 passed, 1 skipped', True),
-    ('cd tests; pytest test_api.py -x 2>&1 | tail -4', '3 passed', True),
+    ('python3 -m pytest tests --tb=short | tail -10', '3 passed, 1 xfailed', False),
+    ('pytest -q | head -n 5', '3 passed, 1 skipped', False),
+    ('cd tests; pytest test_api.py -x 2>&1 | tail -4', '3 passed', False),
     ('cd tests && pytest -q', '3 passed', True),
     ('cd missing && pytest -q', '3 passed', False),
-    ('cd /root/workspace 2>/dev/null; python -m pytest tests/test_api.py -q 2>&1 | tail -20', '3 passed', True),
+    ('cd /root/workspace 2>/dev/null; python -m pytest tests/test_api.py -q 2>&1 | tail -20', '3 passed', False),
     ('cd /root/workspace 2>/dev/null && pytest tests/test_api.py', '3 passed', False),
     ('cd /etc 2>/dev/null; pytest tests/test_api.py', '3 passed', False),
     ('cd "$(git rev-parse --show-toplevel 2>/dev/null || echo .)"; python -m pytest tests/test_api.py -q 2>&1 | tail -20', '3 passed', True),
@@ -261,3 +261,69 @@ def test_verbose_witness_counts_even_when_another_test_is_skipped():
 ])
 def test_shared_pytest_command_evidence(command, summary, ok):
     assert sft_rows.pytest_witness(command, summary, 'tests.test_api::test_roundtrip', '/tmp/task') is ok
+
+@pytest.mark.parametrize("answer,expected", [
+    ("The tests in tests/test_api.py already guard the change.", True),
+    ("The tests in test_api.py already guard the change.", True),
+    ("The tests in other/tests/test_api.py already guard the change.", False),
+    ("The tests in tests/test_other.py already guard the change.", False),
+    ("The change is covered.\n\n```pytest tests/test_api.py\n1 passed```", False),
+    ("The change is covered. I ran `pytest tests/test_api.py -q`.", False),
+    ("tests/test_api.py::test_unrelated covers the change.", False),
+])
+def test_file_level_review_requires_a_matching_guard_file(answer, expected):
+    messages = review_messages()
+    messages[-1]["content"] = answer
+    catches = {"tests.test_api::test_roundtrip", "tests.test_other::test_unrelated"}
+    assert sft_rows.reviewed_cover(messages, {"pkg/core.py"}, catches) is expected
+
+
+@pytest.mark.parametrize("command,run_output,expected", [
+    ("timeout 30 python -m pytest tests/test_api.py -q", "3 passed", True),
+    ("timeout 30 python -m pytest tests/test_api.py -q", "Error: stopped: the command ran longer than 30 seconds", False),
+    ("cd /tmp/task; pwd; pytest tests/test_api.py -q", "/tmp/task\n3 passed", True),
+    ("cd /tmp/other; pwd; pytest tests/test_api.py -q", "/tmp/other\n3 passed", False),
+    ("pwd; pytest tests/test_api.py -q", "/tmp/task\n3 passed", True),
+    ("cd tests; pwd; pytest test_api.py -q", "/tmp/task/tests\n3 passed", True),
+    ("cd tests; pwd; pytest test_api.py -q", "/tmp/task/other\n3 passed", False),
+    ("cd tests; pwd; echo 3 passed", "/tmp/task/tests\n3 passed", False),
+    ("pytest tests/test_api.py -k 'drawdown or roundtrip' -q", "1 passed, 6 deselected", True),
+    ("pytest tests/test_api.py -k 'drawdown or roundtrip' -q", "1 passed, 1 skipped, 6 deselected", False),
+    ("pytest tests/test_api.py -m roundtrip -q", "1 passed, 6 deselected", False),
+    ("pytest tests/test_api.py -k 'drawdown or not roundtrip' -q", "1 passed, 6 deselected", False),
+    ("pytest -k roundtrip -q", "1 passed, 6 deselected", False),
+    ("pytest tests/test_api.py -k roundtrip -q", "1 passed, 6 deselected\n[pytest exit=1 root=/tmp/task cwd=]", False),
+    ("pytest tests/test_api.py -k roundtrip -vv",
+     "tests/test_api.py::TestApi::test_roundtrip PASSED [100%]\n1 passed, 6 deselected", True),
+    ("pytest tests/test_api.py -vv",
+     "tests/test_api.py::Other::test_roundtrip PASSED [50%]\n"
+     "tests/test_api.py::TestApi::test_roundtrip SKIPPED [100%]\n1 passed, 1 skipped", False),
+    ("pytest tests/test_api.py::Other::test_roundtrip -q", "1 passed", False),
+    ("pytest tests/test_api.py::TestApi::test_roundtrip -q", "1 passed", True),
+    ("pytest tests/test_api.py -s", "1 passed\noutput before the timeout", False),
+    ("pytest tests/test_api.py -q", "1 passed, 1 xfailed", False),
+    ("pytest tests/test_api.py -q", "1 passed, 1 deselected", False),
+])
+def test_guard_pass_needs_unambiguous_command_and_outcome(command, run_output, expected):
+    key = 'tests.test_api.TestApi::test_roundtrip'
+    assert sft_rows.pytest_witness(command, run_output, key, '/tmp/task') is expected
+
+def test_bare_filename_needs_an_explicit_file_run():
+    messages = review_messages()
+    messages[-3]["tool_calls"][0]["function"]["arguments"] = json.dumps({"command": "pytest tests -q"})
+    messages[-1]["content"] = "test_api.py covers the change."
+    catches = {"tests.test_api::test_roundtrip"}
+    assert not sft_rows.reviewed_cover(messages, {"pkg/core.py"}, catches)
+    messages[-1]["content"] = "tests/test_api.py covers the change."
+    assert sft_rows.reviewed_cover(messages, {"pkg/core.py"}, catches)
+
+
+def test_full_dotted_class_must_match_the_guard():
+    messages = review_messages()
+    messages[-3]["tool_calls"][0]["function"]["arguments"] = json.dumps(
+        {"command": "pytest tests/test_api.py::TestApi::test_roundtrip -q"})
+    catches = {"tests.test_api.TestApi::test_roundtrip"}
+    messages[-1]["content"] = "tests.test_api.TestApi.test_roundtrip covers the change."
+    assert sft_rows.reviewed_cover(messages, {"pkg/core.py"}, catches)
+    messages[-1]["content"] = "other.test_api.TestApi.test_roundtrip covers the change."
+    assert not sft_rows.reviewed_cover(messages, {"pkg/core.py"}, catches)

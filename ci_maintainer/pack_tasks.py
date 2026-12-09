@@ -7,6 +7,7 @@ import tempfile
 from pathlib import Path
 
 import convert_case as cc
+import covered_faults
 import mine_breaks as mb
 import replay_suite as rs
 
@@ -63,6 +64,9 @@ def pack(case, out):
         if future['name'] in spec.get('caught_by_suite', ()):
             future['caught_by_suite'] = True
             future['suite_catches'] = spec.get('suite_catches', {}).get(future['name'], [])
+            if 'benchmark_scope' in spec:
+                future['benchmark_scope'] = spec['benchmark_scope']
+            future['fault_bank'] = covered_faults.manifest(case / 'B', future['files'])
     excluded = cc.REVIEW_FILES if spec.get('cut_pr') else ()
     futures += [dict(name=name, reproduces=None, files=overlay(case / 'B', case / name, exclude=excluded)) for name in spec['harmless']]
     prompt = PROMPT.format(package=spec['package'])

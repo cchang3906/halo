@@ -19,6 +19,16 @@ from halo.environments.rollout_config import RolloutConfig
 from halo.environments.tools.definitions import NativeTool, NativeToolRegistry
 
 
+def test_eval_preflight_checks_the_loaded_request_path(monkeypatch, tmp_path):
+    evaluation.require_checkout_runner()
+    monkeypatch.setattr(evaluation.eval_runner, "tools_for_turn", lambda env, messages, tools: tools)
+    with pytest.raises(SystemExit, match="turn 30"):
+        evaluation.require_checkout_runner()
+    monkeypatch.setattr(evaluation.eval_runner, "__file__", str(tmp_path / "eval_runner.py"))
+    with pytest.raises(SystemExit, match="submission checkout first"):
+        evaluation.score(["--model", "fixture", "--seed", "1", "--dataset", str(tmp_path / "absent.jsonl")])
+
+
 def cohort(kinds):
     rows = [{"id": str(n), "prompt": str(n), "answer": "[]"} for n in range(len(kinds))]
     labels = {
@@ -296,7 +306,7 @@ def test_score_command_verifies_roster_pins_recipe_and_emits_one_aggregate(tmp_p
     monkeypatch.setattr(evaluation, "score_sessions", score_fixture)
     assert (
         evaluation.score(
-            ["--dataset", str(dataset), "--tasks-root", str(tmp_path), "--model", "fixture", "--seed", "3"]
+            ["--dataset", str(dataset), "--tasks-root", str(tmp_path), "--receipts-dir", str(tmp_path / "private"), "--model", "fixture", "--seed", "3"]
         )
         == int(not timeout)
     )
@@ -377,3 +387,58 @@ def test_modal_stages_working_checkout_and_only_selected_packets(tmp_path, monke
         "/root/trial/input/tasks/private-one.tgz",
         "/root/trial/input/controls/private-one.json",
     }
+
+
+async def test_judges_score_closed_edit_after_session_deadline(monkeypatch):
+    rows, labels = cohort(["needs_test", "covered"])
+    async def episode(env, prompt, context, client, **kwargs):
+        return SimpleNamespace(episode_invalid=False, info={"tests": {"test_it.py": "example"},
+                               "grade": {"verdict": "no catch", "network_trace_missing": False}})
+    def judge(env, key, futures, tests, grade, deadline):
+        assert key == "1" and tests == {"test_it.py": "example"}
+        assert deadline == evaluation.session_deadline.get()
+        return dict(grade, verdict="catch", covered_edit={"status": "incremental catch"},
+                    clean_caught={"benchmark": True})
+    monkeypatch.setattr(evaluation, "run_episode", episode)
+    monkeypatch.setattr(evaluation, "check_closed", judge)
+    scores = await evaluation.score_sessions(rows, labels, 0, None, None, None)
+    assert scores["covered"]["credited_prs"] == 1 and scores["macro_success"] == 0.5
+
+
+def test_grade_input_survives_timeout_without_task_answer(tmp_path):
+    from ci_maintainer import environment
+    path = tmp_path / "private" / "closed.json"
+    with pytest.raises(TimeoutError), environment.preserve_grading_input(path):
+        snapshot = environment._grading_checkpoint.get()
+        snapshot(id="case", messages=[{"role":"assistant", "content":"done"}])
+        snapshot(tests={"test_a.py": "def test_it(): pass"})
+        raise TimeoutError
+    result = json.loads(path.read_bytes())
+    assert result["messages"][0]["content"] == "done" and result["tests"] and "answer" not in result
+    assert (path.stat().st_mode & 0o077) == 0
+
+
+async def test_collector_preserves_closing_transcript_if_grader_times_out(tmp_path, monkeypatch):
+    import gzip
+    from ci_maintainer import environment
+    from ci_maintainer.collection import runner
+
+    monkeypatch.setattr(runner.protocol, "OUTPUT", tmp_path)
+    monkeypatch.setattr(runner, "bind_episode_effort", lambda *args, **kwargs: None)
+    async def timeout(*args, **kwargs):
+        trajectory = SimpleNamespace(info={environment.CONTEXT_KEY: {"id": "p"}},
+                                     messages=[SimpleNamespace(to_dict=lambda **kw: {"role":"assistant","content":"done"})])
+        environment.checkpoint_messages(trajectory)
+        environment._grading_checkpoint.get()(tests={"test_a.py": "pass"})
+        raise TimeoutError
+    monkeypatch.setattr(runner, "play_episode", timeout)
+    plan = dict(commit="pin", runner_kind="hf-job", collector_sha256="sha", check="C", sweep={"stage":"sft"})
+    item = dict(id="p", session_id="s", seed=1, kind="covered", archive_sha256="packet")
+    rollout = SimpleNamespace(max_tokens=8192, max_thinking_tokens=None, max_episode_tokens=None,
+                              max_answer_tokens=None, episode_timeout=30)
+    await runner.trial_episode(plan, item, {"answer":"[]", "prompt":"Review"}, "arm", rollout, None,
+                               None, [], tmp_path, None, None, [])
+    with gzip.open(tmp_path / "arm/s.json.gz") as stream:
+        saved = json.load(stream)
+    assert not saved["scored"] and saved["error_type"] == "TimeoutError"
+    assert saved["messages"][-1]["content"] == "done" and saved["info"]["tests"] == {"test_a.py":"pass"}

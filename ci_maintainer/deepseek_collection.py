@@ -277,9 +277,7 @@ def migrated_trial_session(entry, root, rows, trial):
     key = entry["id"]
     from ci_maintainer.choice_report import paid
     legacy = key in trial and not entry.get("admission_commit") and entry["seed"] == trial[key]["seed"]
-    if not legacy and (choice_kind(entry["kind"]) != "covered"
-                       or entry["grade"]["verdict"] != "covered"
-                       or paid("covered", entry["grade"])):
+    if not legacy and (choice_kind(entry["kind"]) != "covered" or entry["grade"]["verdict"] != "covered"):
         return entry
     from ci_maintainer.choice_split import CHOICE_KINDS
     from ci_maintainer.sft_rows import rescore_transcript_grade, settle_covered_review
@@ -296,7 +294,7 @@ def migrated_trial_session(entry, root, rows, trial):
     else:
         grade = settle_covered_review(entry["grade"].copy(), entry["messages"], futures)
     kind = choice_kind(entry["kind"])
-    if paid(kind, entry["grade"]) and not paid(kind, grade):
+    if kind != "covered" and paid(kind, entry["grade"]) and not paid(kind, grade):
         grade = entry["grade"]
     credits = {name: paid(name, grade) for name in CHOICE_KINDS}
     own_kind_credit = credits[kind]

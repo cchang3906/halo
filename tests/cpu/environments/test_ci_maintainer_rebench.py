@@ -471,8 +471,11 @@ def test_validate_runs_real_grader_without_exporting_pr_tests(tmp_path, history,
     task, = packer.pack(out, packed)
     future, = json.loads(task["answer"])
     assert bool(future.get("caught_by_suite")) == covered
+    assert ("fault_bank" in future) == covered
     if covered:
         assert future["suite_catches"] == ["tests.test_visible::test_visible"]
+        assert future["fault_bank"] == packer.covered_faults.manifest(out / "B", future["files"])
+    assert "fault_bank" not in task["prompt"] and "fault_bank" not in (packed / "tasks" / case["id"] / "task.json").read_text()
     assert "covered" not in task["prompt"].lower() and "test_visible" not in task["prompt"]
     (packed / "tasks.jsonl").write_text(json.dumps(task) + "\n", encoding="utf-8")
     python = packed / "tasks" / case["id"] / "env/bin/python"

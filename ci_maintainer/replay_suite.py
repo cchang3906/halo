@@ -54,6 +54,8 @@ class PytestRun(NamedTuple):
     quiet_cd: bool = False
     continue_on_cd_failure: bool = False
     git_root: bool = False
+    show_directory: bool = False
+    keyword: str = ""
 
     def shell(self):
         display = shlex.join(self.display) if self.display else 'cat'
@@ -61,11 +63,12 @@ class PytestRun(NamedTuple):
         target = '"$(git rev-parse --show-toplevel 2>/dev/null || echo .)"' if self.git_root else shlex.quote(self.directory)
         redirect = ' 2>/dev/null' if self.quiet_cd else ''
         on_error = 'cd_failed=1' if self.continue_on_cd_failure else 'exit 1'
+        show_directory = 'printf "%s\\n" "$here"; ' if self.show_directory else ''
         return (
             'root=$(pwd -P); cd_failed=0; '
             f'cd -- {target}{redirect} || {on_error}; here=$(pwd -P) || exit 1; '
             'case "$here/" in "$root/"*) ;; *) echo "Error: pytest directory is outside the task checkout" >&2; exit 1;; esac; '
-            f'env {shlex.join(self.argv)} >"$TMPDIR/pytest-output" 2>&1; status=$?; '
+            f'{show_directory}env {shlex.join(self.argv)} >"$TMPDIR/pytest-output" 2>&1; status=$?; '
             f'{display} "$TMPDIR/pytest-output"; {summary}'
             'if [ "$cd_failed" = 1 ]; then printf "\\n[pytest cd stayed at root]\\n"; fi; '
             'printf "\\n[pytest exit=%s root=%s cwd=%s]\\n" "$status" "$root" "${here#"$root"}"; exit "$status"'
@@ -86,6 +89,8 @@ def pytest_command(command):
     if not re.fullmatch(r'[\w./ -]+', directory) or '..' in PurePosixPath(directory).parts:
         return None
     command = command[cd.end():] if cd else command
+    pwd = re.match(r'pwd\s*(&&|;)\s*', command)
+    command = command[pwd.end():] if pwd else command
     pipe = re.search(r'\s*\|\s*(tail|head)\s+(-\d+|-n\s+\d+)\s*$', command)
     display = [pipe[1], *pipe[2].split()] if pipe else []
     command = (command[:pipe.start()] if pipe else command).rstrip().removesuffix('2>&1').rstrip()
@@ -97,12 +102,15 @@ def pytest_command(command):
         return None
     argv = args.copy()
     targets = []
-    selected = False
+    selected = marker = False
+    keyword = ''
     while args and (re.fullmatch(r'DJANGO_SETTINGS_MODULE=[\w.]+', args[0]) or
                     (re.fullmatch(r'PYTHONPATH=[\w./:]+', args[0]) and
                      all(p and not p.startswith('/') and '..' not in PurePosixPath(p).parts
                          for p in args[0][11:].split(':')))):
         args.pop(0)
+    if len(args) >= 3 and args[0] == 'timeout' and re.fullmatch(r'[1-9]\d*s?', args[1]):
+        args = args[2:]
     if args[:3] in (['python', '-m', 'pytest'], ['python3', '-m', 'pytest']):
         args = args[2:]
     if not args or args.pop(0) != 'pytest':
@@ -113,13 +121,18 @@ def pytest_command(command):
             continue
         if arg in ('-k', '-m') and args and re.fullmatch(r'[\w .()-]+', args[0]):
             selected = True
-            args.pop(0)
+            expression = args.pop(0)
+            if arg == '-k':
+                keyword = expression
+            else:
+                marker = True
             continue
         if (arg.startswith(('/', '-')) or '..' in PurePosixPath(arg).parts
                 or not re.fullmatch(r'[\w./:\[\],-]+', arg)):
             return None
         targets.append(arg)
-    return PytestRun(directory, argv, display, targets, selected, bool(cd and cd[2]), bool(cd and cd[3] == ';'), git_root)
+    return PytestRun(directory, argv, display, targets, selected, bool(cd and cd[2]),
+                     bool(cd and cd[3] == ';'), git_root, bool(pwd), '' if marker else keyword)
 
 
 def plain_pytest(command):
