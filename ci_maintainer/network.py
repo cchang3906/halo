@@ -15,6 +15,7 @@ ISOLATED_ENV = {
     "UV_OFFLINE": "1",
     "GIT_ALLOW_PROTOCOL": "file",
     "HF_HUB_OFFLINE": "1",
+    "AWS_EC2_METADATA_DISABLED": "true",
 }
 OFFLINE_ENV = {
     **ISOLATED_ENV,

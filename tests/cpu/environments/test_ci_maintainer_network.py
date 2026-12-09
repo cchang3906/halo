@@ -56,7 +56,7 @@ with socket.create_connection({endpoint.getsockname()!r}, timeout=2) as client:
     client.sendall(b"child")
 keys = (
     "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "NO_PROXY", "no_proxy",
-    "PIP_NO_INDEX", "UV_OFFLINE", "GIT_ALLOW_PROTOCOL", "HF_HUB_OFFLINE",
+    "PIP_NO_INDEX", "UV_OFFLINE", "GIT_ALLOW_PROTOCOL", "HF_HUB_OFFLINE", "AWS_EC2_METADATA_DISABLED",
 )
 print(json.dumps([os.environ[name] for name in keys]))
 """,
@@ -71,6 +71,7 @@ print(json.dumps([os.environ[name] for name in keys]))
                 "1",
                 "file",
                 "1",
+                "true",
             ]
             assert monitored._network_grade(session, {}) == {"network_use": [], "network_trace_missing": False}
         with endpoint.accept()[0] as received:

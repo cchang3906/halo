@@ -50,6 +50,7 @@ import socket
 def test_network():
     assert not any(key.lower() in ('http_proxy', 'https_proxy', 'all_proxy') for key in os.environ)
     assert os.environ['HF_HUB_OFFLINE'] == '1'
+    assert os.environ['AWS_EC2_METADATA_DISABLED'] == 'true'
     assert [name for _, name in socket.if_nameindex()] == ['lo']
     for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
         with socket.socket(type=kind) as outside:
