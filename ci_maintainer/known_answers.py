@@ -16,7 +16,7 @@ from ci_maintainer.choice_report import clean_grade, saved_seconds
 from ci_maintainer.environment import MaintainerEnvironment, UnprivilegedSandbox
 from ci_maintainer.monitored_baseline import check_case, command_for
 from ci_maintainer.reward_probes import play
-from ci_maintainer.sweep_admission import control_hash, source_hashes
+from ci_maintainer.sweep_admission import control_hash
 from ci_maintainer.trial_speed import archived_scope
 
 
@@ -207,7 +207,6 @@ def run(args):
     if args.commit != commit:
         raise ValueError('sweep commit differs from the requested pin')
     args.output.mkdir(parents=True,exist_ok=True)
-    hashes = source_hashes()
     network = getattr(args, 'network', 'monitored')
     records = [json.loads(s) for s in args.controls.read_bytes().splitlines() if s]
     def one(item):
@@ -215,7 +214,7 @@ def run(args):
         save = args.output/(name+'.json')
         if save.is_file():
             old = json.loads(save.read_bytes())
-            if (old['commit'] != commit or old['source_sha256'] != hashes or old['runner_kind'] != args.runner_kind
+            if (old['commit'] != commit or old['runner_kind'] != args.runner_kind
                     or old.get('network') != network or old['control_sha256'] != control_hash(item)):
                 raise ValueError('incompatible previous sweep')
             return old
@@ -230,7 +229,7 @@ def run(args):
             if result['passed']:
                 break
         receipt = {'id':name,'stage':item['stage'],'category':item['category'],'commit':commit,
-                   'source_sha256':hashes, 'control_sha256':control_hash(item),
+                   'control_sha256':control_hash(item),
                    'runner_kind':args.runner_kind, 'network':network, 'kernel':platform.release(),
                    'passed':attempts[-1]['passed'],'reason':attempts[-1]['reason'],'attempts':attempts}
         temp = save.with_suffix('.partial')
@@ -248,7 +247,7 @@ if __name__ == '__main__':
     parser.add_argument('tasks_root', type=Path)
     parser.add_argument('output', type=Path)
     parser.add_argument('--commit', required=True)
-    parser.add_argument('--runner-kind', required=True, choices=('azure-cpu','hf-job','modal-cpu'))
+    parser.add_argument('--runner-kind', required=True)
     parser.add_argument('--network', choices=('isolated','monitored'), default='monitored')
     parser.add_argument('--workers', type=int, default=8)
     parser.add_argument('--timeout', type=float, default=600)

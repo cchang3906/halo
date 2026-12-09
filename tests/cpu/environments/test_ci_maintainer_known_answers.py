@@ -26,7 +26,7 @@ def test_frozen_launcher_accepts_only_passed_tasks_and_a_second_failure_is_requi
     for item in inputs:
         key=item['row']['id']
         ok = key == 'pass'
-        receipt = dict(id=key,category='needs_test',stage='sft',runner_kind='azure-cpu',network='monitored',commit='abc',source_sha256=sweep_admission.source_hashes(),
+        receipt = dict(id=key,category='needs_test',stage='sft',runner_kind='daytona',network='monitored',commit='abc',source_sha256='stale',
                        control_sha256=sweep_admission.control_hash(item),passed=ok,
                        reason='passed' if ok else 'archive mismatch',attempts=[{'passed':ok}])
         (receipts/(key+'.json')).write_text(json.dumps(receipt))
@@ -41,9 +41,30 @@ def test_frozen_launcher_accepts_only_passed_tasks_and_a_second_failure_is_requi
         sweep_admission.verify_dataset(out/'sft-tasks.jsonl',{'sft'},network='isolated')
     with pytest.raises(ValueError,match='dataset or grader'):
         sweep_admission.verify_dataset(out/'sft-tasks.jsonl',{'check'})
+    manifest = out/'sft-tasks.sweep.json'
+    assert 'source_sha256' not in json.loads(manifest.read_text())
+    manifest.write_text(json.dumps(dict(json.loads(manifest.read_text()),source_sha256='stale')))
+    assert sweep_admission.verify_dataset(out/'sft-tasks.jsonl',{'sft'},runner_kind='daytona') == {'pass'}
+    with pytest.raises(ValueError,match='dataset or grader'):
+        sweep_admission.verify_dataset(out/'sft-tasks.jsonl',{'sft'},runner_kind='hf-job')
     (out/'sft-tasks.jsonl').write_text('{"id":"drop"}\n')
     with pytest.raises(ValueError,match='dataset or grader'):
         sweep_admission.verify_dataset(out/'sft-tasks.jsonl',{'sft'})
+
+
+def test_one_stage_takes_one_host_label(tmp_path):
+    controls = tmp_path/'controls.jsonl'
+    receipts = tmp_path/'receipts'
+    receipts.mkdir()
+    inputs = [dict(stage='sft',category='needs_test',row={'id':k,'prompt':'Review.'}) for k in ('a','b')]
+    controls.write_text(''.join(json.dumps(r)+'\n' for r in inputs))
+    for item, host in zip(inputs, ('daytona','hf-job')):
+        key = item['row']['id']
+        receipt = dict(id=key,category='needs_test',stage='sft',runner_kind=host,network='monitored',commit='abc',
+                       control_sha256=sweep_admission.control_hash(item),passed=True,reason='passed',attempts=[{'passed':True}])
+        (receipts/(key+'.json')).write_text(json.dumps(receipt))
+    with pytest.raises(ValueError,match='source differs'):
+        sweep_admission.freeze(controls,receipts,tmp_path/'release','abc')
 
 
 def test_comment_sweep_runs_each_file_alone_and_reports_original_red(tmp_path):

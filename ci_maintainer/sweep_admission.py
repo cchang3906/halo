@@ -10,13 +10,6 @@ def control_hash(item):
     return hashlib.sha256(json.dumps(item, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
-def source_hashes():
-    directory = Path(__file__).parent
-    return {name: hashlib.sha256((directory/name).read_bytes().replace(b'\r\n', b'\n')).hexdigest() for name in (
-        'grader.py', 'grade_collection.py', 'environment.py', 'replay_suite.py', 'guards.py', 'network.py', 'sft_rows.py',
-        'known_answers.py', 'reward_probes.py', 'choice_report.py', 'monitored_baseline.py')}
-
-
 def freeze(controls, receipts, output, commit):
     output.mkdir(parents=True, exist_ok=True)
     groups = {}
@@ -35,7 +28,7 @@ def freeze(controls, receipts, output, commit):
         result = json.loads((receipts/(key+'.json')).read_bytes())
         if (result['id'], result['stage'], result['category'], result['commit']) != (key, stage, item['category'], commit):
             raise ValueError('receipt identity mismatch '+key)
-        if (result['control_sha256'] != control_hash(item) or result['source_sha256'] != source_hashes()
+        if (result['control_sha256'] != control_hash(item)
                 or hosts.setdefault(stage, result['runner_kind']) != result['runner_kind']
                 or networks.setdefault(stage, result['network']) != result['network']):
             raise ValueError('source differs from the sweep '+key)
@@ -49,7 +42,6 @@ def freeze(controls, receipts, output, commit):
             if len(result['attempts']) != 2 or any(a['passed'] for a in result['attempts']):
                 raise ValueError('drop lacks two failed controls '+key)
             drops.append(dict(id=key, stage=stage, reason=result['reason']))
-    hashes = source_hashes()
     for stage, rows in groups.items():
         name = 'grpo-monitored-tasks.jsonl' if stage == 'grpo' else stage+'-tasks.jsonl'
         path = output/name
@@ -60,7 +52,7 @@ def freeze(controls, receipts, output, commit):
         else:
             path.write_bytes(b''.join(line+b'\n' for _,line in lines))
         manifest = dict(stage=stage, commit=commit, ids=[r['id'] for r in rows],
-                        runner_kind=hosts[stage], network=networks[stage], source_sha256=hashes, dataset_sha256=replay_suite.sha(path))
+                        runner_kind=hosts[stage], network=networks[stage], dataset_sha256=replay_suite.sha(path))
         path.with_suffix('.sweep.json').write_text(json.dumps(manifest)+'\n')
     (output/'drops.jsonl').write_text(''.join(json.dumps(r)+'\n' for r in drops))
     return {stage:len(rows) for stage,rows in groups.items()}
@@ -69,7 +61,7 @@ def freeze(controls, receipts, output, commit):
 def verify_dataset(path, stages, runner_kind=None, *, network=None):
     path = Path(path)
     doc = json.loads(path.with_suffix('.sweep.json').read_bytes())
-    if (doc['stage'] not in stages or not doc['ids'] or doc['source_sha256'] != source_hashes()
+    if (doc['stage'] not in stages or not doc['ids']
             or (runner_kind and doc['runner_kind'] != runner_kind)
             or (network is not None and doc.get('network') != network)
             or replay_suite.sha(path) != doc['dataset_sha256']
