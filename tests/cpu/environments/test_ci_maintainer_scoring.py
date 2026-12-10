@@ -427,7 +427,7 @@ def test_passing_pytest_tmp_path_is_not_a_refused_source_write(scripted, tmp_pat
         cmd = {"name": "run_bash_command", "arguments": json.dumps({"command": "pytest test_inherited.py::test_existing -q"})}
         env.step(ids, [""], [{"tool_calls": [{"id": "1", "function": cmd}]}])
         traj = env.get_trajectories(ids)[0]
-        assert "1 passed" in traj.messages[-1].content
+        assert "1 passed" in next(m.content for m in traj.messages if m.role == "tool" and m.tool_call_id == "1")
         env.step(ids, ["Covered by test_existing."], [{}])
         assert not traj.info["grade"]["refused_outside_write"]
         assert traj.info["grade"]["verdict"] == "covered" and traj.total_reward == int(reviewed)

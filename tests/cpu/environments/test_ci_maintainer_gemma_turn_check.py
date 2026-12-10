@@ -4,7 +4,7 @@ import pytest
 
 from ci_maintainer.collection.protocol import GEMMA
 from ci_maintainer.gemma_turn_check import row_checker
-from ci_maintainer.turn_rows import turn_counter
+from ci_maintainer.turn_rows import session_turns, turn_counter
 
 
 def test_real_gemma_masks_only_last_turn():
@@ -29,3 +29,16 @@ def test_real_gemma_masks_only_last_turn():
         assert 0 < labels < tokens == row["tokens"]
         with pytest.raises(ValueError, match="length"):
             check(dict(row, tokens=tokens + 1))
+    history[1]["content"] = "I will read the coverage."
+    for thought in ("The case is covered.", None):
+        final = dict(role="assistant", content="test_a already checks this.")
+        if thought:
+            final["reasoning_content"] = thought
+        episode = dict(id='sample', seed=1, source='expert', tools=tools, messages=history+[final])
+        closing = list(session_turns(episode, measure))[-1]
+        assert closing['turn'] == len(episode['messages'])-1
+        msgs = closing['messages']
+        assert msgs[1]['content'] == history[1]['content'] and msgs[2]['tool_calls'] == history[1]['tool_calls']
+        tokens = closing['tokens']
+        assert tokens and check(dict(id="closing", reasoning_effort="low", messages=json.dumps(msgs),
+                                     tools=json.dumps(tools), tokens=tokens))[1] > 0

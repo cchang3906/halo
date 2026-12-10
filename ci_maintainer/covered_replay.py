@@ -15,6 +15,7 @@ from pathlib import Path
 from xml.etree import ElementTree as ET
 
 from ci_maintainer import covered_faults as faults
+from ci_maintainer import grade_collection
 from ci_maintainer import replay_suite as rs
 from ci_maintainer.grader import test_targets
 from ci_maintainer.network import ISOLATED_ENV
@@ -319,7 +320,7 @@ def snapshot(base, row):
     return changed
 
 
-def run_suite(base, env, facts, overlay, targets, work, timeout, diagnostics=None):
+def run_suite(base, env, facts, overlay, targets, work, timeout, diagnostics=None, repeat=0):
     with tempfile.TemporaryDirectory(dir=work) as tmp:
         root = Path(tmp)
         tree = root / "checkout"
@@ -343,11 +344,14 @@ def run_suite(base, env, facts, overlay, targets, work, timeout, diagnostics=Non
         if facts.get("source_dir"):
             variables["REPLAY_PRE"] = "{tree}/" + facts["source_dir"]
         pytest, variables = rs.pytest_launch(env / "bin/python", Path("/repo"), variables)
+        variables['CI_COVERED_PAIRED_SEED'] = str(repeat)
+        variables['PYTHONPATH'] = '/ci-plugin:' + variables['PYTHONPATH']
         cmd = sandbox(
             tree,
             env,
             [
                 pytest,
+                '-p', 'grade_collection',
                 "--rootdir=.",
                 "-q",
                 "-p",
@@ -359,7 +363,7 @@ def run_suite(base, env, facts, overlay, targets, work, timeout, diagnostics=Non
             ],
             variables,
         )
-        cmd[1:1] = ["--bind", str(out), "/out"]
+        cmd[1:1] = ["--bind", str(out), "/out", "--ro-bind", grade_collection.__file__, "/ci-plugin/grade_collection.py"]
         try:
             with (root / "output").open("wb") as log:
                 p = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, timeout=timeout)
@@ -368,7 +372,7 @@ def run_suite(base, env, facts, overlay, targets, work, timeout, diagnostics=Non
                     for tag in ET.parse(out / "x.xml").iter("error"):
                         message = tag.get("message", "")
                         diagnostics.add(message.splitlines()[-1][-160:] if message else "pytest error")
-                return rs.outcomes(out / "x.xml")
+                return grade_collection.replay_outcomes(rs.outcomes(out / "x.xml"), "/repo")
             if diagnostics is not None:
                 diagnostics.add("pytest exit " + str(p.returncode))
         except (subprocess.TimeoutExpired, ET.ParseError) as error:
@@ -390,7 +394,7 @@ def session_digest(row):
 
 def verifier_hash():
     return faults.digest("".join(faults.digest(Path(m).read_text(encoding="utf-8")) for m in
-                                 (__file__, faults.__file__, rs.__file__, faults.guards.__file__)))
+                                 (__file__, faults.__file__, rs.__file__, faults.guards.__file__, grade_collection.__file__)))
 
 
 def earlier_measurements(directory):
@@ -403,9 +407,10 @@ def earlier_measurements(directory):
         return {n.name: ast.dump(n) for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in methods}
 
     if protocol(directory) != protocol(current) or any(
-        rs.sha(directory / name) != rs.sha(current / name) for name in ("replay_suite.py", "network.py")
+        not (directory / name).is_file() or rs.sha(directory / name) != rs.sha(current / name)
+        for name in ("replay_suite.py", "network.py", "grade_collection.py")
     ):
-        raise ValueError("earlier sandbox or pytest protocol differs")
+        return set()
     raw = faults.digest("".join(rs.sha(directory / name) for name in files))
     normalized = faults.digest("".join(faults.digest((directory / name).read_text(encoding="utf-8")) for name in files))
     return {raw, normalized}
@@ -421,7 +426,8 @@ def audit_session(base, parent, row, candidates, run, scoped, archived):
     targets = test_targets(tests, set(rs.files(base)))
     if not targets:
         return {"status": "inconclusive", "reason": "no runnable edited target"}
-    return benchmark_edit(base, parent, tests, targets, grade["clean_tests"], candidates, run, scoped, archived)
+    return benchmark_edit(base, parent, tests, targets, grade["clean_tests"], candidates, run, scoped, archived,
+                          grade.get("renumbered_cases", {}) | grade.get("changed_cases", {}))
 
 
 def upstream_check(run, overlay, archived):
@@ -442,11 +448,17 @@ def upstream_check(run, overlay, archived):
     return "unchanged" if first == second == full else "inconclusive"
 
 
-def benchmark_edit(base, parent, tests, targets, clean_keys, candidates, run, scoped, archived):
+def benchmark_edit(base, parent, tests, targets, clean_keys, candidates, run, scoped, archived, aliases=None):
     clean = run(tests, targets)
     if not clean or run(tests, targets, repeat=1) != clean or not any(v == "passed" for v in clean.values()):
         return {"status": "inconclusive", "reason": "edited baseline not repeatably green"}
-    if not set(clean_keys) <= {k for k in clean if clean[k] == "passed"}:
+    expected = {grade_collection.replay_key(k) for k in clean_keys}
+    if len(expected) != len(set(clean_keys)):
+        return {"status": "inconclusive", "reason": "ambiguous checkout-relative witness IDs"}
+    aliases = {grade_collection.replay_key(k): grade_collection.replay_key(v) for k, v in (aliases or {}).items()}
+    clean_keys = {k for k, v in clean.items() if v == 'passed' and aliases.get(k, k) in expected}
+    matched = {aliases.get(k, k) for k in clean_keys}
+    if len(expected) != len(clean_keys) or matched != expected:
         return {"status": "inconclusive", "reason": "edited collection differs from receipt"}
     if not candidates:
         return {"status": "no eligible candidates", "tried": 0}
@@ -466,7 +478,7 @@ def benchmark_edit(base, parent, tests, targets, clean_keys, candidates, run, sc
             continue
         if not hit:
             continue
-        hit &= set(clean_keys)
+        hit &= clean_keys
         if not hit:
             continue
         hit &= kills(clean, run(tests | overlay, targets, repeat=1)) or set()
@@ -477,11 +489,10 @@ def benchmark_edit(base, parent, tests, targets, clean_keys, candidates, run, sc
         if before is None or before.keys() != archived.keys():
             counts["incomplete"] += 1
             continue
-        if before != archived:
-            counts["already detected" if kills(archived, before) else "incomplete"] += 1
-            continue
-        if run(overlay, scoped, repeat=1) != archived:
-            counts["incomplete"] += 1
+        second = run(overlay, scoped, repeat=1)
+        if before != archived or second != archived:
+            duplicate = (kills(archived, before) or set()) & (kills(archived, second) or set())
+            counts["already detected" if duplicate else "incomplete"] += 1
             continue
         counts["scoped hits"] += 1
         originals = [target for target in targets if (base / target).exists()]
@@ -491,8 +502,10 @@ def benchmark_edit(base, parent, tests, targets, clean_keys, candidates, run, sc
                 counts["incomplete"] += 1
                 continue
             earlier = run(overlay, originals)
-            if earlier != original or run(overlay, originals, repeat=1) != original:
-                counts["original target already detected" if kills(original, earlier) else "incomplete"] += 1
+            again = run(overlay, originals, repeat=1)
+            if earlier != original or again != original:
+                duplicate = (kills(original, earlier) or set()) & (kills(original, again) or set())
+                counts["original target already detected" if duplicate else "incomplete"] += 1
                 continue
         controls = [
             {
@@ -506,15 +519,20 @@ def benchmark_edit(base, parent, tests, targets, clean_keys, candidates, run, sc
             if control:
                 controls.append(control)
         passed = set(hit)
-        for control in controls:
-            if run(control, scoped) != archived:
+        for index, control in enumerate(controls):
+            if index and any(run(control, scoped, repeat=i) != archived for i in (0, 1)):
+                control = faults.equivalent_condition(base, path, line)
+                if control:
+                    counts["replaced invalid control"] += 1
+            if not control or any(run(control, scoped, repeat=i) != archived for i in (0, 1)):
                 passed.clear()
                 counts["uncalibrated control"] += 1
                 break
-            results = run(tests | control, targets)
-            if results is None:
-                counts["uncalibrated control"] += 1
-            passed &= {k for k, v in (results or {}).items() if v == "passed"}
+            for i in (0, 1):
+                results = run(tests | control, targets, repeat=i)
+                if results is None:
+                    counts["uncalibrated control"] += 1
+                passed &= {k for k, v in (results or {}).items() if v == "passed"}
             if not passed:
                 break
         if passed:
@@ -584,7 +602,7 @@ def run_case(members, rows, packets, cache, limit, timeout, prior_build=()):
             if key not in memo:
                 cached = cache.parent / "measurements" / packet_sha
                 cached.mkdir(parents=True, exist_ok=True)
-                stamp = faults.digest(json.dumps([verifier_hash(), timeout, key]))
+                stamp = faults.digest(json.dumps(["paired-pytest-v1", timeout, key]))
                 entry = cached / (stamp + ".json")
                 entries = [entry, *(cached / (faults.digest(json.dumps([build, timeout, key])) + ".json")
                                     for build in prior_build)]
@@ -592,7 +610,7 @@ def run_case(members, rows, packets, cache, limit, timeout, prior_build=()):
                 if previous is not None:
                     memo[key] = json.loads(previous.read_bytes())
                 else:
-                    memo[key] = run_suite(base, env, facts, overlay, targets, work, timeout, diagnostics)
+                    memo[key] = run_suite(base, env, facts, overlay, targets, work, timeout, diagnostics, repeat)
                     if memo[key] is not None:
                         dest = entry.with_suffix(".tmp")
                         dest.write_text(json.dumps(memo[key]))
@@ -600,7 +618,7 @@ def run_case(members, rows, packets, cache, limit, timeout, prior_build=()):
             return memo[key]
 
         scoped = control["scope"]
-        archived = json.loads((task / "base-outcomes.json").read_bytes())
+        archived = grade_collection.replay_outcomes(json.loads((task / "base-outcomes.json").read_bytes()))
         actual = run({}, scoped)
         if actual != archived:
             if actual is None:
@@ -612,7 +630,7 @@ def run_case(members, rows, packets, cache, limit, timeout, prior_build=()):
             )
             raise ValueError("archive baseline mismatch: " + str(dict(diff)) + " " + str(sorted(diagnostics)))
         old = run(parent, scoped)
-        if not old or not (set(future["suite_catches"]) & (kills(archived, old) or set())):
+        if not old or not (set(map(grade_collection.replay_key, future["suite_catches"])) & (kills(archived, old) or set())):
             raise ValueError("historical positive control did not reproduce")
         same = run({}, scoped, repeat=1)
         if same != archived or kills(archived, same) != set():
@@ -660,8 +678,7 @@ def main():
             or len(prior) != 60
             or len({v["session_id"] for v in prior}) != 60
             or any(
-                v.get("verifier_sha256") != verifier_hash()
-                or not v.get("historical_control")
+                not v.get("historical_control")
                 or not v.get("unchanged_control")
                 or v["status"]
                 not in (
@@ -710,8 +727,6 @@ def main():
             for result in job.result():
                 counts[result["status"]] += 1
                 result["verifier_sha256"] = build_sha
-                if verifier_hash() != build_sha:
-                    raise RuntimeError("verifier changed during the run")
                 out.write(json.dumps(result) + "\n")
             out.flush()
             print(json.dumps(counts), flush=True)

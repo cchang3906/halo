@@ -60,12 +60,12 @@ def test_refused_edit_is_history_for_the_next_target():
 def test_capped_or_unrenderable_turn_is_never_a_training_target():
     from ci_maintainer.turn_rows import session_turns
     session = sample(1)
-    for extra, measured in [({'truncated':True},12), ({'thinking_cap':32,'reasoning_tokens':32},12), ({},32769), ({},None)]:
+    for extra, measured in [({'truncated':True},12), ({'finish_reason':'length'},12), ({},32769), ({},None)]:
         session['messages'][-1] = dict(role='assistant',content='Done',reasoning_content='Reviewed.',**extra)
         assert not list(session_turns(session, lambda messages, tools: measured))
 
 
-def test_turn_after_tool_reply_may_have_no_thought_but_previous_text_and_call_excludes_it():
+def test_closing_turn_after_mixed_text_and_call_is_kept():
     from ci_maintainer.turn_rows import session_turns
     s = sample(1)
     call = dict(id='read',type='function',function=dict(name='read_file',arguments='{"path":"test_a.py"}'))
@@ -74,7 +74,7 @@ def test_turn_after_tool_reply_may_have_no_thought_but_previous_text_and_call_ex
     s['messages'][1:] = [request,response,dict(role='assistant',content='The test covers that input.')]
     assert [r['turn'] for r in session_turns(s, lambda m,t: 22)] == [1,3]
     request['content'] = 'I will read the file.'
-    assert [r['turn'] for r in session_turns(s, lambda m,t: 22)] == [1]
+    assert [r['turn'] for r in session_turns(s, lambda m,t: 22)] == [1,3]
 
 
 def test_missing_network_evidence_cannot_select_a_session():
@@ -245,3 +245,15 @@ def test_speedup_only_is_reported_but_is_not_eligible_for_catch_training():
     s = sample(1, 'speed')
     s['grade'].update(verdict='no catch', main=0, clean_caught={'P': False})
     assert turn_rows.select_sessions([s], {'p': 'speed'}) == []
+
+
+def test_long_closing_keeps_request_and_recent_complete_exchange():
+    s = sample(1)
+    s['messages'][-1].update(reasoning_tokens=4500, thinking_cap=4500)
+    for key in ('latest', 'oldest'):
+        call = dict(id=key, function=dict(name='read_file', arguments='{"path":"a.py"}'))
+        s['messages'][1:1] = [dict(role='assistant', tool_calls=[call]), dict(role='tool', tool_call_id=key, content=key)]
+    rows = list(turn_rows.session_turns(s, lambda ms, tools: 33000 if len(ms) > 4 else 1000))
+    closing = rows[-1]['messages']
+    assert [m['role'] for m in closing] == ['user', 'assistant', 'tool', 'assistant']
+    assert closing[2]['tool_call_id'] == 'latest' and closing[-1]['content'] == s['messages'][-1]['content']

@@ -208,6 +208,25 @@ def private_imports(tests, base=None):
     return names
 
 
+def equivalent_condition(base, path, line):
+    source = (base / path).read_text(encoding="utf-8")
+    nodes = [n for n in ast.walk(ast.parse(source)) if isinstance(n, (ast.IfExp, ast.If))
+             and n.test.lineno <= line <= n.test.end_lineno]
+    if not nodes:
+        return {}
+    node = nodes[0]
+    if isinstance(node, ast.IfExp):
+        replacement = ast.IfExp(ast.UnaryOp(ast.Not(), node.test), node.orelse, node.body)
+    else:
+        node = node.test
+        replacement = ast.UnaryOp(ast.Not(), ast.UnaryOp(ast.Not(), node))
+    raw = source.encode()
+    starts = [0, *itertools.accumulate(map(len, raw.splitlines(keepends=True)))]
+    start = starts[node.lineno - 1] + node.col_offset
+    end = starts[node.end_lineno - 1] + node.end_col_offset
+    return {path: (raw[:start] + ('(' + ast.unparse(replacement) + ')').encode() + raw[end:]).decode()}
+
+
 def rename_control(base, name):
     changed = {}
     definitions = 0

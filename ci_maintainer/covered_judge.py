@@ -7,11 +7,12 @@ import time
 from pathlib import Path
 
 if __package__:
-    from . import covered_faults, covered_replay, replay_suite
+    from . import covered_faults, covered_replay, grade_collection, replay_suite
     from .choice_report import clean_grade
     from .grader import test_targets
     from .trial_speed import archived_scope
 else:
+    import grade_collection
     import replay_suite
 
 
@@ -38,7 +39,8 @@ def check_closed(env, task_id, futures, tests, grade, deadline):
         return grade
     task = Path(env._folder(task_id))
     base = task / "B"
-    reference = json.loads((task / "base-outcomes.json").read_bytes())
+    archive = json.loads((task / "base-outcomes.json").read_bytes())
+    reference = grade_collection.replay_outcomes(archive)
     if not tests or set(tests) != set(grade.get("tests", ())):
         return grade_receipt(grade, {"status": "inconclusive", "reason": "missing final test snapshot"})
     targets = test_targets(tests, set(replay_suite.files(base)))
@@ -59,7 +61,7 @@ def check_closed(env, task_id, futures, tests, grade, deadline):
         try:
             scope = future.get("benchmark_scope")
             if scope is None:
-                scope = archived_scope(base, reference)
+                scope = archived_scope(base, archive)
         except ValueError as exc:
             receipts.append({"status": "inconclusive", "reason": str(exc)})
             continue
@@ -75,7 +77,7 @@ def check_closed(env, task_id, futures, tests, grade, deadline):
             timeout = min(120, env.run_timeout, remaining - 1)
             session = env.sandbox.open_session()
             try:
-                spec = dict(task=str(task), paths=paths, overlay=overlay, timeout=timeout, only=only)
+                spec = dict(task=str(task), paths=paths, overlay=overlay, timeout=timeout, only=only, seed=repeat)
                 got = session.run(worker, stdin=json.dumps(spec), language="python", files=helpers,
                                   timeout=min(timeout + 30, remaining))
                 trace = env._network_grade(session, {})
@@ -93,11 +95,12 @@ def check_closed(env, task_id, futures, tests, grade, deadline):
         try:
             if run({}, scope) != reference or run({}, scope, repeat=1) != reference:
                 result = {"status": "inconclusive", "reason": "archived baseline differs"}
-            elif not set(future["suite_catches"]).intersection(covered_replay.kills(reference, run(parent, scope)) or ()):
+            elif not set(map(grade_collection.replay_key, future["suite_catches"])).intersection(covered_replay.kills(reference, run(parent, scope)) or ()):
                 result = {"status": "inconclusive", "reason": "historical control did not reproduce"}
             else:
                 result = covered_replay.benchmark_edit(base, parent, tests, targets, grade["clean_tests"],
-                                                       candidates, run, scope, reference)
+                                                       candidates, run, scope, reference,
+                                                       grade.get("renumbered_cases", {}) | grade.get("changed_cases", {}))
         except MonitorFailure as exc:
             return {**grade, **exc.args[0], "covered_edit": {"status": "inconclusive", "reason": "network guard"}}
         except TimeoutError:
@@ -133,10 +136,11 @@ def run_checkout(spec):
         env["REPLAY_PRE"] = "{tree}/" + facts["source_dir"]
     pytest, env = replay_suite.pytest_launch(task / "env/bin/python", tree, env)
     cmd = [str(pytest), "--rootdir=.", "-q", "-p", "no:cacheprovider", "--continue-on-collection-errors", "--maxfail=0"]
+    env["PYTHONPATH"] = str(Path.cwd()) + os.pathsep + env["PYTHONPATH"]
+    env["CI_COVERED_PAIRED_SEED"] = str(spec["seed"])
+    cmd.extend(["-p", "grade_collection"])
     if spec["only"]:
-        env["PYTHONPATH"] = str(Path.cwd()) + os.pathsep + env["PYTHONPATH"]
         env["CI_GRADE_ARCHIVED_SCOPE"] = str(task / "base-outcomes.json")
-        cmd.extend(["-p", "grade_collection"])
     xml = Path.cwd() / "out.xml"
     try:
         proc = subprocess.run([*cmd, *spec["paths"], f"--junitxml={xml}"], env=env, cwd=tree,
@@ -144,7 +148,7 @@ def run_checkout(spec):
     except subprocess.TimeoutExpired:
         return
     if proc.returncode in (0, 1) and xml.is_file():
-        Path("result.json").write_text(json.dumps(replay_suite.outcomes(xml)), encoding="utf-8")
+        Path("result.json").write_text(json.dumps(grade_collection.replay_outcomes(replay_suite.outcomes(xml), tree)), encoding="utf-8")
 
 
 if __name__ == "__main__":

@@ -155,8 +155,11 @@ async def score_sessions(dataset, labels, seed, env, rollout, client):
                     postgrade = True
                     deadline = time.monotonic() + SESSION_SECONDS
                     session_deadline.set(deadline)
+                    started = time.monotonic()
                     grade = await asyncio.to_thread(check_closed, env, key, json.loads(row[ANSWER_KEY]),
                                                     trajectory.info.get("tests"), grade, deadline)
+                    if "covered_edit" in grade:
+                        grade["covered_edit"]["seconds"] = round(time.monotonic() - started, 3)
                     if path is not None and "covered_edit" in grade:
                         path.with_suffix(".grade.json").write_text(json.dumps(grade), encoding="utf-8")
                     if grade.get("network_trace_missing") and not grade.get("network_use"):
@@ -183,7 +186,7 @@ async def score_sessions(dataset, labels, seed, env, rollout, client):
     for key, grade, _ in results:
         if grade and "covered_edit" in grade:
             receipt = grade["covered_edit"]
-            scores["per_pr"][key]["covered_edit"] = {k: receipt[k] for k in ("status", "scope", "reason") if k in receipt}
+            scores["per_pr"][key]["covered_edit"] = {k: receipt[k] for k in ("status", "scope", "reason", "seconds") if k in receipt}
     return scores
 
 

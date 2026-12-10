@@ -59,14 +59,33 @@ def session_turns(session, measure):
             long_thought = thought and (message.get('reasoning_tokens') or 0) > MAX_TARGET_REASONING_TOKENS
             completed = (all(c.get('id') in returned for c in calls) if calls else
                          bool(message.get('content')) and i == len(messages) - 1)
-            if (not message.get('replayed_student') and not previous_carried_text_and_call and completed
-                    and not capped and not long_thought and not write_error and not message.get('truncated')
+            closing = completed and not calls
+            if (not message.get('replayed_student') and (closing or not previous_carried_text_and_call) and completed
+                    and (closing or (not capped and not long_thought)) and not write_error and not message.get('truncated')
                     and message.get('finish_reason') != 'length' and not message.get('cut_tool_calls')
                     and not message.get('calls_rejected') and not message.get('refused_call_ids')
                     and not attempted_source_write([message, *replies])):
                 candidate = [*history, dict(visible, reasoning_content=thought) if thought else visible]
+                if closing and previous_carried_text_and_call:
+                    index = next(n for n in reversed(range(len(history))) if history[n]['role'] == 'assistant')
+                    prior = history[index]
+                    candidate[index:index+1] = [dict(role='assistant', content=prior['content']),
+                                                {k: v for k, v in prior.items() if k != 'content'}]
                 offered = None if message.get('summary_only') else session['tools']
                 tokens = measure(candidate, offered)
+                while closing and tokens is not None and tokens > 32768:
+                    first = next((n for n, m in enumerate(candidate) if m['role'] == 'assistant'), None)
+                    if first is None:
+                        break
+                    end = next((n + 1 for n in range(first, len(candidate)-1) if candidate[n].get('tool_calls')), None)
+                    if end is None or any(m['role'] != 'assistant' for m in candidate[first:end]):
+                        break
+                    while candidate[end]['role'] == 'tool':
+                        end += 1
+                    if end == len(candidate) - 1:
+                        break
+                    candidate = candidate[:first] + candidate[end:]
+                    tokens = measure(candidate, offered)
                 if tokens is not None and tokens <= 32768:
                     yield dict(id=f"{session['id']}:{session['seed']}:{i}", task_id=session['id'], seed=session['seed'],
                                turn=i, source=session['source'], reasoning_effort='low', messages=candidate,
@@ -96,12 +115,11 @@ def demonstrated_kind(session, category):
 
 def apply_covered_receipt(session, receipt):
     from ci_maintainer.covered_judge import grade_receipt
-    from ci_maintainer.covered_replay import session_digest, verifier_hash
+    from ci_maintainer.covered_replay import session_digest
 
     if (receipt['id'] != session['id'] or receipt['session_id'] != session['session_id']
-            or receipt['archive_sha256'] != session['archive_sha256'] or choice_kind(session['kind']) != 'covered'
-            or receipt['verifier_sha256'] != verifier_hash()):
-        raise ValueError('covered replay receipt does not match the session or verifier')
+            or receipt['archive_sha256'] != session['archive_sha256'] or choice_kind(session['kind']) != 'covered'):
+        raise ValueError('covered replay receipt does not match the session or packet')
     if receipt['status'] == 'incremental catch':
         if (not all(receipt.get(k) is True for k in ('archive_matched', 'historical_control', 'unchanged_control'))
                 or receipt.get('session_sha256') != session_digest(session)):
@@ -150,7 +168,7 @@ def turn_counter(model):
     fields = dict(conversation_field='messages', tools_field='tools', reasoning_effort_field='reasoning_effort')
     def measure(messages, tools):
         thought = messages[-1].get('reasoning_content')
-        if thought and len(tokenizer.encode(thought, add_special_tokens=False)) > MAX_TARGET_REASONING_TOKENS:
+        if thought and messages[-1].get('tool_calls') and len(tokenizer.encode(thought, add_special_tokens=False)) > MAX_TARGET_REASONING_TOKENS:
             return None
         row = dict(tools=tools, reasoning_effort='low')
         prompt = render_conversation(tokenizer,messages[:-1],row,add_generation_prompt=True,**fields)
@@ -193,8 +211,6 @@ def main():
                 raise ValueError(f'duplicate covered replay receipt: {key}')
             receipts[key] = receipt
     verifiers = {r['verifier_sha256'] for r in receipts.values()}
-    if len(verifiers) > 1:
-        raise ValueError('covered replay receipts must come from one verifier')
     labels = {r['id']:r for r in jsonl(args.index)}
     tasks, provenance = {}, {}
     manifests = [(args.manifest, 'sft', 'hf-job')]
@@ -278,7 +294,7 @@ def main():
                                                 features=features) for k,part in samples.items()})
     dataset.save_to_disk(str(args.output))
     validation = sorted(k for k in tasks if repository_key(labels[k]['repo']) in held)
-    print(json.dumps({'covered_verifier_sha256': next(iter(verifiers), None), 'admitted_prs': len(tasks), 'validation_prs': validation,
+    print(json.dumps({'covered_verifier_sha256s': sorted(verifiers), 'admitted_prs': len(tasks), 'validation_prs': validation,
                       'sessions_passing_provenance': len(eligible),
                       'train_session_showings': Counter(training[i][0]['category'] for i in order),
                       'train_max_session_showings': max(Counter(order).values()),

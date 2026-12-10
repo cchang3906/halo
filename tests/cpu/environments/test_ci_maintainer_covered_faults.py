@@ -200,7 +200,7 @@ def test_covered_receipt_provenance_and_training_action(tmp_path):
                    messages=[{"role": "assistant", "content": "done"}], done=True, truncated=False,
                    grade=dict(verdict="no catch", score=-0.01, train_reward=0, tests=["test_new.py"],
                               network_trace_missing=False, network_use=[]))
-    receipt = dict(id="p", session_id="s", archive_sha256="packet", verifier_sha256=cr.verifier_hash(),
+    receipt = dict(id="p", session_id="s", archive_sha256="packet", verifier_sha256="earlier-scorer",
                    session_sha256=cr.session_digest(session), historical_control=True, unchanged_control=True,
                    archive_matched=True, status="incremental catch", scope="benchmark", mutation="a", controls=1,
                    witness_count=1)
@@ -230,3 +230,73 @@ def test_unchanged_witness_in_edited_file_does_not_get_benchmark_credit(tmp_path
     result = cr.benchmark_edit(tmp_path, {"lib.py": "x=0"}, {path: code+"\n# note"}, [path], [key],
                                [("hash", "lib.py", "operator", 1, "x=2")], run, ["test_default.py"], archived)
     assert result["status"] == "no verified catch" and result["original target already detected"] == 1
+
+def test_witness_keys_match_only_checkout_paths_and_declared_aliases(tmp_path):
+    from ci_maintainer import grade_collection as gc
+    old = "lib::test_file[/tmp/halo_sandbox_ab/.grade/checkout/data/a]"
+    live = "lib::test_file[/tmp/session-x/checkout/data/a]"
+    key = gc.replay_key(live, "/tmp/session-x/checkout")
+    assert key == gc.replay_key(old)
+    assert gc.replay_key("lib::test_file[/external/data/a]") != key
+    with pytest.raises(ValueError, match="ambiguous"):
+        gc.replay_outcomes({old: "passed", live: "passed"}, "/tmp/session-x/checkout")
+    def grade(expected):
+        return cr.benchmark_edit(tmp_path, {}, {}, [], expected, [], lambda *a, **k: {key: 'passed', 'modified': 'passed'},
+                                 [], {}, {'modified':'previous'})
+    assert grade([old, 'previous'])['status'] == 'no eligible candidates'
+    assert grade([old, 'previous', 'removed'])['status'] == 'inconclusive'
+
+
+def test_invalid_private_control_replaced_at_changed_condition(tmp_path):
+    source = "def _parse(x):\n    return 1 if x is None else x[0]\n"
+    (tmp_path/'lib.py').write_text(source)
+    variant = source.replace('x is None', 'True')
+    model = 'from lib import _parse'
+    ref = {'old::test_guard': 'passed'}
+    def run(overlay, paths, repeat=0):
+        if 'test_new.py' in overlay:
+            return {'new::test_value': 'failed' if overlay.get('lib.py') == variant else 'passed'}
+        if '_ci_private_' in overlay.get('lib.py', ''):
+            return {'old::test_guard': 'failed'}
+        return ref
+    result = cr.benchmark_edit(tmp_path, {'lib.py':source}, {'test_new.py':model}, ['test_new.py'], ['new::test_value'],
+                              [('key','lib.py','take-branch',2,variant)], run, ['old.py'], ref)
+    assert result['status']=='incremental catch' and result['replaced invalid control']==1 and result['controls']==2
+    rewritten = cf.equivalent_condition(tmp_path, 'lib.py', 2)['lib.py']
+    ns = {}
+    exec(rewritten, ns)
+    assert ns['_parse'](None) == 1 and ns['_parse']([10]) == 10
+
+
+def test_one_off_old_failure_never_counts_as_duplicate(tmp_path):
+    source = 'value = 2\n'
+    (tmp_path/'lib.py').write_text(source)
+    ref = {'old::test_guard':'passed'}
+    def run(overlay, paths, repeat=0):
+        if 'test_new.py' in overlay:
+            return {'new': 'failed' if overlay.get('lib.py') == 'value=0' else 'passed'}
+        if overlay.get('lib.py') == 'value=0' and not repeat:
+            return {'old::test_guard':'failed'}
+        return ref
+    grade = cr.benchmark_edit(tmp_path, {'lib.py':source}, {'test_new.py':'pass'}, ['test_new.py'], ['new'],
+                              [('key','lib.py','operator',1,'value=0')], run, ['old.py'], ref)
+    assert grade['status']=='inconclusive' and grade.get('already detected',0)==0
+
+
+def test_paired_seeds_are_independent_of_checkout_path(tmp_path, monkeypatch):
+    import random
+    from types import SimpleNamespace
+    from ci_maintainer import grade_collection as gc
+    states = []
+    before = random.getstate()
+    try:
+        for folder, seed in [('original', '0'), ('variant', '0'), ('repeat', '1')]:
+            root = tmp_path/folder
+            root.mkdir()
+            monkeypatch.chdir(root)
+            monkeypatch.setenv('CI_COVERED_PAIRED_SEED', seed)
+            gc.pytest_runtest_setup(SimpleNamespace(nodeid=f'test_lib.py::test_example[{root}/data/example]'))
+            states.append(random.getstate())
+    finally:
+        random.setstate(before)
+    assert states[0] == states[1] and states[0] != states[2]

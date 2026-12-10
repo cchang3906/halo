@@ -8,6 +8,32 @@ from enum import Enum
 from pathlib import Path
 
 
+def replay_key(key, checkout=None):
+    owner, bracket, params = key.partition('[')
+    if not bracket:
+        return key
+    roots = [r'/repo', r'/(?:var/)?tmp/halo_sandbox_[^/\[\]]+/\.grade/checkout']
+    if checkout:
+        roots.insert(0, re.escape(str(checkout)))
+    params = re.sub(r'(?<![\w./])(?:' + '|'.join(roots) + r')(?=/)', '{checkout}', params)
+    return owner + bracket + params
+
+
+def replay_outcomes(outcomes, checkout=None):
+    result = {replay_key(k, checkout): v for k, v in outcomes.items()}
+    if len(result) != len(outcomes):
+        raise ValueError('ambiguous checkout-relative pytest IDs')
+    return result
+
+
+def pytest_runtest_setup(item):
+    seed = os.environ.get('CI_COVERED_PAIRED_SEED')
+    if seed is not None:
+        import random
+        node = replay_key(item.nodeid, Path.cwd())
+        random.seed(int.from_bytes(hashlib.sha256((seed + node).encode()).digest(), 'big'))
+
+
 def parameter_value(value):
     kind = type(value)
     if value is None or kind in (str, bool, int, float):
@@ -40,6 +66,9 @@ def pytest_collection_modifyitems(config, items):
     selection = json.loads(os.environ.get('CI_GRADE_SELECTION', '{}'))
     scope_file = os.environ.get('CI_GRADE_ARCHIVED_SCOPE')
     only = set(json.loads(Path(scope_file).read_bytes())) if scope_file else None
+    paired = 'CI_COVERED_PAIRED_SEED' in os.environ
+    if paired and only is not None:
+        only = {replay_key(k) for k in only}
     editable = os.environ.get('CI_GRADE_EDIT_TREE')
     if editable and Path.cwd() != Path(editable):
         selection = {}
@@ -54,7 +83,7 @@ def pytest_collection_modifyitems(config, items):
         name = getattr(item, 'originalname', None) or parts[-1].partition('[')[0]
         owner = '.'.join(([prefix] if prefix else []) + parts[:-1])
         raw = owner + '::' + parts[-1]
-        if only is not None and raw not in only:
+        if only is not None and (replay_key(raw, Path.cwd()) if paired else raw) not in only:
             drop.append(item)
             continue
         if path in shadows:
