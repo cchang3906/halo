@@ -921,7 +921,7 @@ def test_correction_roster_uses_whole_hf_training_set_and_separate_seeds(release
     assert {c["id"] for c in actual["sft"]} == {c["id"] for c in tasks["sft"]}
     assert not {c["seed"] for c in hf} & {c["seed"] for group in actual.values() for c in group}
     assert all(c["correction"] for group in actual.values() for c in group)
-    assert len(actual["reassigned"]) == 3 and len(actual["sft"]) == 13 + 18 * 3
+    assert len(actual["reassigned"]) == 2 and len(actual["sft"]) == 13 + 18 * 2
     lines(path, entries[:-1])
     with pytest.raises(ValueError, match="missing student"):
         correction_inputs(tasks, path)

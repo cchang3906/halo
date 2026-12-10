@@ -42,7 +42,7 @@ def test_student_export_reenters_correction_reader(tmp_path, monkeypatch):
     assert player.export(None, tmp_path, output)["exported"] == 1
     schedules, prefixes = player.correction_inputs(tasks, output)
     assert prefixes[key]["turns"][0][0]["id"] == "r1"
-    assert len(schedules["sft"]) == 3
+    assert len(schedules["sft"]) == 2
     messages[-1]["truncated"] = True
     with pytest.raises(ValueError, match="incomplete student"):
         replay_prefix(messages)

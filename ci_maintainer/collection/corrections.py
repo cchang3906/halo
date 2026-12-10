@@ -33,7 +33,7 @@ def correction_inputs(tasks, path):
         scheduled[stage] = []
         for key, original in by_id.items():
             archives[key] = original["archive_sha256"]
-            for attempt in range(3 if original["kind"] == "covered" else 1):
+            for attempt in range(2 if original["kind"] == "covered" else 1):
                 seed = arm_seed("correction", f"cohort/{attempt}")
                 scheduled[stage].append(dict(original, kind=choice_kind(original["kind"]), attempt=attempt, seed=seed, correction=True,
                                              session_id=f"deepseek__{key}__{seed}"))
