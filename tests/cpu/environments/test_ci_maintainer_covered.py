@@ -100,6 +100,8 @@ def test_generator_uses_pinned_python_test_dependencies_and_build_backend(covere
         '[build-system]\nrequires=["flit_core==3.9"]\n')
     workflows = tmp_path / ".github/workflows"
     workflows.mkdir(parents=True)
+    (tmp_path / ".travis.yml").write_text("python: [3.8")
+    (workflows / "legacy.yml").write_text("matrix: [")
     (workflows / "tests.yml").write_text("jobs:\n  test:\n    strategy:\n      matrix:\n        python: [3.10, 3.13]\n")
     (tmp_path / "requirements-test.txt").touch()
     config = covered.historical_settings(tmp_path)

@@ -270,6 +270,13 @@ def historical_settings(tree):
         path = tree / name
         return path.read_text(encoding='utf-8') if path.is_file() else ''
 
+    def workflow_config(text):
+        try:
+            config = yaml.load(text, Loader=yaml.BaseLoader)
+        except yaml.YAMLError:
+            return {}
+        return config if isinstance(config, dict) else {}
+
     metadata = tomllib.loads(read('pyproject.toml'))
     project = metadata.get('project', {})
     setup = configparser.ConfigParser(interpolation=None)
@@ -298,7 +305,7 @@ def historical_settings(tree):
         candidates.extend(v for s in classifiers for v in re.findall(r'Programming Language :: Python :: (3\.\d+)\b', s))
     if not explicit:
         for workflow in sorted((tree / '.github/workflows').glob('*.y*ml')):
-            data = yaml.load(workflow.read_bytes(), Loader=yaml.BaseLoader) or {}
+            data = workflow_config(workflow.read_bytes())
             for job in data.get('jobs', {}).values():
                 matrix = job.get('strategy', {}).get('matrix', {})
                 if isinstance(matrix, dict):
@@ -309,7 +316,7 @@ def historical_settings(tree):
                 for step in job.get('steps', []):
                     if str(step.get('uses', '')).startswith('actions/setup-python@'):
                         candidates.append((step.get('with') or {}).get('python-version', ''))
-        travis = yaml.load(read('.travis.yml'), Loader=yaml.BaseLoader) or {}
+        travis = workflow_config(read('.travis.yml'))
         versions = travis.get('python', [])
         candidates.extend(versions if isinstance(versions, list) else [versions])
     tested = [str(v) for v in (explicit or candidates) if re.fullmatch(r'3\.\d+(?:\.\d+)?', str(v))]
