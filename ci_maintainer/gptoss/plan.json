@@ -1,0 +1,21 @@
+{
+  "commit": "8be03386ba70113d77b96b5050ef90645a1ea52b",
+  "name": "stage3",
+  "seeds": 3,
+  "level": "low",
+  "max_active": 16,
+  "stop_token_ids": [
+    200012
+  ],
+  "compute": {
+    "train_sft": 60,
+    "base": {
+      "gpu": ["h200", 45, 5],
+      "cpu": ["cpu-xl", 50, 1]
+    },
+    "sft": {
+      "gpu": ["h200", 45, 5],
+      "cpu": ["cpu-xl", 50, 1]
+    }
+  }
+}
