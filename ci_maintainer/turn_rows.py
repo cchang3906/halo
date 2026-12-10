@@ -139,7 +139,7 @@ def apply_covered_receipt(session, receipt):
     return session
 
 
-def select_sessions(sessions, categories):
+def select_sessions(sessions, categories, measured_misses=()):
     groups = defaultdict(list)
     seen = set()
     for s in sessions:
@@ -148,6 +148,8 @@ def select_sessions(sessions, categories):
             raise ValueError(f'duplicate session for {task} at seed {s["seed"]}')
         seen.add((task,s['seed']))
         g = s['grade']
+        if task in measured_misses and g.get('verdict') == 'covered':
+            continue
         end = s['messages'][-1]
         if (not s['done'] or s['truncated'] or end['role'] != 'assistant' or not end.get('content')
                 or end.get('tool_calls') or g.get('restored_files') or g.get('network_use') != []
@@ -275,6 +277,8 @@ def main():
     finally:
         env.close()
     eligible = []
+    measured_misses = {key for key, row in tasks.items() if any(
+        future.get('kept_test_measurements', {}).get('misses', 0) > 0 for future in json.loads(row['answer']))}
     for s, farm in chain(((s, False) for s in jsonl(args.sessions)), ((s, True) for s in farm_sessions)):
         k = s['id']
         if (k in farm_tasks) != farm:
@@ -291,6 +295,8 @@ def main():
             raise ValueError(f'{k}: session does not match the frozen SFT sweep and harness')
         if s.get('session_id') in receipts:
             s = apply_covered_receipt(s, receipts.pop(s['session_id']))
+        if s['grade'].get('covered_edit', {}).get('status') == 'incremental catch':
+            measured_misses.add(k)
         text = json.dumps(s['messages'],ensure_ascii=False)
         if '[REDACTED]' in text or any(json.dumps(h,ensure_ascii=False)[1:-1] in text for h in hidden_literals(tasks[k]['answer'])):
             continue
@@ -303,7 +309,7 @@ def main():
     measure = turn_counter(args.model)
     categories = {k:choice_kind(labels[k]['category']) for k in tasks}
     pools = {'train':[], 'test':[]}
-    for s in select_sessions(eligible,categories):
+    for s in select_sessions(eligible,categories,measured_misses):
         k = s['id']
         rows = list(session_turns(s,measure))
         repo = labels[k]['repo']

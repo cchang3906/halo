@@ -44,6 +44,14 @@ def test_covered_selection_uses_attempt_order_after_credit():
     assert [s['seed'] for s in turn_rows.select_sessions(reversed(sessions), {'p': 'covered'})] == [57, 4]
 
 
+def test_measured_gap_excludes_only_the_leave_alone_demonstration():
+    left = sample(1, 'covered')
+    catch = sample(2, 'needs_test')
+    catch['grade'].update(covered_edit={'status': 'incremental catch'}, clean_caught={'benchmark': ['fault']})
+    assert turn_rows.select_sessions([left, catch], {'p': 'covered'}, {'p'}) == [catch]
+    assert turn_rows.select_sessions([left], {'p': 'covered'}) == [left]
+
+
 def test_refused_edit_is_history_for_the_next_target():
     from ci_maintainer.turn_rows import session_turns
     session = sample(1)
