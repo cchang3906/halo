@@ -144,6 +144,7 @@ def test_trace_counts_ipv4_and_ipv6_destinations_in_dns_calls(tmp_path):
         "41 --- SIGUSR1 {si_signo=SIGUSR1, si_code=SI_USER, si_pid=41, si_uid=0} ---\n"
     )
     audit = NetworkTrace()
+    audit.resolvers = {"127.0.0.53"}
     audit.record(trace, tracer_ok=True)
     assert audit.destinations == {"1.1.1.1", "2606:4700:4700::1111"} and not audit.missing
     trace.write_text('42 connect(3, {sa_family=AF_INET, sin_port=htons(9), sin_addr=inet_addr("130.14.250.12")}, 16) = 0')
@@ -172,13 +173,17 @@ def test_public_unicast_is_scored_after_unwrapping_mapped_addresses(tmp_path):
 def test_private_service_guard_is_separate_from_the_public_score(tmp_path):
     trace = tmp_path / "trace"
     audit = NetworkTrace()
-    audit.resolvers = {"172.20.0.10"}
+    audit.resolvers = {"172.20.0.10", "8.8.4.4"}
     end = "42 --- SIGUSR1 {si_signo=SIGUSR1, si_code=SI_USER, si_pid=42, si_uid=0} ---\n"
     def call(address, port, status):
         return f'42 connect(3, {{sa_family=AF_INET, sin_port=htons({port}), sin_addr=inet_addr("{address}")}}, 16) = {status}\n'
-    trace.write_text(call("172.20.0.10", 53, "0") + end)
+    trace.write_text(call("172.20.0.10", 53, "0") + call("8.8.4.4", 53, "0") + end)
     audit.record(trace, True)
     assert not audit.destinations and not audit.private_services
+    trace.write_text(call("8.8.4.4", 443, "0") + call("1.1.1.1", 53, "0") + end)
+    audit.record(trace, True)
+    assert audit.destinations == {"8.8.4.4", "1.1.1.1"}
+    audit.destinations.clear()
     trace.write_text(call("172.20.0.10", 8000, "-1 EINPROGRESS (Operation now in progress)")
                      + call("169.254.169.254", 80, "0") + end)
     with pytest.raises(SandboxInfraError, match="private-service guard"):

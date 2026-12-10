@@ -5,6 +5,7 @@ import os
 import sys
 import time
 from collections import Counter, defaultdict
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -191,6 +192,38 @@ def test_deadline_ends_blocking_subprocess_even_before_start_marker(tmp_path):
             os.close(fd)
 
 
+def test_infrastructure_failure_counts_in_the_exam_denominator():
+    _, labels = cohort(["needs_test", "needs_test", "covered"])
+    catch = {"verdict": "catch", "clean_caught": {"P": True}}
+    scores = evaluation.exam_scores({"0": [catch], "1": [None], "2": [None]}, labels)
+    assert scores["needs_test"]["success"] == 0.5
+    assert scores["covered"]["unscored_sessions"] == 1
+    assert scores["covered"]["success"] == 0
+    assert scores["macro_success"] == 0.25
+
+
+@pytest.mark.skipif(os.geteuid() != 0, reason="requires dropped UID")
+def test_answers_are_private_from_session_uid():
+    import tempfile
+    import subprocess
+
+    with tempfile.TemporaryDirectory() as root:
+        os.chmod(root, 0o755)
+        answers = Path(root) / "answers.jsonl"
+        answers.write_text("fixture")
+        answers.chmod(0o644)
+        with pytest.raises(SystemExit, match="root-owned"):
+            evaluation.require_private_answers(answers)
+        answers.chmod(0o600)
+        evaluation.require_private_answers(answers)
+        probe = subprocess.run(["setpriv", "--reuid=65534", "--regid=65534", "--clear-groups",
+                                "test", "-r", str(answers)])
+        assert probe.returncode == 1
+        os.chown(answers, 65534, 65534)
+        with pytest.raises(SystemExit, match="root-owned"):
+            evaluation.require_private_answers(answers)
+
+
 def test_sample_preparation_is_stable_and_reads_only_metadata(tmp_path, monkeypatch, capsys):
     keys = [f"private-fixture-{i}" for i in range(30)]
     index = {
@@ -254,6 +287,9 @@ def test_score_command_verifies_roster_pins_recipe_and_emits_one_aggregate(tmp_p
     rows, labels = cohort(["needs_test", "speed", "covered", "covered"])
     dataset, index = tmp_path / "tasks.jsonl", tmp_path / "labels.jsonl"
     dataset.write_bytes(b"".join((json.dumps(row) + "\n").encode() for row in rows))
+    dataset.chmod(0o600)
+    if os.geteuid() != 0:
+        monkeypatch.setattr(evaluation, "require_private_answers", lambda path: None)
     checksum = hashlib.sha256(dataset.read_bytes()).hexdigest()
     pin_release(tmp_path, monkeypatch, list(labels), (label["category"] for label in labels.values()), checksum)
     dataset.with_suffix(".sweep.json").write_text(
@@ -290,7 +326,7 @@ def test_score_command_verifies_roster_pins_recipe_and_emits_one_aggregate(tmp_p
             rollout.temperature,
             rollout.top_p,
         ) == ("fixture", 1500, 8192, 1.0, 1.0)
-        scores = evaluation.choice_scores(
+        scores = evaluation.exam_scores(
             {
                 "0": [{"verdict": "catch", "clean_caught": {"P": True}}],
                 "1": [{"verdict": "no change"}],
@@ -308,12 +344,12 @@ def test_score_command_verifies_roster_pins_recipe_and_emits_one_aggregate(tmp_p
         evaluation.score(
             ["--dataset", str(dataset), "--tasks-root", str(tmp_path), "--receipts-dir", str(tmp_path / "private"), "--model", "fixture", "--seed", "3"]
         )
-        == int(not timeout)
+        == 0
     )
     report = json.loads(capsys.readouterr().out)
     assert report["dataset_sha256"] == checksum and report["sessions"] == 4 and report["workers"] == 16
     assert report["seed"] == 3 and report["complete"] == timeout
-    assert report["headline"] == (0.25 if timeout else None)
+    assert report["headline"] == 0.25
     assert [report["by_kind"][kind]["success"] for kind in ("needs_test", "covered")] == [0.5, 0]
     assert report["per_pr"]["0"] == {"tests_added": 1, "verified_speedups": 0}
 

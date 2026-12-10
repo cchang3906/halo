@@ -24,7 +24,7 @@ count, model, sequence length, batch size, seed, repeats. Then one line per meas
 
 ## How to reproduce
 
-Run the evaluation from the root of the submission checkout inside the Halo image. Set `VLLM_SERVER_URL` to the OpenAI-compatible endpoint including `/v1`, `MODEL` to the served model name, and `SEED` to the evaluation seed. Mount the frozen evaluation dataset, its sweep receipt and task directories under `/tasks`. Use the same command and seeds for both models.
+Run the evaluation as root from the submission checkout inside the Halo image. A checkout mounted at `/workspace` must be owned by root. Set `VLLM_SERVER_URL` to the OpenAI-compatible endpoint including `/v1`, `MODEL` to the served model name, and `SEED` to the evaluation seed. Mount the frozen evaluation dataset, its sweep receipt and task directories under `/tasks`. Make the dataset JSONL root-owned with mode `0600` or `0400` before mounting it. Use the same command and seeds for both models. A session-level infrastructure failure earns zero and appears in the unscored count for its category.
 
 ```bash
 PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" python -P -m ci_maintainer.eval score --base_url "$VLLM_SERVER_URL" --model "$MODEL" --seed "$SEED"

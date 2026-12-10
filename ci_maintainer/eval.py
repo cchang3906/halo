@@ -3,6 +3,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import stat
 import sys
 import tempfile
 import time
@@ -90,6 +91,12 @@ def require_checkout_runner():
     print(f"Halo eval preflight passed (turns 29 and 30): {path}", file=sys.stderr)
 
 
+def require_private_answers(path):
+    info = Path(path).stat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077:
+        raise SystemExit("The evaluation dataset contains answers. It must be a root-owned regular file with mode 0600 or 0400.")
+
+
 class EvaluationSandbox(UnprivilegedSandbox):
     def _run_in_new_session(self, argv, *, timeout, started=None, inherited=(), **kwargs):
         remaining = session_deadline.get() - time.monotonic()
@@ -175,10 +182,9 @@ async def score_sessions(dataset, labels, seed, env, rollout, client):
                 session_deadline.reset(token)
 
     results = await asyncio.gather(*(one(row) for row in dataset))
-    scores = choice_scores({key: [grade] for key, grade, _ in results}, labels)
+    scores = exam_scores({key: [grade] for key, grade, _ in results}, labels)
     for kind in CHOICE_KINDS:
         counts = scores[kind]
-        counts["credited_prs"] = round((counts["success"] or 0) * counts["scored_prs"])
         counts["timed_out"] = sum(
             state == "timed_out" and choice_kind(labels[key]["category"]) == kind for key, _, state in results
         )
@@ -187,6 +193,18 @@ async def score_sessions(dataset, labels, seed, env, rollout, client):
         if grade and "covered_edit" in grade:
             receipt = grade["covered_edit"]
             scores["per_pr"][key]["covered_edit"] = {k: receipt[k] for k in ("status", "scope", "reason", "seconds") if k in receipt}
+    return scores
+
+
+def exam_scores(by_pr, labels):
+    scores = choice_scores(by_pr, labels)
+    for kind in CHOICE_KINDS:
+        counts = scores[kind]
+        credited = round((counts["success"] or 0) * counts["scored_prs"])
+        counts["credited_prs"] = credited
+        counts["success"] = credited / counts["prs"] if counts["prs"] else None
+    rates = [scores[kind]["success"] for kind in CHOICE_KINDS]
+    scores["macro_success"] = sum(rates) / len(rates) if None not in rates else None
     return scores
 
 
@@ -199,6 +217,7 @@ def score(argv):
     add_openai_endpoint_args(parser, model_help="Served model name.")
     args = parser.parse_args(argv)
     require_checkout_runner()
+    require_private_answers(args.dataset)
     ids = verify_dataset(args.dataset, {"grpo", "final"}, network="monitored")
     manifest = json.loads(args.dataset.with_suffix(".sweep.json").read_bytes())
     dataset = rows(args.dataset)
@@ -238,9 +257,8 @@ def score(argv):
         env.close()
         sandbox.close()
     complete = all(scores[kind]["unscored_sessions"] == 0 for kind in CHOICE_KINDS)
-    measured = scores.pop("macro_success")
+    headline = scores.pop("macro_success")
     per_pr = scores.pop("per_pr")
-    headline = measured if complete else None
     sys.stdout.write(
         json.dumps(
             {
@@ -258,7 +276,7 @@ def score(argv):
         )
         + "\n"
     )
-    return int(not complete or headline is None)
+    return int(headline is None)
 
 
 def main():
@@ -270,6 +288,7 @@ def main():
     require_checkout_runner()
     network = json.loads(args.env_kwargs).get("network", "monitored")
     verify_dataset(args.dataset, {"grpo", "check", "final"}, network=network)
+    require_private_answers(args.dataset)
     if network == "monitored":
         install_strace()
     run_generic_env_eval(args)

@@ -90,10 +90,12 @@ class NetworkTrace:
     def classify(self, address, line, dns):
         address = ipaddress.ip_address(address)
         address = getattr(address, "ipv4_mapped", None) or address
+        if dns and str(address) in self.resolvers:
+            return
         if address.is_global and not address.is_multicast:
             self.destinations.add(str(address))
         elif not (address.is_loopback or address.is_unspecified or address.is_multicast or _DENIED.search(line)
-                  or _UDP_CONNECT.match(line) or str(address) in self.resolvers and dns):
+                  or _UDP_CONNECT.match(line)):
             self.private_services.add(str(address))
 
     def record(self, path, tracer_ok):
