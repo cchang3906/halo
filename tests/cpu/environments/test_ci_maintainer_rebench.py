@@ -599,11 +599,12 @@ def test_task_package_keeps_the_required_runtime_condition(tmp_path, history, co
     case, = write_cases(tmp_path, [row])
     out, _, packer = convert(case)
     spec = json.loads((out / "task.json").read_text())
-    (out / "task.json").write_text(json.dumps(dict(spec, requires_readonly_environment=True, collect_at_build=True)))
+    (out / "task.json").write_text(json.dumps(dict(spec, requires_readonly_environment=True, collect_at_build=True, use_locked_backend=True)))
     packer.pack(out, tmp_path / "store")
     target = tmp_path / "store/tasks" / case["id"] / "task.json"
     assert json.loads(target.read_text())["requires_readonly_environment"] is True
     assert json.loads(target.read_text())["collect_at_build"] is True
+    assert json.loads(target.read_text())["use_locked_backend"] is True
 
 
 def test_rebuild_collects_the_suite_only_when_the_task_asks(tmp_path, monkeypatch):

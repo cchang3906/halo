@@ -215,7 +215,8 @@ def locked_python(lock, env, version):
 def rebuild(folder, env, version):
     spec = json.loads((folder / 'task.json').read_text(encoding='utf-8'))
     python = locked_python(folder / 'lock.txt', env, version)
-    problem = install(python, folder / 'B', spec.get('source_dir', '')) if spec.get('install') else None
+    how = ('--no-deps', '--no-build-isolation', folder / 'B') if spec.get('use_locked_backend') else ()
+    problem = install(python, folder / 'B', spec.get('source_dir', ''), *how) if spec.get('install') else None
     if problem:
         raise RuntimeError(problem)
     if spec.get('collect_at_build'):

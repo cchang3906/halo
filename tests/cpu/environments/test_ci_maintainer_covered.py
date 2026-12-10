@@ -94,6 +94,26 @@ def test_hidden_replay_requires_stable_existing_assertion(covered):
 
 
 @pytest.mark.cpu
+def test_generator_uses_pinned_python_test_dependencies_and_build_backend(covered, tmp_path):
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nrequires-python=">=3.9,<3.12"\n[project.optional-dependencies]\ntests=["pytest-cov"]\n'
+        '[build-system]\nrequires=["flit_core==3.9"]\n')
+    workflows = tmp_path / ".github/workflows"
+    workflows.mkdir(parents=True)
+    (workflows / "tests.yml").write_text("jobs:\n  test:\n    strategy:\n      matrix:\n        python: [3.10, 3.13]\n")
+    (tmp_path / "requirements-test.txt").touch()
+    config = covered.historical_settings(tmp_path)
+    assert config["python"] == "3.10"
+    assert config["build_requires"] == ["flit_core==3.9"]
+    assert config["extras"] == ["tests"] and config["requirement_files"] == ["requirements-test.txt"]
+    (tmp_path / ".python-version").write_text("3.9.12")
+    assert covered.historical_settings(tmp_path)["python"] == "3.9.12"
+    (tmp_path / ".python-version").write_text("3.7")
+    with pytest.raises(ValueError, match="supported interpreter"):
+        covered.historical_settings(tmp_path)
+
+
+@pytest.mark.cpu
 def test_build_replays_each_installed_checkout_with_its_own_package(covered, tmp_path, monkeypatch):
     row = covered.source_candidate(candidate("example/built", 10, ["example/value.py"]))
     fixed_python = tmp_path / "fixed-python"

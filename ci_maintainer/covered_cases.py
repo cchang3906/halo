@@ -1,4 +1,5 @@
 import argparse
+import ast
 import configparser
 import hashlib
 import importlib
@@ -11,6 +12,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import tomllib
 import xml.etree.ElementTree as ET
 from collections import Counter
 from datetime import date
@@ -26,7 +28,7 @@ from choice_split import repository_key
 from rebench_cases import ANCILLARY, PLAIN_FILES, folder_id, held_out
 
 LICENSES = {'MIT', 'Apache-2.0', 'BSD-3-Clause', 'BSD-2-Clause', 'ISC', '0BSD', 'BSL-1.0'}
-AUTO_CONFIG = {'python': '3.11', 'scope': ['--rootdir=.'], 'requirements': [], 'install': True}
+AUTO_CONFIG = {'scope': ['--rootdir=.']}
 FIX_QUERIES = (
     '"make tests pass"', '"fix failing tests"', '"fix failing unit test"', '"broken tests on"',
     '"fix failing CI"', '"fix test failure"', '"fixes failing tests"', '"all tests pass"',
@@ -260,6 +262,80 @@ def replay(python, tree, proof, label, scope, spec, timeout, offline_command, ov
     return {'code': run.returncode, 'seconds': seconds}, rs.outcomes(saved)
 
 
+def historical_settings(tree):
+    from packaging.specifiers import SpecifierSet
+    import yaml
+
+    def read(name):
+        path = tree / name
+        return path.read_text(encoding='utf-8') if path.is_file() else ''
+
+    metadata = tomllib.loads(read('pyproject.toml'))
+    project = metadata.get('project', {})
+    setup = configparser.ConfigParser(interpolation=None)
+    setup.read_string(read('setup.cfg'))
+    requires = project.get('requires-python') or setup.get('options', 'python_requires', fallback='')
+    allowed = SpecifierSet(requires)
+    candidates = []
+    explicit = read('.python-version').strip().splitlines()
+    if not explicit:
+        tox = read('tox.ini') + '\n' + read('setup.cfg')
+        candidates.extend(f'3.{v}' for v in re.findall(r'\bpy3(\d{1,2})\b', tox))
+        classifiers = [*project.get('classifiers', []), setup.get('metadata', 'classifiers', fallback='')]
+        setup_text = read('setup.py')
+        if setup_text:
+            try:
+                setup_ast = ast.parse(setup_text)
+            except SyntaxError:
+                setup_ast = None
+            if setup_ast:
+                for arg in ast.walk(setup_ast):
+                    if isinstance(arg, ast.keyword) and arg.arg == 'python_requires' and isinstance(arg.value, ast.Constant):
+                        if not requires and isinstance(arg.value.value, str):
+                            requires = arg.value.value
+                            allowed = SpecifierSet(requires)
+        classifiers.append(setup_text)
+        candidates.extend(v for s in classifiers for v in re.findall(r'Programming Language :: Python :: (3\.\d+)\b', s))
+    if not explicit:
+        for workflow in sorted((tree / '.github/workflows').glob('*.y*ml')):
+            data = yaml.load(workflow.read_bytes(), Loader=yaml.BaseLoader) or {}
+            for job in data.get('jobs', {}).values():
+                matrix = job.get('strategy', {}).get('matrix', {})
+                if isinstance(matrix, dict):
+                    for name in ('python', 'python-version', 'python_version'):
+                        values = matrix.get(name, [])
+                        if isinstance(values, list):
+                            candidates.extend(values)
+                for step in job.get('steps', []):
+                    if str(step.get('uses', '')).startswith('actions/setup-python@'):
+                        candidates.append((step.get('with') or {}).get('python-version', ''))
+        travis = yaml.load(read('.travis.yml'), Loader=yaml.BaseLoader) or {}
+        versions = travis.get('python', [])
+        candidates.extend(versions if isinstance(versions, list) else [versions])
+    tested = [str(v) for v in (explicit or candidates) if re.fullmatch(r'3\.\d+(?:\.\d+)?', str(v))]
+    usable = [v for v in tested if int(v.split('.')[1]) >= 8 and (v in allowed or len(v.split('.')) == 2 and v + '.99' in allowed)]
+    if tested and not usable:
+        raise ValueError('repository Python versions have no supported interpreter matching requires-python')
+    if usable:
+        version = max(usable, key=lambda v: tuple(map(int, v.split('.'))))
+    elif requires:
+        version = next((f'3.{n}' for n in range(8, 15) if f'3.{n}.99' in allowed), None)
+        if version is None:
+            raise ValueError('requires-python excludes the supported interpreters')
+    else:
+        raise ValueError('Python version absent from the pinned project settings and CI')
+    reqfiles = [n for n in ('requirements/test.txt', 'requirements/tests.txt', 'requirements-test.txt',
+                            'requirements-tests.txt', 'tests/requirements.txt') if (tree / n).is_file()]
+    if not reqfiles:
+        reqfiles = [n for n in ('requirements-dev.txt', 'requirements/dev.txt') if (tree / n).is_file()]
+    if (tree / 'requirements.txt').is_file():
+        reqfiles.insert(0, 'requirements.txt')
+    return dict(AUTO_CONFIG, python=version, install=bool(project or 'build-system' in metadata or (tree/'setup.py').is_file()),
+                build_requires=metadata.get('build-system', {}).get('requires', ['setuptools', 'wheel']),
+                requirement_files=reqfiles, extras=[k for k in project.get('optional-dependencies', {})
+                                                     if k.lower() in cc.TEST_EXTRAS.split(',')])
+
+
 def build_case(row, config, out):
     root = str(Path(__file__).resolve().parents[1])
     if root not in sys.path:
@@ -272,10 +348,13 @@ def build_case(row, config, out):
     timeout = config.get('timeout', 90)
     with tempfile.TemporaryDirectory(prefix='covered-build-') as temp:
         work = Path(temp) / task_id
-        work.mkdir()
+        work.mkdir(mode=0o700)
         changed, diff, git = prepare_checkouts(row, work, preserve_parent_tests=config.get('preserve_parent_tests', False),
                                               historical_sha=config.get('historical_sha'))
         b, p = work / 'B', work / 'P'
+        automatic = config == AUTO_CONFIG
+        if automatic:
+            config = historical_settings(b)
         licenses = {path.name: rs.sha(path) for path in b.iterdir()
                     if path.is_file() and path.name.lower().startswith(('license', 'licence', 'copying'))}
         if not licenses and (b / 'setup.cfg').is_file():
@@ -297,13 +376,30 @@ def build_case(row, config, out):
                     'install': config.get('install', False), 'env': {k: v for k, v in cc.ENV.items() if k != 'JAX_PLATFORMS'}}
         spec['env'].update(config.get('env', {}))
         scope, version = config['scope'], config['python']
-        python, _ = cc.build({'pins': config.get('requirements', ['pytest']), 'patch': diff}, work,
-                             row['mergedAt'], version, spec['source_dir'], [])
+        if automatic:
+            cc.sh('uv', 'venv', '--python', version, work / 'env')
+            python = str(work / 'env/bin/python')
+            install = ['uv', 'pip', 'install', '--python', python, '--exclude-newer', row['mergedAt']]
+            cc.sh(*install, 'pytest', *config['build_requires'], cwd=b)
+            requirements = [x for name in config['requirement_files'] for x in ('-r', name)]
+            if spec['install']:
+                spec['use_locked_backend'] = True
+                extras = ','.join(config['extras'])
+                requirements.append('.' + (f'[{extras}]' if extras else ''))
+            if requirements:
+                cc.sh(*install, '--no-build-isolation', *requirements, cwd=b,
+                      env=dict(os.environ, SETUPTOOLS_SCM_PRETEND_VERSION='0.0.0'))
+            frozen = cc.sh('uv', 'pip', 'freeze', '--python', python).splitlines()
+            (work/'lock.txt').write_text(''.join(line+'\n' for line in frozen if ' @ file:' not in line))
+        else:
+            python, _ = cc.build({'pins': config.get('requirements', ['pytest']), 'patch': diff}, work,
+                                 row['mergedAt'], version, spec['source_dir'], [])
         hidden_python = python
         if spec['install']:
             hidden_python = cc.locked_python(work / 'lock.txt', work / 'historical-env', version)
             for interpreter, checkout in ((python, b), (hidden_python, p)):
-                if error := cc.install(interpreter, checkout, spec['source_dir']):
+                how = ('--no-deps', '--no-build-isolation', checkout) if spec.get('use_locked_backend') else ()
+                if error := cc.install(interpreter, checkout, spec['source_dir'], *how):
                     raise RuntimeError(f'{checkout.name} package installation failed: {error}')
 
         offline = maintainer.UnprivilegedSandbox()._wrap_command
@@ -355,6 +451,8 @@ def build_case(row, config, out):
         environment = maintainer.MaintainerEnvironment(tasks_root=str(task.parent), max_turns=30, code_timeout=timeout,
                                             run_timeout=timeout, sandbox_backend='local',
                                             sandbox_options={'memory_limit_mb': 0})
+        if os.geteuid() == 0:
+            work.parent.chmod(0o711)
         try:
             no_edit = environment.grade_saved(task_id, {}, future)
             redundant = environment.grade_saved(task_id, {'test_ci_refrain_probe.py': 'def test_visible_suite_probe():\n    assert True\n'},
