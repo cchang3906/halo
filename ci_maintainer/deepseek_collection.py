@@ -221,7 +221,7 @@ def runtime_commit(repo, admission):
     return commit
 
 
-def worker_plan(root, repo, stage, phase, cases, rows, sweep, budget, *, repaired=None, prefixes=None):
+def worker_plan(root, repo, stage, phase, cases, rows, sweep, budget, *, repaired=None, prefixes=None, packet_root=None):
     candidates = {case["id"]: rows[case["id"]] for case in cases}
     files = {"tasks.jsonl": b"".join(encoded(row) for row in candidates.values())}
     if prefixes:
@@ -230,7 +230,7 @@ def worker_plan(root, repo, stage, phase, cases, rows, sweep, budget, *, repaire
         key = case["id"]
         name = f"tasks/{key}.tgz"
         if name not in files:
-            path = root / "release/packets" / name
+            path = (packet_root if packet_root is not None else root / "release/packets") / name
             if digest(path) != case.get("original_archive_sha256", case["archive_sha256"]):
                 raise ValueError(f"{key} visible archive differs from its frozen receipt")
             files[name] = repaired[key] if "original_archive_sha256" in case else path

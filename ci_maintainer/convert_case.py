@@ -10,8 +10,11 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-import guards
-import replay_suite as rs
+if __package__:
+    from . import guards, replay_suite as rs
+else:
+    import guards
+    import replay_suite as rs
 
 LARGE = 3000
 WITHHELD = 12
@@ -374,6 +377,11 @@ def convert(case, out, extra):
 
 
 def main():
+    if sys.argv[1:2] == ['--keep-tests']:
+        if not __package__:
+            sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from ci_maintainer import kept_tests
+        return kept_tests.main(sys.argv[2:])
     cases = {c['id']: c for c in map(json.loads, Path(sys.argv[1]).read_text(encoding='utf-8').splitlines())}
     case, out = cases[sys.argv[3]], Path(sys.argv[2]).resolve() / sys.argv[3]
     out.mkdir(parents=True)

@@ -416,7 +416,7 @@ def earlier_measurements(directory):
     return {raw, normalized}
 
 
-def audit_session(base, parent, row, candidates, run, scoped, archived):
+def audit_session(base, parent, row, candidates, run, scoped, archived, measurements=None):
     grade = row["grade"]
     if grade["verdict"] in ("violation", "zero") or grade.get("refused_outside_write"):
         return {"status": "existing disqualification"}
@@ -427,7 +427,7 @@ def audit_session(base, parent, row, candidates, run, scoped, archived):
     if not targets:
         return {"status": "inconclusive", "reason": "no runnable edited target"}
     return benchmark_edit(base, parent, tests, targets, grade["clean_tests"], candidates, run, scoped, archived,
-                          grade.get("renumbered_cases", {}) | grade.get("changed_cases", {}))
+                          grade.get("renumbered_cases", {}) | grade.get("changed_cases", {}), measurements)
 
 
 def upstream_check(run, overlay, archived):
@@ -448,7 +448,7 @@ def upstream_check(run, overlay, archived):
     return "unchanged" if first == second == full else "inconclusive"
 
 
-def benchmark_edit(base, parent, tests, targets, clean_keys, candidates, run, scoped, archived, aliases=None):
+def benchmark_edit(base, parent, tests, targets, clean_keys, candidates, run, scoped, archived, aliases=None, measurements=None):
     clean = run(tests, targets)
     if not clean or run(tests, targets, repeat=1) != clean or not any(v == "passed" for v in clean.values()):
         return {"status": "inconclusive", "reason": "edited baseline not repeatably green"}
@@ -463,7 +463,12 @@ def benchmark_edit(base, parent, tests, targets, clean_keys, candidates, run, sc
     if not candidates:
         return {"status": "no eligible candidates", "tried": 0}
     counts = collections.Counter()
+    precaught = {(item["file"], item["sha256"]) for item in measurements["faults"]
+                 if item["status"] == "caught" and item["catches"]} if measurements and measurements["fixed_green_twice"] else set()
     for key, path, kind, line, source in candidates:
+        if (path, key) in precaught:
+            counts["already detected at packing"] += 1
+            continue
         overlay = {path: source}
         counts["tried"] += 1
         observed = run(tests | overlay, targets)
@@ -618,7 +623,10 @@ def run_case(members, rows, packets, cache, limit, timeout, prior_build=()):
             return memo[key]
 
         scoped = control["scope"]
-        archived = grade_collection.replay_outcomes(json.loads((task / "base-outcomes.json").read_bytes()))
+        baseline = future.get("kept_test_measurements", {}).get("base_outcomes")
+        if baseline is None:
+            baseline = json.loads((task / "base-outcomes.json").read_bytes())
+        archived = grade_collection.replay_outcomes(baseline)
         actual = run({}, scoped)
         if actual != archived:
             if actual is None:
@@ -638,7 +646,8 @@ def run_case(members, rows, packets, cache, limit, timeout, prior_build=()):
         reports = []
         for m in members:
             try:
-                result = audit_session(base, parent, rows[m["session_id"]], candidates, run, scoped, archived)
+                result = audit_session(base, parent, rows[m["session_id"]], candidates, run, scoped, archived,
+                                       future.get("kept_test_measurements"))
             except (ValueError, OSError) as e:
                 result = {"status": "inconclusive", "reason": str(e)}
             reports.append(

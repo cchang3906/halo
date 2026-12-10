@@ -257,3 +257,45 @@ def test_long_closing_keeps_request_and_recent_complete_exchange():
     closing = rows[-1]['messages']
     assert [m['role'] for m in closing] == ['user', 'assistant', 'tool', 'assistant']
     assert closing[2]['tool_call_id'] == 'latest' and closing[-1]['content'] == s['messages'][-1]['content']
+
+
+def test_farm_rows_are_marked_once_and_only_on_training_side(tmp_path, monkeypatch):
+    from ci_maintainer import kept_farm
+    papers = {'base': 'needs_test', 'natural': 'covered', 'validation': 'needs_test'}
+    manifest, sessions, index, previous, output = (tmp_path / f for f in ('sft.jsonl', 'sessions', 'index', 'previous', 'out'))
+    manifest.with_suffix('.sweep.json').write_text(json.dumps({'commit': 'pin'}))
+    prompt = {'role': 'system', 'content': 'Review.'}
+
+    def label(k, c):
+        return dict(id=k, repo=k, category=c, group='sft', held_out=False)
+
+    def row(k, c):
+        return dict(id=k, answer=COVERED_ANSWER if c == 'covered' else '[]')
+
+    def episode(k, c):
+        value = dict(sample(0, c), id=k, commit='pin', network='monitored', runner_kind='hf-job')
+        if c == 'covered':
+            add_review_evidence(value)
+        value['messages'].insert(0, prompt)
+        return value
+
+    for path, make in ((manifest, row), (sessions, episode), (index, label)):
+        path.write_text(''.join(json.dumps(make(k, c)) + '\n' for k, c in papers.items()))
+    DatasetDict({'test': Dataset.from_dict({'repo': ['validation']})}).save_to_disk(str(previous))
+    ids = ['spare1', 'spare2', 'spare3', 'validation-sibling']
+    farm_labels = {k: dict(label(k, 'covered'), kept_tests=True, admission_commit='pin') for k in ids}
+    farm_labels['validation-sibling']['repo'] = 'validation'
+    monkeypatch.setattr(kept_farm, 'load_farm_sessions', lambda state: (
+        {k: row(k, 'covered') for k in ids}, farm_labels, [episode(k, 'covered') for k in ids]))
+    monkeypatch.setattr(turn_rows, 'verify_dataset', lambda *a, **kw: set(papers))
+    monkeypatch.setattr(environment, 'MaintainerEnvironment', lambda **kw: SimpleNamespace(
+        system_prompt=prompt['content'], get_tools_schema=lambda: [], close=lambda: None))
+    monkeypatch.setattr(turn_rows, 'turn_counter', lambda model: lambda messages, tools: 10)
+    monkeypatch.setattr(sys, 'argv', ['turn_rows', *map(str, (sessions, manifest, index, previous, output)), '--farm-state', str(tmp_path)])
+    turn_rows.main()
+    ds = load_from_disk(str(output))
+    farm_closings = [r for r in ds['train'] if r['kept_tests'] and r['turn'] == 5]
+    natural_closings = [r for r in ds['train'] if r['task_id'] == 'natural' and r['turn'] == 5]
+    assert len(farm_closings) == len({r['task_id'] for r in farm_closings}) == len(natural_closings) == 1
+    assert all(not r['kept_tests'] for r in ds['test'])
+    assert 'validation-sibling' not in ds['train']['task_id']

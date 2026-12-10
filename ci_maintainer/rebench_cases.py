@@ -9,8 +9,12 @@ from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
-import replay_suite as rs
-from choice_split import repository_key
+if __package__:
+    from . import replay_suite as rs
+    from .choice_split import SEALED_CHECK_SPEED, by_id, read_rows as split_rows, repository_key
+else:
+    import replay_suite as rs
+    from choice_split import SEALED_CHECK_SPEED, by_id, read_rows as split_rows, repository_key
 
 try:
     from pyarrow.parquet import ParquetFile
@@ -74,6 +78,23 @@ def folder_id(instance):
         return instance
     stem = re.sub(r'[^A-Za-z0-9_]+', '-', instance).strip('-')[:95].rstrip('-')
     return f'rb-{stem or "case"}-{hashlib.sha256(instance.encode()).hexdigest()[:12]}'
+
+
+def ranked_training_pool(pool, split):
+    members = by_id(split_rows(pool))
+    frozen = by_id(split_rows(split))
+    excluded = {repository_key(row["repo"]) for row in frozen.values()
+                if row.get("held_out") or row["group"] in {"test", "final"}}
+    order = sorted(members.values(), key=lambda row: row["rank"])
+    if [row["rank"] for row in order] != list(range(1, len(order) + 1)):
+        raise ValueError("pool ranks must be unique and consecutive from 1")
+    for row in order:
+        key, repo = row["id"], row["repo"]
+        if (key != folder_id(row["instance_id"]) or key in SEALED_CHECK_SPEED
+                or held_out(repo) or repository_key(repo) in excluded
+                or (key in frozen and frozen[key]["group"] != "not_used")):
+            raise ValueError(f"{key}: outside the spare training split")
+    return order
 
 
 def patch_paths(patch, reverse=False):

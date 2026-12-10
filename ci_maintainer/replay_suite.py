@@ -336,6 +336,31 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def compare_visible(ordinary, kept, ordinary_prompt, kept_prompt, test_paths):
+    if ordinary_prompt != kept_prompt:
+        raise ValueError("kept-tests prompt differs")
+    before, after = ({p.relative_to(tree) for p in tree.rglob("*")} for tree in (ordinary, kept))
+    test_parents = {p for name in test_paths for p in Path(name).parents}
+    for rel in sorted(before | after):
+        left, right = ordinary / rel, kept / rel
+        if rel in test_parents and rel not in before & after:
+            directory = right if rel not in before else left
+            if directory.is_dir() and not directory.is_symlink():
+                continue
+        if rel.as_posix() in test_paths and not (left.is_symlink() or right.is_symlink()):
+            if (rel not in before or rel not in after
+                    or stat.S_IMODE(left.stat().st_mode) == stat.S_IMODE(right.stat().st_mode)):
+                continue
+        if rel in before and rel in after and left.is_symlink() == right.is_symlink():
+            if left.is_symlink() and os.readlink(left) == os.readlink(right):
+                continue
+            if not left.is_symlink() and left.is_dir() == right.is_dir():
+                if stat.S_IMODE(left.stat().st_mode) == stat.S_IMODE(right.stat().st_mode):
+                    if left.is_dir() or sha(left) == sha(right):
+                        continue
+        raise ValueError(f"kept-tests workspace differs at {rel.as_posix()}")
+
+
 def outcomes(xml):
     result = {}
     for el in ET.parse(xml).getroot().iter('testcase'):

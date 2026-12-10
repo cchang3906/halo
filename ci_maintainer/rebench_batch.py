@@ -58,9 +58,11 @@ def grade(task, futures, test_patch, deadline, run_timeout):
 
 
 def validate_case(row, case, task, deadline, run_timeout):
+    futures = json.loads(row['answer'])
+    if any(f.get('kept_tests') for f in futures):
+        return True, 'kept-tests fixed and historical controls recorded in the packed answer'
     if not (task / 'env' / 'bin' / 'python').is_file():
         raise ValueError('packed environment is missing')
-    futures = json.loads(row['answer'])
     baseline = grade(task, futures, None, deadline, run_timeout)
     gold = grade(task, futures, case['test_patch'], deadline, run_timeout)
     if baseline['verdict'] != 'no catch':
@@ -172,6 +174,39 @@ def validate(args):
     return {'accepted': len(accepted), 'rejected': len(rows) - len(accepted)}
 
 
+def select_ranked(args, case_list):
+    cohort = rc.ranked_training_pool(args.rank_pool, args.split_index)[:args.limit]
+    keys = {row['instance_id']: row for row in cohort}
+    ids = {row['id'] for row in cohort}
+    allowed = {rc.LICENSE_BY_NAME.get(name.casefold(), name.casefold()) for name in args.licenses}
+    cases = {}
+    for row in rc.read_rows(args.rows, case_list):
+        if row.get('instance_id') in keys:
+            try:
+                case = rc.as_case(row, args, allowed)
+                rc.check_patch(case['patch'], args)
+            except (TypeError, ValueError) as error:
+                member = keys[row['instance_id']]
+                case = dict(id=member['id'], repo=member['repo'], selection_error=str(error))
+        elif row.get('id') in ids and 'test_patch' in row:
+            case = row
+        else:
+            continue
+        if case['id'] in cases:
+            raise ValueError(f"duplicate source row for {case['id']}")
+        cases[case['id']] = case
+    ordered = []
+    for key in cohort:
+        name = key['id']
+        if name not in cases or rc.repository_key(cases[name]['repo']) != rc.repository_key(key['repo']):
+            ordered.append(dict(id=name, repo=key['repo'], selection_error='no matching training source row'))
+        else:
+            ordered.append(cases[name])
+    write_rows(case_list, ordered)
+    return {'selected': len(ordered), 'written': sum('selection_error' not in c for c in ordered),
+            'repositories': len({rc.repository_key(c['repo']) for c in ordered})}
+
+
 def batch(args):
     out = args.output.resolve()
     if out.exists():
@@ -180,8 +215,13 @@ def batch(args):
     with tempfile.TemporaryDirectory(dir=out.parent, prefix='.ci-rebench-') as private:
         scratch = Path(private)
         case_list = scratch / 'cases.jsonl'
-        selection = rc.select(args, case_list)
+        keep_tests = getattr(args, 'keep_tests', False)
+        selection = select_ranked(args, case_list) if getattr(args, 'rank_pool', None) else rc.select(args, case_list)
         cases = read_jsonl(case_list)
+        ordinary_rows = {}
+        if keep_tests:
+            ordinary_store = args.ordinary_store.resolve()
+            ordinary_rows = rc.by_id(read_jsonl(ordinary_store / 'tasks.jsonl'))
         (out / 'tasks').mkdir(parents=True)
 
         def prepare(case):
@@ -191,16 +231,29 @@ def batch(args):
             deadline = time.monotonic() + args.case_timeout
             counts = {}
             try:
-                run_script('convert_case.py', [case_list, converted, name], deadline)
+                if 'selection_error' in case:
+                    return None, None, f"selection: {case['selection_error']}", counts
+                command = [case_list, converted, name]
+                if keep_tests:
+                    if name not in ordinary_rows:
+                        raise ValueError('matching ordinary task is unavailable')
+                    command = ['--keep-tests', *command, ordinary_store, args.rank_pool, args.split_index,
+                               '--case-timeout', str(args.case_timeout), '--run-timeout', str(args.run_timeout)]
+                run_script('convert_case.py', command, deadline)
                 folder = converted / name
                 conversion = json.loads((folder / 'status.json').read_text(encoding='utf-8'))
                 counts = {k: conversion[k] for k in ('collected', 'visible_not_passed', 'green', 'suite_seconds') if k in conversion}
                 if conversion['status'] != 'task ready':
                     return None, None, f'conversion: {conversion["status"]}', counts
                 stage, store = 'packing', work / 'store'
-                row, = pt.pack(folder, store)
-                stage = 'environment build'
-                run_script('build_envs.py', [store / 'tasks'], deadline, env=dict(os.environ, UV_VENV_RELOCATABLE='1'))
+                if keep_tests:
+                    ordinary = ordinary_store / 'tasks' / name, ordinary_rows[name]
+                    counts['kept_test_measurements'] = conversion['kept_test_measurements']
+                    row, = pt.pack(folder, store, ordinary=ordinary)
+                else:
+                    row, = pt.pack(folder, store)
+                    stage = 'environment build'
+                    run_script('build_envs.py', [store / 'tasks'], deadline, env=dict(os.environ, UV_VENV_RELOCATABLE='1'))
                 stage, task = 'validation', store / 'tasks' / name
                 accepted, status = validate_case(row, case, task, deadline, args.run_timeout)
                 if not accepted:
@@ -208,7 +261,11 @@ def batch(args):
                 stage = 'labelling'
                 if time.monotonic() >= deadline:
                     raise TimeoutError('case time limit reached')
-                label = task_label(case, row, task, conversion, work, deadline)
+                if keep_tests:
+                    label = dict(id=name, repo=case['repo'], held_out=False, kind='covered', kept_tests=True, category='covered',
+                                 **{k: v for k, v in counts.items() if k != 'kept_test_measurements'})
+                else:
+                    label = task_label(case, row, task, conversion, work, deadline)
                 stage = 'portable pack'
                 portable_paths(task)
                 stage = 'publishing'
@@ -249,6 +306,11 @@ def main():
     prepare.add_argument('rows', type=Path)
     prepare.add_argument('output', type=Path)
     rc.add_selection_arguments(prepare)
+    prepare.add_argument('--keep-tests', action='store_true')
+    prepare.add_argument('--rank-pool', type=Path)
+    prepare.add_argument('--split-index', type=Path)
+    prepare.add_argument('--ordinary-store', type=Path)
+    prepare.add_argument('--dry-run', action='store_true')
     check = commands.add_parser('validate', help='record the accepted IDs from a packed store with built environments')
     check.add_argument('cases', type=Path, help='private case list from rebench_cases.py')
     check.add_argument('store', type=Path)
@@ -260,7 +322,17 @@ def main():
     args = parser.parse_args()
     if min(args.jobs, args.case_timeout, args.run_timeout) < 1:
         parser.error('jobs and timeouts must be positive')
+    if args.command == 'batch':
+        if (args.keep_tests or args.dry_run or args.rank_pool or args.split_index) and not (
+                args.rank_pool and args.split_index and args.limit > 0):
+            parser.error('ranked preparation requires a positive limit, --rank-pool, and --split-index')
+        if args.keep_tests and not (args.dry_run or args.ordinary_store):
+            parser.error('--keep-tests requires --ordinary-store for replay')
     try:
+        if args.command == 'batch' and args.dry_run:
+            selected = rc.ranked_training_pool(args.rank_pool, args.split_index)[:args.limit]
+            print(json.dumps({'selected': len(selected), 'ids': [row['id'] for row in selected]}))
+            return
         stats = batch(args) if args.command == 'batch' else validate(args)
     except (OSError, ValueError) as error:
         parser.error(str(error))

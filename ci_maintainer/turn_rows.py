@@ -4,7 +4,7 @@ import random
 import subprocess
 from collections import Counter, defaultdict
 from functools import cache
-from itertools import islice
+from itertools import chain, islice
 from pathlib import Path
 
 from ci_maintainer import replay_suite
@@ -202,6 +202,7 @@ def main():
     parser.add_argument('--former-check-manifest', type=Path)
     parser.add_argument('--reassigned-manifest', type=Path)
     parser.add_argument('--covered-replays', type=Path)
+    parser.add_argument('--farm-state', type=Path)
     args = parser.parse_args()
     receipts = {}
     if args.covered_replays:
@@ -243,6 +244,19 @@ def main():
     grpo_ids = {k for k, label in labels.items() if label['group'] == 'grpo'}
     if any(repository_key(labels[k]['repo']) in held for k in grpo_ids):
         raise ValueError('validation and GRPO repositories overlap')
+    farm_tasks, farm_sessions = {}, []
+    if args.farm_state:
+        from ci_maintainer.kept_farm import load_farm_sessions
+        farm_tasks, farm_labels, farm_sessions = load_farm_sessions(args.farm_state)
+        for k in farm_tasks:
+            label = farm_labels[k]
+            if (k in tasks or k in SEALED_CHECK_SPEED or k in grpo_ids or
+                    (k in labels and labels[k]['group'] != 'not_used') or not supervised(label)):
+                raise ValueError(f'{k}: farm PR overlaps a reserved split')
+            if repository_key(label['repo']) in held:
+                continue
+            tasks[k], labels[k] = farm_tasks[k], label
+            provenance[k] = ('hf-job', [label['admission_commit']])
     env = MaintainerEnvironment(system_prompt=maintainer_prompt('monitored', 30, 180),
                                 sandbox_backend='local', reasoning_effort='low', max_turns=30)
     try:
@@ -250,14 +264,18 @@ def main():
     finally:
         env.close()
     eligible = []
-    for s in jsonl(args.sessions):
+    for s, farm in chain(((s, False) for s in jsonl(args.sessions)), ((s, True) for s in farm_sessions)):
         k = s['id']
+        if (k in farm_tasks) != farm:
+            raise ValueError(f'{k}: farm sessions must come from the prepared farm state')
+        if farm and k not in tasks:
+            continue
         if k in grpo_ids and k not in tasks:
             continue
         admission = s.get('admission_commit', s['commit'])
         if (k not in tasks or admission not in provenance[k][1] or not runtime_is_admitted(admission, s['commit'])
                 or s['network']!='monitored'
-                or (former is not None and s.get('runner_kind') != provenance[k][0])
+                or ((former is not None or farm) and s.get('runner_kind') != provenance[k][0])
                 or s['reasoning_effort']!='low' or s['tools']!=tools or s['messages'][0]!={'role':'system','content':prompt}):
             raise ValueError(f'{k}: session does not match the frozen SFT sweep and harness')
         if s.get('session_id') in receipts:
@@ -279,17 +297,25 @@ def main():
         rows = list(session_turns(s,measure))
         repo = labels[k]['repo']
         for row in rows:
+            if args.farm_state:
+                row['kept_tests'] = k in farm_tasks
             row.update(repo=repo,category=demonstrated_kind(s, categories[k]),tools=json.dumps(row['tools'],ensure_ascii=False))
         if rows:
             pools['test' if repository_key(repo) in held else 'train'].append(rows)
     training = pools['train']
-    order = training_order([part[0]['category'] for part in training], args.seed)
+    kinds = [part[0]['category'] for part in training]
+    order = training_order(kinds, args.seed)
+    if args.farm_state:
+        from ci_maintainer.farm_order import farm_order
+        order = farm_order(order, kinds, [part[0]['kept_tests'] for part in training])
     if not pools['test']:
         raise ValueError('no validation sessions')
     samples = {'train':[r for i in order for r in training[i]],'test':[r for part in pools['test'] for r in part]}
     from datasets import Features, Value
     features = Features({k:Value('string' if k not in ('seed','turn','tokens') else 'int64') for k in
                          ('id','task_id','seed','turn','source','reasoning_effort','messages','tools','tokens','repo','category')})
+    if args.farm_state:
+        features['kept_tests'] = Value('bool')
     dataset = DatasetDict({k:Dataset.from_list([dict(r,messages=json.dumps(r['messages'],ensure_ascii=False)) for r in part],
                                                 features=features) for k,part in samples.items()})
     dataset.save_to_disk(str(args.output))
@@ -297,6 +323,7 @@ def main():
     print(json.dumps({'covered_verifier_sha256s': sorted(verifiers), 'admitted_prs': len(tasks), 'validation_prs': validation,
                       'sessions_passing_provenance': len(eligible),
                       'train_session_showings': Counter(training[i][0]['category'] for i in order),
+                      **({'kept_test_session_showings': sum(training[i][0]['kept_tests'] for i in order)} if args.farm_state else {}),
                       'train_max_session_showings': max(Counter(order).values()),
                       'splits': {name: {'sessions_with_rows': len(pools[name]),
                                        'unique_turns': sum(map(len, pools[name])),

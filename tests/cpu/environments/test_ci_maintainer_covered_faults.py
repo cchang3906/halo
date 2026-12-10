@@ -62,7 +62,7 @@ def test_one_piece_mutation_and_private_control(tmp_path):
     assert set(renamed) == {"lib.py"} and "_thing" not in renamed["lib.py"]
 
 
-def check(tmp_path, mutate, *, private=False, shared=False, slow=False):
+def check(tmp_path, mutate, *, private=False, shared=False, slow=False, measurements=None):
     old = "def _parse(x):\n    return x>1\n"
     (tmp_path / "lib.py").write_text(old)
     model = "from lib import _parse\n" if private else "def test_gap(): pass\n"
@@ -103,7 +103,7 @@ def check(tmp_path, mutate, *, private=False, shared=False, slow=False):
             return dict(archived, other="failed" if overlay.get("lib.py") == variant else "passed")
         return archived.copy()
 
-    return cr.audit_session(tmp_path, {"lib.py": old}, row, [candidate], run, ["test_original.py"], archived)
+    return cr.audit_session(tmp_path, {"lib.py": old}, row, [candidate], run, ["test_original.py"], archived, measurements)
 
 
 def test_scoring_positive_and_negative_controls(tmp_path):
@@ -114,6 +114,17 @@ def test_scoring_positive_and_negative_controls(tmp_path):
     assert check(tmp_path, lambda _: "failed", shared=True)["status"] == "no verified catch"
     assert check(tmp_path, lambda _: "failed", slow=True)["scope"] == "benchmark"
     assert check(tmp_path, lambda _: "failed")["scope"] == "repository"
+
+
+def test_only_preconfirmed_catches_skip_running_the_same_fault(tmp_path):
+    measurement = {"fixed_green_twice": True, "faults": [
+        {"file": "lib.py", "sha256": "digest", "status": "caught", "catches": ["original::test_basic"]}]}
+    outcome = check(tmp_path, lambda _: pytest.fail("preconfirmed fault was executed"), measurements=measurement)
+    assert outcome == {"status": "no verified catch", "already detected at packing": 1}
+    for override in ({"file": "other.py"}, {"sha256": "different"}, {"catches": []}, {"status": "inconclusive"}):
+        changed = dict(measurement, faults=[dict(measurement["faults"][0], **override)])
+        assert check(tmp_path, lambda _: "failed", measurements=changed)["status"] == "incremental catch"
+    assert check(tmp_path, lambda _: "failed", measurements=dict(measurement, fixed_green_twice=False))["status"] == "incremental catch"
 
 
 def test_missing_collection_is_inconclusive():

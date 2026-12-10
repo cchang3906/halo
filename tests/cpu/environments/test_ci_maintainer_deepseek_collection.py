@@ -925,8 +925,8 @@ def test_versioned_release_rejects_replaced_frozen_list(release):
         collection.verify_release(release, release, sweeps, tasks, trial, "full")
 
 
-@pytest.mark.parametrize("correction", [False, True])
-def test_worker_archives_the_unreasoned_tool_call_and_closing_reply(tmp_path, monkeypatch, correction):
+@pytest.mark.parametrize(("correction", "farm_edit"), [(False, False), (True, False), (False, True)])
+def test_worker_archives_the_unreasoned_tool_call_and_closing_reply(tmp_path, monkeypatch, correction, farm_edit):
     pytest.importorskip("torch")
     from ci_maintainer.collection import runner
     from halo.environments.episodes.messages import Message
@@ -950,12 +950,14 @@ def test_worker_archives_the_unreasoned_tool_call_and_closing_reply(tmp_path, mo
     async def play(env, prompt, ctx, effort, turn, rollout, **kwargs):
         messages = [Message("system", "system"), Message("user", prompt)]
         first = await turn([msg.to_dict() for msg in messages], limits, effort)
-        messages.extend([Message("assistant", "", tool_calls=first.tool_calls),
+        messages.extend([Message("assistant", "Checking files." if farm_edit else "", tool_calls=first.tool_calls),
                          Message("tool", "tests", name="list_files", tool_call_id="call-1")])
         second = await turn([msg.to_dict() for msg in messages], limits, effort)
         messages.append(Message("assistant", second.text, thinking=second.reasoning))
         grade = {"network_trace_missing": False, "network_use": [], "verdict": "covered", "train_reward": 1,
                      "reviewed_cover": True}
+        if farm_edit:
+            grade.update(verdict="no catch", train_reward=0, reviewed_cover=False)
         traj = SimpleNamespace(messages=messages, info={runner.COMPLETED_KEY: True, "grade": grade},
                                total_reward=1, done=True, truncated=False, reasoning_effort="low", episode_invalid=False)
         return SimpleNamespace(trajectory=traj, turns=[first, second], generated=14, lost_turn=None)
@@ -964,6 +966,13 @@ def test_worker_archives_the_unreasoned_tool_call_and_closing_reply(tmp_path, mo
     measure = SimpleNamespace(measure=lambda *a: {"gemma_prefix_matches": True, "gemma_row_tokens": 31})
     plan = {"check": "C", "commit": "a" * 40, "runner_kind": "modal-cpu", "collector_sha256": "collector",
                 "sweep": {"stage": "check"}}
+    if farm_edit:
+        plan["sweep"]["stage"] = "kept-farm"
+        def judge(env, key, futures, tests, grade, deadline):
+            assert key == "case" and grade["verdict"] == "no catch"
+            return dict(grade, verdict="catch", train_reward=1, clean_caught={"benchmark": True},
+                        covered_edit={"status": "incremental catch"})
+        monkeypatch.setattr(runner, "check_closed", judge)
     case = collection.session("case", "covered", 0, {"archive": "archive"})
     prefix = None
     if correction:
@@ -979,6 +988,8 @@ def test_worker_archives_the_unreasoned_tool_call_and_closing_reply(tmp_path, mo
     assert record["reasoning_valid"] and not record["all_turns_reasoning"] and record["builder_eligible_turns"] == (1 if correction else 2)
     archived = json.loads(gzip.decompress((tmp_path / "deepseek" / (case["session_id"] + ".json.gz")).read_bytes()))
     assert archived["messages"][2]["tool_calls"] == action
+    if farm_edit:
+        assert archived["credits"]["covered"] and archived["grade"]["covered_edit"]["seconds"] >= 0
     if correction:
         assert archived["messages"][2]["replayed_student"] and archived["student_turns_replayed"] == 1
         assert len(archived["turn_stats"]) == 1

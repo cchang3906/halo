@@ -33,7 +33,7 @@ def overlay(base, future, paths=None, exclude=()):
     return {**{r.as_posix(): (future / r).read_text(encoding='utf-8') for r in changed}, **{r.as_posix(): None for r in gone}}
 
 
-def folder(case, out, outcomes, spec):
+def folder(case, out, outcomes, spec, *, ordinary_task=None):
     cc.check_checkout(case / 'B')
     python = json.loads((case / 'status.json').read_text(encoding='utf-8'))['python']
     task = out / 'tasks' / case.name
@@ -41,18 +41,23 @@ def folder(case, out, outcomes, spec):
         task.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=task.parent, prefix='.pack-') as private:
             staged = Path(private) / task.name
-            shutil.copytree(case / 'B', staged / 'B', symlinks=True, ignore=shutil.ignore_patterns('__pycache__'))
-            shutil.copy2(case / 'lock.txt', staged / 'lock.txt')
-            shutil.copy2(outcomes, staged / 'base-outcomes.json')
-            fields = ('package', 'source_dir', 'env', 'install', 'suite_seconds', 'requires_readonly_environment', 'collect_at_build')
-            (staged / 'task.json').write_text(json.dumps({k: spec[k] for k in fields if k in spec}), encoding='utf-8')
-            (staged / '.python-version').write_text(python + '\n', encoding='utf-8')
-            extra = ''.join(f' {k}={shlex.quote(v)}' for k, v in spec.get('env', {}).items())
-            (staged / 'activate').write_text(ACTIVATE.format(source_dir=spec.get('source_dir', ''), extra=extra), encoding='utf-8')
+            ignore = shutil.ignore_patterns('__pycache__') if ordinary_task is None else None
+            shutil.copytree(case / 'B', staged / 'B', symlinks=True, ignore=ignore)
+            if ordinary_task is not None:
+                for name in ('lock.txt', 'base-outcomes.json', 'task.json', '.python-version', 'activate'):
+                    shutil.copy2(ordinary_task / name, staged / name)
+            else:
+                shutil.copy2(case / 'lock.txt', staged / 'lock.txt')
+                shutil.copy2(outcomes, staged / 'base-outcomes.json')
+                fields = ('package', 'source_dir', 'env', 'install', 'suite_seconds', 'requires_readonly_environment', 'collect_at_build')
+                (staged / 'task.json').write_text(json.dumps({k: spec[k] for k in fields if k in spec}), encoding='utf-8')
+                (staged / '.python-version').write_text(python + '\n', encoding='utf-8')
+                extra = ''.join(f' {k}={shlex.quote(v)}' for k, v in spec.get('env', {}).items())
+                (staged / 'activate').write_text(ACTIVATE.format(source_dir=spec.get('source_dir', ''), extra=extra), encoding='utf-8')
             staged.rename(task)
 
 
-def pack(case, out):
+def pack(case, out, *, ordinary=None):
     spec = json.loads((case / 'task.json').read_text(encoding='utf-8'))
     paths = list(map(Path, spec['recent_changes'])) if spec.get('cut_pr') else None
     groups = [[group] if isinstance(group, str) else group for group in spec['breaking']]
@@ -75,7 +80,19 @@ def pack(case, out):
             prompt = rs.current_request(prompt + PR_REVIEW)
     elif spec.get('recent_changes'):
         prompt += RECENT.format(files='\n'.join(f'- {f}' for f in spec['recent_changes']))
-    folder(case, out, case / 'base-outcomes.json', spec)
+    measurements = spec.get('kept_test_measurements')
+    original_task = None
+    if measurements is not None:
+        if ordinary is None:
+            raise ValueError('kept-tests packing requires the matching ordinary task and prompt')
+        original_task, original_row = ordinary
+        future, = futures
+        rs.compare_visible(original_task / 'B', case / 'B', rs.current_request(original_row['prompt']),
+                           rs.current_request(prompt), measurements['pr_test_paths'])
+        prompt = original_row['prompt']
+        future['kept_tests'] = True
+        future['kept_test_measurements'] = measurements
+    folder(case, out, case / 'base-outcomes.json', spec, ordinary_task=original_task)
     return [dict(id=case.name, prompt=prompt, answer=json.dumps(futures))]
 
 

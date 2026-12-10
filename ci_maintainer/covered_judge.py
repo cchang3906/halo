@@ -40,7 +40,6 @@ def check_closed(env, task_id, futures, tests, grade, deadline):
     task = Path(env._folder(task_id))
     base = task / "B"
     archive = json.loads((task / "base-outcomes.json").read_bytes())
-    reference = grade_collection.replay_outcomes(archive)
     if not tests or set(tests) != set(grade.get("tests", ())):
         return grade_receipt(grade, {"status": "inconclusive", "reason": "missing final test snapshot"})
     targets = test_targets(tests, set(replay_suite.files(base)))
@@ -51,6 +50,8 @@ def check_closed(env, task_id, futures, tests, grade, deadline):
                for name in ("replay_suite.py", "grade_collection.py")}
     receipts = []
     for future in breaks:
+        baseline = future.get("kept_test_measurements", {}).get("base_outcomes", archive)
+        reference = grade_collection.replay_outcomes(baseline)
         parent = future["files"]
         packed = future.get("fault_bank")
         candidates = (covered_faults.bank(base, parent) if packed is None
@@ -61,7 +62,7 @@ def check_closed(env, task_id, futures, tests, grade, deadline):
         try:
             scope = future.get("benchmark_scope")
             if scope is None:
-                scope = archived_scope(base, archive)
+                scope = archived_scope(base, baseline)
         except ValueError as exc:
             receipts.append({"status": "inconclusive", "reason": str(exc)})
             continue
@@ -100,7 +101,8 @@ def check_closed(env, task_id, futures, tests, grade, deadline):
             else:
                 result = covered_replay.benchmark_edit(base, parent, tests, targets, grade["clean_tests"],
                                                        candidates, run, scope, reference,
-                                                       grade.get("renumbered_cases", {}) | grade.get("changed_cases", {}))
+                                                       grade.get("renumbered_cases", {}) | grade.get("changed_cases", {}),
+                                                       future.get("kept_test_measurements"))
         except MonitorFailure as exc:
             return {**grade, **exc.args[0], "covered_edit": {"status": "inconclusive", "reason": "network guard"}}
         except TimeoutError:

@@ -75,7 +75,9 @@ def _grade(spec, plugins):
     base, work = task / 'B', session / '.grade'
     facts = json.loads((task / 'task.json').read_text(encoding='utf-8'))
     rs.check_runtime(task / 'env', facts)
-    reference = json.loads((task / 'base-outcomes.json').read_text(encoding='utf-8'))
+    kept = next((f['kept_test_measurements'] for f in spec.get('futures', ()) if f.get('kept_tests') is True), None)
+    reference = (kept['base_outcomes'] if kept is not None
+                 else json.loads((task / 'base-outcomes.json').read_text(encoding='utf-8')))
     base_files, session_files = set(rs.files(base)), set(rs.files(session))
 
     def differs(rel):

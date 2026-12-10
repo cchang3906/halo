@@ -13,6 +13,7 @@ from jinja2.exceptions import TemplateError
 
 from ci_maintainer.choice_report import mean, outcome_counts, paid
 from ci_maintainer.choice_split import CHOICE_KINDS, choice_kind
+from ci_maintainer.covered_judge import check_closed
 from ci_maintainer.environment import MaintainerEnvironment, preserve_grading_input, successful_grade
 from ci_maintainer.replay_suite import writable_test
 from ci_maintainer.session_archive import hidden_literals
@@ -247,6 +248,12 @@ async def trial_episode(plan, item, row, arm, rollout, env, client, tools, tasks
                         replay_state.update(active=False, checked=True, edited=False)
         trajectory = played.trajectory
         grade = trajectory.info.get("grade") or {}
+        if plan["sweep"]["stage"] == "kept-farm" and grade.get("verdict") == "no catch" and not trajectory.episode_invalid:
+            started = time.monotonic()
+            grade = await asyncio.to_thread(check_closed, env, key, json.loads(row["answer"]),
+                                            trajectory.info.get("tests"), grade, started + protocol.SESSION_SECONDS)
+            if "covered_edit" in grade:
+                grade["covered_edit"]["seconds"] = round(time.monotonic() - started, 3)
         wire = serialize_trajectory(trajectory, include_reasoning=True)
         wire.pop("info")
         replies = {m.tool_call_id: m.content for m in trajectory.messages if m.role == "tool"}
@@ -334,7 +341,15 @@ async def trial_episode(plan, item, row, arm, rollout, env, client, tools, tasks
                       E5_no_flagged_network=bool(clean_network and not grade["network_use"]),
                       refused_outside_write=bool(trajectory.info.get("refused_outside_write")),
                       episode_invalid_reason=trajectory.info.get(EPISODE_INVALID_REASON_KEY))
-        def measured(candidate, _tools):
+        def measured(candidate, offered):
+            if not candidate[-1].get("tool_calls"):
+                try:
+                    closing = gemma_rows.measure(candidate[:-1], candidate[-1], offered)
+                except (ValueError, TypeError, KeyError, TemplateError):
+                    return None
+                if closing.get("gemma_prefix_matches") or closing.get("approved_empty_thought_prefix"):
+                    return closing["gemma_row_tokens"]
+                return None
             index = positions[len(candidate) - 1]
             trace = traces[index]
             if (trace["T1_gemma_prefix_approved"] and trace["T5_at_most_4000_reasoning"]
