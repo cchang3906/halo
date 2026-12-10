@@ -149,6 +149,13 @@ def test_frozen_packet_requires_a_stable_capped_suite_and_a_historical_witness(t
     other_row, other_label = dict(row, id=other_key), dict(label, id=other_key)
     (other / "train-tasks.jsonl").write_text(json.dumps(other_row) + "\n")
     (other / "labels.jsonl").write_text(json.dumps(other_label) + "\n")
+    import tarfile
+    release_archive = other / "release.tgz"
+    with tarfile.open(release_archive, "w:gz") as archive:
+        for path in ("train-tasks.jsonl", "labels.jsonl", "tasks"):
+            archive.add(other / path, arcname=path)
+    (other / "archive-sha256.json").write_text(json.dumps(
+        {"file": release_archive.name, "sha256": kept_farm.digest(release_archive)}))
     combined = tmp_path / "combined"
     with pytest.raises(ValueError, match="duplicate PR across farm inputs"):
         kept_farm.freeze(combined, batch, [label], [], [(batch, [label])])

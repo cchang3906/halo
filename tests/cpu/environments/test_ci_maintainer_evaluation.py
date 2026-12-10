@@ -14,7 +14,7 @@ import pytest
 from openai import AsyncOpenAI
 
 from ci_maintainer import eval as evaluation
-from ci_maintainer import final_sample, sweep_admission
+from ci_maintainer import final_sample, modal_final, sweep_admission
 from halo.environments.protocols.native_tool_use import NativeToolUseEnvironment
 from halo.environments.rollout_config import RolloutConfig
 from halo.environments.tools.definitions import NativeTool, NativeToolRegistry
@@ -28,6 +28,35 @@ def test_eval_preflight_checks_the_loaded_request_path(monkeypatch, tmp_path):
     monkeypatch.setattr(evaluation.eval_runner, "__file__", str(tmp_path / "eval_runner.py"))
     with pytest.raises(SystemExit, match="submission checkout first"):
         evaluation.score(["--model", "fixture", "--seed", "1", "--dataset", str(tmp_path / "absent.jsonl")])
+
+
+def test_final_modal_launcher_has_one_private_volume(monkeypatch):
+    modal = MagicMock()
+    image = modal.Image.from_id.return_value
+    image.add_local_dir.return_value = image.add_local_file.return_value = image
+    worker = modal.App.return_value.function.return_value.return_value
+    worker.remote.return_value = {"sessions": 96}
+    monkeypatch.setitem(sys.modules, "modal", modal)
+    monkeypatch.setattr(sys, "argv", ["modal_final", "--volume", "fixture", "--base-url", "local",
+                                      "--model", "model", "--seed", "11"])
+    modal_final.main()
+    modal.Volume.from_name.assert_called_once_with("fixture", create_if_missing=False)
+    options = modal.App.return_value.function.call_args.kwargs
+    assert options["volumes"] == {"/root/ci-final-release": modal.Volume.from_name.return_value}
+    assert options["retries"] == 0 and options["timeout"] == 7200
+    worker.remote.assert_called_once_with("model", "local", 11)
+
+
+def test_private_mount_refuses_accessible_or_public_release(monkeypatch, tmp_path):
+    with pytest.raises(RuntimeError, match="private mount"):
+        modal_final.require_private_mount(tmp_path)
+    runner = MagicMock(return_value=SimpleNamespace(returncode=0))
+    monkeypatch.setattr(modal_final.subprocess, "run", runner)
+    with pytest.raises(RuntimeError, match="sandbox user"):
+        modal_final.require_private_mount(Path("/root/ci-final-release"))
+    runner.return_value.returncode = 1
+    modal_final.require_private_mount(Path("/root/ci-final-release"))
+    assert runner.call_args.args[0][-3:] == ["test", "-x", "/root/ci-final-release"]
 
 
 def cohort(kinds):
@@ -368,6 +397,7 @@ def test_modal_worker_builds_partial_cohort_checks_survivors_and_returns_no_name
             json.dumps({"row": {"id": key}, "category": kind, "stage": "final"})
         )
     monkeypatch.setattr(final_sample, "REMOTE", str(remote))
+    monkeypatch.setattr(final_sample, "require_private_mount", lambda path: path == mount or pytest.fail("wrong mount"))
     monkeypatch.setattr(final_sample, "MOUNT", mount)
     monkeypatch.setattr(final_sample, "OUTPUT", output)
     checked = []

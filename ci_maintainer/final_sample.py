@@ -13,6 +13,7 @@ from ci_maintainer.choice_split import CATEGORIES, rank
 from ci_maintainer.collection.hosts import MODAL_IMAGE
 from ci_maintainer.collection.prepare import prepare_visible
 from ci_maintainer.collection.protocol import MOUNT, OUTPUT, digest
+from ci_maintainer.modal_final import require_private_mount
 from ci_maintainer.sweep_admission import verify_evaluation_roster
 
 SAMPLE_COUNTS = {"needs_test": 6, "speed": 2, "covered": 2}
@@ -90,6 +91,7 @@ def measure(selected):
     with open(os.devnull, "w") as sink, redirect_stdout(sink), redirect_stderr(sink):
         try:
             Path(REMOTE).parent.chmod(0o700)
+            require_private_mount(MOUNT)
             checks = import_module("ci_maintainer.known_answers")
             if not all(Path(module.__file__).is_relative_to(source) for module in (checks, import_module("halo"))):
                 raise RuntimeError("Scripted checks did not load the staged checkout")

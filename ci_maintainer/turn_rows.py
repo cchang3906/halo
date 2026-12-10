@@ -215,7 +215,7 @@ def main():
     parser.add_argument('--former-check-manifest', type=Path)
     parser.add_argument('--reassigned-manifest', type=Path)
     parser.add_argument('--covered-replays', type=Path)
-    parser.add_argument('--farm-state', type=Path)
+    parser.add_argument('--farm-state', type=Path, action='append', default=[])
     args = parser.parse_args()
     receipts = {}
     if args.covered_replays:
@@ -259,10 +259,14 @@ def main():
     if any(repository_key(labels[k]['repo']) in held for k in grpo_ids):
         raise ValueError('validation and GRPO repositories overlap')
     farm_tasks, farm_sessions = {}, []
-    if args.farm_state:
+    for state in args.farm_state:
         from ci_maintainer.kept_farm import load_farm_sessions
-        farm_tasks, farm_labels, farm_sessions = load_farm_sessions(args.farm_state)
-        for k in farm_tasks:
+        members, farm_labels, sessions = load_farm_sessions(state)
+        if farm_tasks.keys() & members.keys():
+            raise ValueError('duplicate PR across farm states')
+        farm_tasks.update(members)
+        farm_sessions.extend(sessions)
+        for k in members:
             label = farm_labels[k]
             if (k in tasks or k in SEALED_CHECK_SPEED or k in grpo_ids or
                     (k in labels and labels[k]['group'] != 'not_used') or not supervised(label)):

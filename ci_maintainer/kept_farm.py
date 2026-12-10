@@ -4,6 +4,7 @@ import json
 import os
 import re
 import tarfile
+from contextlib import ExitStack
 from pathlib import Path
 
 from . import rebench_cases as rc
@@ -58,6 +59,47 @@ def selected_ids(ranked, ids):
     return [row for row in ranked if row["id"] in chosen]
 
 
+def pack_archived_release(batch, keys, task_dir):
+    receipt = read(batch / "archive-sha256.json")
+    source = batch / receipt["file"]
+    if source.parent != batch or digest(source) != receipt["sha256"]:
+        raise ValueError("rebuilt farm release differs from its archive receipt")
+    roots = {key: set() for key in keys}
+    metadata = set()
+    outputs = {}
+    with tarfile.open(source, "r|gz") as archive, ExitStack() as stack:
+        for member in archive:
+            if member.name in ("train-tasks.jsonl", "labels.jsonl"):
+                if member.name in metadata or not member.isfile() or archive.extractfile(member).read() != (batch / member.name).read_bytes():
+                    raise ValueError("farm release metadata differs from its archive")
+                metadata.add(member.name)
+            prefix, _, path = member.name.partition("/")
+            key, _, name = path.partition("/")
+            if prefix != "tasks" or key not in roots or not name:
+                continue
+            top, slash, _ = name.partition("/")
+            if top not in PORTABLE or (slash and top != "B"):
+                continue
+            if not slash:
+                if top in roots[key] or (not member.isdir() if top == "B" else not member.isfile()):
+                    raise ValueError(f"{key}: invalid packet entry {top}")
+                roots[key].add(top)
+            if key not in outputs:
+                outputs[key] = stack.enter_context(tarfile.open(task_dir / (key + ".tgz"), "x:gz"))
+            data = archive.extractfile(member) if member.isfile() else None
+            member.name = name
+            member.pax_headers.pop("path", None)
+            if member.islnk():
+                target = f"tasks/{key}/"
+                if not member.linkname.startswith(target):
+                    raise ValueError(f"{key}: hard link outside task")
+                member.linkname = member.linkname.removeprefix(target)
+                member.pax_headers.pop("linkpath", None)
+            outputs[key].addfile(member, data)
+    if len(metadata) != 2 or any(v != set(PORTABLE) for v in roots.values()):
+        raise ValueError("missing portable entry in rebuilt farm archive")
+
+
 def freeze(state, batch, ranked, budgets, additional=()):
     rows, labels, folders, selected = {}, {}, {}, []
     for release, entries in [(batch, ranked), *additional]:
@@ -101,10 +143,16 @@ def freeze(state, batch, ranked, budgets, additional=()):
     manifest.with_suffix(".sweep.json").write_bytes(encoded(doc))
     task_dir = state / "tasks"
     task_dir.mkdir()
+    for release, entries in [(batch, ranked), *additional]:
+        if (release / "archive-sha256.json").is_file():
+            pack_archived_release(release, [r["id"] for r in entries], task_dir)
     packet_hashes = {}
     for key in members:
         folder = folders[key]
         packet = task_dir / (key + ".tgz")
+        if packet.exists():
+            packet_hashes[key] = digest(packet)
+            continue
         with tarfile.open(packet, "x:gz", dereference=False) as archive:
             for name in PORTABLE:
                 entry = folder / name
