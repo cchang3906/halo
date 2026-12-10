@@ -18,7 +18,18 @@ MAX_TARGET_REASONING_TOKENS = 4000
 MAX_SESSION_SHOWINGS = 3
 
 
-def training_order(categories, seed):
+def training_order(categories, seed, kept_tests=None):
+    if kept_tests and any(kept_tests):
+        from ci_maintainer.farm_order import farm_order
+        ordinary = [i for i, kept in enumerate(kept_tests) if not kept]
+        kinds = [categories[i] for i in ordinary]
+        if len(set(kinds)) == 2:
+            order = [ordinary[i] for i in training_order(kinds, seed)]
+            order.extend(i for i, kept in enumerate(kept_tests) if kept)
+            random.Random(seed).shuffle(order)
+        else:
+            order = training_order(categories, seed)
+        return farm_order(order, categories, kept_tests)
     order = balanced_order(categories, seed)
     if max(Counter(order).values()) <= MAX_SESSION_SHOWINGS:
         return order
@@ -304,10 +315,8 @@ def main():
             pools['test' if repository_key(repo) in held else 'train'].append(rows)
     training = pools['train']
     kinds = [part[0]['category'] for part in training]
-    order = training_order(kinds, args.seed)
-    if args.farm_state:
-        from ci_maintainer.farm_order import farm_order
-        order = farm_order(order, kinds, [part[0]['kept_tests'] for part in training])
+    flags = [part[0]['kept_tests'] for part in training] if args.farm_state else None
+    order = training_order(kinds, args.seed, flags)
     if not pools['test']:
         raise ValueError('no validation sessions')
     samples = {'train':[r for i in order for r in training[i]],'test':[r for part in pools['test'] for r in part]}

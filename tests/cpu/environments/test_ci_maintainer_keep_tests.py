@@ -85,7 +85,21 @@ def test_rank_and_attempt_selection():
     assert all(r["session_id"] != f["session_id"] for r, f in zip(retries, first))
 
 
-def test_frozen_packet_binds_measurements_without_an_admission_threshold(tmp_path):
+@pytest.mark.parametrize("farmed", [27, 40, 57, 80])
+def test_farm_pool_preserves_the_ordinary_training_schedule(farmed):
+    from collections import Counter
+    from ci_maintainer.turn_rows import training_order
+    kinds = ["needs_test"] * 140 + ["covered"] * 19
+    baseline = Counter(training_order(kinds, 42))
+    flags = [False] * len(kinds) + [True] * farmed
+    order = training_order(kinds + ["covered"] * farmed, 42, flags)
+    assert Counter(i for i in order if not flags[i]) == baseline
+    assert sum(baseline[i] for i in range(140, 159)) == 57
+    visits = [i for i in order if flags[i]]
+    assert len(visits) == len(set(visits)) == min(farmed, 57)
+
+
+def test_frozen_packet_requires_a_green_suite_and_a_historical_witness(tmp_path):
     key = "fixture__example-1"
     batch = tmp_path / "batch"
     task = batch / "tasks" / key
@@ -93,14 +107,26 @@ def test_frozen_packet_binds_measurements_without_an_admission_threshold(tmp_pat
     for name in kept_farm.PORTABLE[1:]:
         (task / name).write_text("ordinary content")
     pin = kept_tests.replay_commit()
-    proof = dict(fixed_green_twice=False, p_fails_visible=None, base_outcomes={}, bank_size=1, misses=0, unknown=1,
+    witness = "test_example::test_value"
+    proof = dict(fixed_green_twice=True, p_fails_visible=True, base_outcomes={witness: "passed"}, bank_size=1, misses=0, unknown=1,
                  faults=[dict(status="inconclusive")], replay_commit=pin, verifier_sha256="1" * 64)
     row = dict(id=key, prompt="ordinary question", answer=json.dumps([dict(
-        name="P", reproduces="P", files={}, caught_by_suite=True, kept_tests=True, kept_test_measurements=proof)]))
+        name="P", reproduces="P", files={}, caught_by_suite=True, suite_catches=[witness], kept_tests=True, kept_test_measurements=proof)]))
     label = dict(id=key, repo="fixture/example", kept_tests=True, held_out=False, kind="covered")
     (batch / "train-tasks.jsonl").write_text(json.dumps(row) + "\n")
     (batch / "labels.jsonl").write_text(json.dumps(label) + "\n")
     state = tmp_path / "state"
+    for green, parent, witnesses in ((False, True, [witness]), (None, True, [witness]), (True, False, []),
+                                     (True, None, []), (True, True, []), (True, True, ["absent"])):
+        future, = json.loads(row["answer"])
+        future["kept_test_measurements"].update(fixed_green_twice=green, p_fails_visible=parent)
+        future["suite_catches"] = witnesses
+        rejected = dict(row, answer=json.dumps([future]))
+        (batch / "train-tasks.jsonl").write_text(json.dumps(rejected) + "\n")
+        with pytest.raises(ValueError, match="green|witness|measurement"):
+            kept_farm.freeze(state, batch, [label], [kept_farm.budget("2", 3)] * 2)
+        assert not state.exists()
+    (batch / "train-tasks.jsonl").write_text(json.dumps(row) + "\n")
     assert kept_farm.freeze(state, batch, [label], [kept_farm.budget("2", 3)] * 2) == [key]
     rows, labels, sessions = kept_farm.load_farm_sessions(state)
     assert rows == {key: row}
