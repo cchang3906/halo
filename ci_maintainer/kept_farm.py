@@ -15,6 +15,7 @@ from .sweep_admission import verify_dataset
 
 STAGE = "kept-farm"
 HOST = "hf-job"
+MAX_FIXED_FAILURES = 5
 PORTABLE = ("B", "activate", "base-outcomes.json", "lock.txt", "task.json", ".python-version")
 
 
@@ -27,11 +28,16 @@ def measured(row):
               "replay_commit", "verifier_sha256"}
     if not fields <= proof.keys() or not isinstance(proof["faults"], list):
         return False
+    outcomes = proof["base_outcomes"]
+    if not isinstance(outcomes, dict):
+        return False
+    failures = sum(value not in ("passed", "skipped") for value in outcomes.values())
+    if failures > MAX_FIXED_FAILURES or proof["fixed_green_twice"] is not (failures == 0):
+        return False
     statuses = [fault["status"] for fault in proof["faults"]]
     witnesses = futures[0].get("suite_catches")
-    return (proof["fixed_green_twice"] is True and proof["p_fails_visible"] is True
-            and isinstance(witnesses, list) and bool(witnesses) and isinstance(proof["base_outcomes"], dict)
-            and all(proof["base_outcomes"].get(node) == "passed" for node in witnesses)
+    return (proof["p_fails_visible"] is True and isinstance(witnesses, list) and bool(witnesses)
+            and all(outcomes.get(node) == "passed" for node in witnesses)
             and set(statuses) <= {"caught", "missed", "inconclusive"}
             and proof["bank_size"] == len(statuses) and proof["misses"] == statuses.count("missed")
             and proof["unknown"] == statuses.count("inconclusive"))
@@ -58,7 +64,7 @@ def freeze(state, batch, ranked, budgets):
     for pool_row in ranked:
         key = pool_row["id"]
         if key not in rows or not measured(rows[key]):
-            raise ValueError(f"{key}: kept-tests admission requires valid measurements, two green runs and a historical witness")
+            raise ValueError(f"{key}: kept-tests admission requires matching fixed runs, at most {MAX_FIXED_FAILURES} failures and a passing historical witness")
         (future,) = json.loads(rows[key]["answer"])
         proof = future["kept_test_measurements"]
         if not all(isinstance(proof[field], str) and re.fullmatch(rf"[0-9a-f]{{{length}}}", proof[field])

@@ -99,7 +99,8 @@ def test_farm_pool_preserves_the_ordinary_training_schedule(farmed):
     assert len(visits) == len(set(visits)) == min(farmed, 57)
 
 
-def test_frozen_packet_requires_a_green_suite_and_a_historical_witness(tmp_path):
+@pytest.mark.parametrize("red_count,accepted", [(0, True), (1, True), (5, True), (6, False)])
+def test_frozen_packet_requires_a_stable_capped_suite_and_a_historical_witness(tmp_path, red_count, accepted):
     key = "fixture__example-1"
     batch = tmp_path / "batch"
     task = batch / "tasks" / key
@@ -108,7 +109,9 @@ def test_frozen_packet_requires_a_green_suite_and_a_historical_witness(tmp_path)
         (task / name).write_text("ordinary content")
     pin = kept_tests.replay_commit()
     witness = "test_example::test_value"
-    proof = dict(fixed_green_twice=True, p_fails_visible=True, base_outcomes={witness: "passed"}, bank_size=1, misses=0, unknown=1,
+    outcomes = {witness: "passed", "test_example::test_skip": "skipped"}
+    outcomes.update({f"test_example::test_red_{i}": ("failed", "error")[i % 2] for i in range(red_count)})
+    proof = dict(fixed_green_twice=red_count == 0, p_fails_visible=True, base_outcomes=outcomes, bank_size=1, misses=0, unknown=1,
                  faults=[dict(status="inconclusive")], replay_commit=pin, verifier_sha256="1" * 64)
     row = dict(id=key, prompt="ordinary question", answer=json.dumps([dict(
         name="P", reproduces="P", files={}, caught_by_suite=True, suite_catches=[witness], kept_tests=True, kept_test_measurements=proof)]))
@@ -116,10 +119,12 @@ def test_frozen_packet_requires_a_green_suite_and_a_historical_witness(tmp_path)
     (batch / "train-tasks.jsonl").write_text(json.dumps(row) + "\n")
     (batch / "labels.jsonl").write_text(json.dumps(label) + "\n")
     state = tmp_path / "state"
-    for green, parent, witnesses in ((False, True, [witness]), (None, True, [witness]), (True, False, []),
-                                     (True, None, []), (True, True, []), (True, True, ["absent"])):
+    green = proof["fixed_green_twice"]
+    for marker, parent, witnesses in ((None, True, [witness]), (not green, True, [witness]), (green, False, [witness]),
+                                      (green, None, []), (green, True, []), (green, True, ["absent"]),
+                                      (green, True, ["test_example::test_skip"])):
         future, = json.loads(row["answer"])
-        future["kept_test_measurements"].update(fixed_green_twice=green, p_fails_visible=parent)
+        future["kept_test_measurements"].update(fixed_green_twice=marker, p_fails_visible=parent)
         future["suite_catches"] = witnesses
         rejected = dict(row, answer=json.dumps([future]))
         (batch / "train-tasks.jsonl").write_text(json.dumps(rejected) + "\n")
@@ -127,6 +132,11 @@ def test_frozen_packet_requires_a_green_suite_and_a_historical_witness(tmp_path)
             kept_farm.freeze(state, batch, [label], [kept_farm.budget("2", 3)] * 2)
         assert not state.exists()
     (batch / "train-tasks.jsonl").write_text(json.dumps(row) + "\n")
+    if not accepted:
+        with pytest.raises(ValueError, match="admission"):
+            kept_farm.freeze(state, batch, [label], [kept_farm.budget("2", 3)] * 2)
+        assert not state.exists()
+        return
     assert kept_farm.freeze(state, batch, [label], [kept_farm.budget("2", 3)] * 2) == [key]
     rows, labels, sessions = kept_farm.load_farm_sessions(state)
     assert rows == {key: row}
