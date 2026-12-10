@@ -88,6 +88,8 @@ def launch_modal(state, plan, files, secrets):
 
 
 def launch(state, repo, bucket, plan, files, *, stage_only=False):
+    if plan["runner_kind"] == "hf-job" and not bucket:
+        raise ValueError("supply --bucket or CI_MAINTAINER_BUCKET before staging a Hugging Face job")
     if (state / "submission.json").exists():
         raise ValueError("a submission for this collection already exists")
     values = credentials(repo)
@@ -138,6 +140,8 @@ def pull(state, repo, bucket, *, status_only=False):
         from huggingface_hub import HfApi
 
         api = HfApi(token=credentials(repo)["HF_TOKEN"])
+        if bucket is None:
+            bucket = job["bucket"]
         if bucket != job["bucket"] or api.bucket_info(bucket).private is not True:
             raise ValueError("trial result bucket differs")
         info = api.inspect_job(job_id=job["id"])

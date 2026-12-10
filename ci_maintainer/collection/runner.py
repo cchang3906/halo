@@ -471,7 +471,7 @@ async def main(plan, tasks):
     rollout = replace(baseline, model_name=protocol.NEBIUS, episode_timeout=protocol.SESSION_SECONDS,
                       capture_token_ids=False, capture_candidate_logprobs=0,
                       capture_routed_experts=False, max_retries=0)
-    cutoff = plan["nebius_dispatch_cutoff_nusd"] if plan["phase"] == "topup" else None
+    cutoff = plan["nebius_dispatch_cutoff_nusd"] if plan["phase"] in ("topup", "extra-covered") else None
     budget = protocol.NebiusBudget(protocol.OUTPUT / "nebius-ledger.jsonl", cap=plan["nebius_cap_nusd"], dispatch_cutoff=cutoff)
     if budget.recovered:
         raise RuntimeError("a previous collection ledger already exists")

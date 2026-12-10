@@ -1,6 +1,7 @@
 import argparse
 import hashlib
 import json
+import os
 import math
 import re
 import subprocess
@@ -8,7 +9,7 @@ import tarfile
 from collections import Counter
 from pathlib import Path
 
-from ci_maintainer.choice_split import CATEGORIES, SEALED_CHECK_SPEED, choice_kind, repository_key
+from ci_maintainer.choice_split import CATEGORIES, REFRAIN_VALIDATION_REPOS, SEALED_CHECK_SPEED, choice_kind, repository_key
 from ci_maintainer.collection import hosts, receipts
 from ci_maintainer.collection.corrections import correction_inputs
 from ci_maintainer.collection.practice import practice_groups
@@ -363,6 +364,23 @@ def topup_tasks(root, tasks, rows, trial, packets, repaired, *, launch=False, tr
     return planned, wave["report"]
 
 
+def extra_covered(tasks, ids, labels, validation):
+    if not ids or len(ids) > LIMIT or len(ids) != len(set(ids)):
+        raise ValueError("provide a nonempty list of unique old-style covered PRs within the wave limit")
+    eligible = {c["id"]: (stage, c) for stage, cases in tasks.items() for c in cases
+                if c["kind"] == "covered" and repository_key(labels[c["id"]]["repo"]) not in validation}
+    if not set(ids) <= eligible.keys():
+        raise ValueError("extra wave includes an ineligible PR or a validation repository")
+    planned = {stage: [] for stage in tasks}
+    for key in ids:
+        stage, case = eligible[key]
+        attempt = session(key, "covered", 5, {"archive": case["archive_sha256"]})
+        if "original_archive_sha256" in case:
+            attempt["original_archive_sha256"] = case["original_archive_sha256"]
+        planned[stage].append(attempt)
+    return planned
+
+
 def run(args):
     root = args.root.resolve()
     base = root / "deepseek-collection"
@@ -372,7 +390,8 @@ def run(args):
     if args.trial_only and (args.phase != "topup" or any((args.launch, args.stage_inputs, args.sessions, args.status, args.pull))):
         raise ValueError("--trial-only is a local top-up preview")
     repaired = None
-    if args.phase in ("full", "topup", "correction") and not (args.pull or args.status):
+    is_topup = args.phase in ("topup", "extra-covered")
+    if args.phase in ("full", "topup", "extra-covered", "correction") and not (args.pull or args.status):
         from ci_maintainer.collection.baseline import repaired_archives
 
         repaired = repaired_archives(root / "release/packets/tasks")
@@ -391,6 +410,13 @@ def run(args):
         tasks["sft"] = [*trial, *tasks["sft"]]
         tasks, prefixes = correction_inputs(tasks, args.student_sessions)
     wave_report = None
+    if args.phase == "extra-covered":
+        if not args.covered_ids:
+            raise ValueError("extra-covered requires --covered-ids")
+        ids = args.covered_ids.read_text(encoding="utf-8-sig").splitlines()
+        labels = {row["id"]: row for row in read_rows(root / "entrants/index.jsonl")}
+        held = {repository_key(repo) for repo in read(root / "validation-repos.json")["repos"]}
+        tasks = extra_covered(tasks, ids, labels, held | REFRAIN_VALIDATION_REPOS)
     if args.phase == "topup":
         tasks, wave_report = topup_tasks(root, tasks, rows, trial, read(root / "release/packets/index.json"),
                                          repaired or {}, launch=args.launch or args.stage_inputs, trial_only=args.trial_only)
@@ -398,7 +424,7 @@ def run(args):
         groups = [(args.trial or base / "trial-sft", trial)]
         if args.phase == "full":
             groups.extend((base / f"full-{stage}", cases) for stage, cases in tasks.items())
-        if args.phase in ("topup", "correction"):
+        if args.phase in ("topup", "extra-covered", "correction"):
             groups = [(base / f"{args.phase}-{stage}", cases) for stage, cases in tasks.items() if cases]
         old_trial = {case["id"]: case for case in trial}
         from ci_maintainer.choice_report import paid
@@ -428,11 +454,11 @@ def run(args):
         if not cases:
             continue
         budget = (trial_budget(root) if args.phase == "trial" else
-                  full_budget(measured, len(cases), stage, topup=args.phase == "topup") if measured is not None else None)
+                  full_budget(measured, len(cases), stage, topup=is_topup) if measured is not None else None)
         plan, files = worker_plan(root, args.repo, stage, args.phase, cases, rows, sweeps[stage], budget, repaired=repaired, prefixes=prefixes)
         prepared[stage] = (plan, files)
     if args.launch or args.stage_inputs:
-        if args.phase == "topup" and sum(p["nebius_dispatch_cutoff_nusd"] for p, _ in prepared.values()) > TOPUP_DISPATCH_LIMIT_NUSD:
+        if is_topup and sum(p["nebius_dispatch_cutoff_nusd"] for p, _ in prepared.values()) > TOPUP_DISPATCH_LIMIT_NUSD:
             raise ValueError("the top-up lists exceed the approved $7.12 dispatch limit")
         if args.stage not in prepared:
             raise ValueError("no sessions for the selected stage")
@@ -460,7 +486,7 @@ def run(args):
             projected = math.ceil(measured["nebius_nusd"] * len(plan["tasks"]) / measured["sessions"])
             host = result["hosts"][stage if stage == "reassigned" else HOSTS[stage]]
             slots = 1
-            if args.phase == "topup":
+            if is_topup:
                 slots = min(len(plan["tasks"]), plan["max_active"])
                 host.update(reservation_slots=slots, nebius_dispatch_cutoff_nusd=plan["nebius_dispatch_cutoff_nusd"])
                 if plan.get("nonpreemptible"):
@@ -472,14 +498,15 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("phase", choices=("trial", "full", "topup", "correction"))
+    parser.add_argument("phase", choices=("trial", "full", "topup", "extra-covered", "correction"))
+    parser.add_argument("--covered-ids", type=Path)
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--repo", type=Path, default=REPO)
     parser.add_argument("--trial", type=Path)
     parser.add_argument("--trial-only", action="store_true")
     parser.add_argument("--student-sessions", type=Path)
     parser.add_argument("--stage", choices=tuple(HOSTS), default="sft")
-    parser.add_argument("--bucket", default="cchang3906/ci-maintainer-check")
+    parser.add_argument("--bucket", default=os.environ.get("CI_MAINTAINER_BUCKET"))
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--launch", action="store_true")
     action.add_argument("--pull", action="store_true")

@@ -26,6 +26,19 @@ def lines(path, rows):
     path.write_bytes(b"".join(protocol.encoded(r) for r in rows))
 
 
+def test_extra_covered_wave_only_uses_selected_training_cases(release):
+    tasks, _, _, _ = collection.schedule(release, "full")
+    labels = {r["id"]: r for r in protocol.read_rows(release / "entrants/index.jsonl")}
+    held = {labels["sft-12"]["repo"]}
+    cases = collection.extra_covered(tasks, ["sft-13", "check-0", "moved"], labels, held)
+    assert [(k, group[0]["id"]) for k, group in cases.items()] == [
+        ("sft", "sft-13"), ("check", "check-0"), ("reassigned", "moved")]
+    assert all(group[0]["attempt"] == 5 for group in cases.values())
+    for ids in ([], ["moved", "moved"], ["practice-only"], ["sft-12"], ["check-1"]):
+        with pytest.raises(ValueError):
+            collection.extra_covered(tasks, ids, labels, held)
+
+
 @pytest.fixture
 def release(tmp_path, monkeypatch):
     from ci_maintainer.collection import practice as split

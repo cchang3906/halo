@@ -1,6 +1,7 @@
 import argparse
 import hashlib
 import json
+import os
 import re
 import tarfile
 from pathlib import Path
@@ -57,11 +58,22 @@ def selected_ids(ranked, ids):
     return [row for row in ranked if row["id"] in chosen]
 
 
-def freeze(state, batch, ranked, budgets):
-    rows = by_id(read_rows(batch / "train-tasks.jsonl"))
-    labels = by_id(read_rows(batch / "labels.jsonl"))
+def freeze(state, batch, ranked, budgets, additional=()):
+    rows, labels, folders, selected = {}, {}, {}, []
+    for release, entries in [(batch, ranked), *additional]:
+        batch_rows = by_id(read_rows(release / "train-tasks.jsonl"))
+        batch_labels = by_id(read_rows(release / "labels.jsonl"))
+        for entry in entries:
+            key = entry["id"]
+            if key in folders:
+                raise ValueError(f"{key}: duplicate PR across farm inputs")
+            if key not in batch_rows or key not in batch_labels:
+                raise ValueError(f"{key}: missing farm measurement or label")
+            rows[key], labels[key] = batch_rows[key], batch_labels[key]
+            folders[key] = release / "tasks" / key
+            selected.append(entry)
     members = {}
-    for pool_row in ranked:
+    for pool_row in selected:
         key = pool_row["id"]
         if key not in rows or not measured(rows[key]):
             raise ValueError(f"{key}: kept-tests admission requires matching fixed runs, at most {MAX_FIXED_FAILURES} failures and a passing historical witness")
@@ -91,7 +103,7 @@ def freeze(state, batch, ranked, budgets):
     task_dir.mkdir()
     packet_hashes = {}
     for key in members:
-        folder = batch / "tasks" / key
+        folder = folders[key]
         packet = task_dir / (key + ".tgz")
         with tarfile.open(packet, "x:gz", dereference=False) as archive:
             for name in PORTABLE:
@@ -169,12 +181,13 @@ def main():
     parser.add_argument("--rank-pool", type=Path)
     parser.add_argument("--split-index", type=Path)
     parser.add_argument("--batch", type=Path)
+    parser.add_argument("--additional-release", type=Path, nargs=2, metavar=("BATCH", "RANK_POOL"))
     parser.add_argument("--ids", type=Path)
     parser.add_argument("--limit", type=int)
     parser.add_argument("--nebius-usd", nargs=2)
     parser.add_argument("--cpu-minutes", nargs=2, type=int)
     parser.add_argument("--round", type=int, choices=(1, 2), default=1)
-    parser.add_argument("--bucket", default="cchang3906/ci-maintainer-check")
+    parser.add_argument("--bucket", default=os.environ.get("CI_MAINTAINER_BUCKET"))
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--prepare", action="store_true")
     action.add_argument("--launch", action="store_true")
@@ -220,12 +233,20 @@ def main():
     ordered = rc.ranked_training_pool(args.rank_pool, args.split_index)[:args.limit]
     if args.ids is not None:
         ordered = selected_ids(ordered, args.ids.read_text(encoding="utf-8").splitlines())
+    additional = []
+    if args.additional_release:
+        release, pool = args.additional_release
+        second = selected_ids(rc.ranked_training_pool(pool, args.split_index),
+                              (release / "eligible-ids.txt").read_text(encoding="utf-8").splitlines())
+        additional.append((release, second))
     budgets = [budget(usd, minutes) for usd, minutes in zip(args.nebius_usd, args.cpu_minutes, strict=True)]
-    keys = [item["id"] for item in ordered]
+    keys = [item["id"] for entries in [ordered, *(rows for _, rows in additional)] for item in entries]
+    if len(keys) != len(set(keys)):
+        parser.error("duplicate PR across farm inputs")
     if args.prepare:
         if args.batch is None or args.ids is None:
             parser.error("--prepare requires --batch and --ids")
-        keys = freeze(state, args.batch, ordered, budgets)
+        keys = freeze(state, args.batch, ordered, budgets, additional)
     print(json.dumps({"ranked_ids": keys, "first_attempts": len(keys), "max_retries": len(keys), "budgets": budgets}))
 
 

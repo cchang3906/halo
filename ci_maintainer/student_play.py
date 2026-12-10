@@ -3,6 +3,7 @@ import gzip
 import hashlib
 import importlib.util
 import json
+import os
 import math
 import re
 import shutil
@@ -168,8 +169,10 @@ def main():
     model.add_argument("--local-model", type=Path)
     p.add_argument("--role", choices=("cpu", "gpu"))
     p.add_argument("--output", type=Path)
-    p.add_argument("--bucket", default="cchang3906/ci-maintainer-check")
+    p.add_argument("--bucket", default=os.environ.get("CI_MAINTAINER_BUCKET"))
     args = p.parse_args()
+    if args.action not in ("validate", "export") and not args.bucket:
+        p.error("--bucket or CI_MAINTAINER_BUCKET is required")
     args.root = args.root.resolve()
     args.state = (args.state or args.root / "student-round2").resolve()
     args.lane = args.lane or args.root.parent / "gptoss-lane-dec08/stage3"

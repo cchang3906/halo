@@ -10,7 +10,7 @@ from pathlib import Path
 from ci_maintainer import replay_suite
 from ci_maintainer.collection.practice import practice_groups
 from ci_maintainer.choice_report import paid
-from ci_maintainer.choice_split import SEALED_CHECK_SPEED, balanced_order, choice_kind, repository_key
+from ci_maintainer.choice_split import REFRAIN_VALIDATION_REPOS, SEALED_CHECK_SPEED, balanced_order, choice_kind, repository_key
 from ci_maintainer.sft_rows import attempted_source_write, jsonl, settle_covered_review, supervised
 from ci_maintainer.sweep_admission import verify_dataset
 
@@ -254,6 +254,7 @@ def main():
             tasks[k] = row
             provenance[k] = (host, pins)
     held = {repository_key(r) for r in load_from_disk(str(args.previous_dataset))['test']['repo']}
+    held.update(REFRAIN_VALIDATION_REPOS)
     grpo_ids = {k for k, label in labels.items() if label['group'] == 'grpo'}
     if any(repository_key(labels[k]['repo']) in held for k in grpo_ids):
         raise ValueError('validation and GRPO repositories overlap')

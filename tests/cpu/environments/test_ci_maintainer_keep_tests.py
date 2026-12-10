@@ -143,6 +143,18 @@ def test_frozen_packet_requires_a_stable_capped_suite_and_a_historical_witness(t
     assert labels[key]["admission_commit"] == pin
     assert labels[key]["replay_commit"] == pin
     assert sessions == []
+    other = tmp_path / "other"
+    other_key = "fixture__other-2"
+    shutil.copytree(task, other / "tasks" / other_key)
+    other_row, other_label = dict(row, id=other_key), dict(label, id=other_key)
+    (other / "train-tasks.jsonl").write_text(json.dumps(other_row) + "\n")
+    (other / "labels.jsonl").write_text(json.dumps(other_label) + "\n")
+    combined = tmp_path / "combined"
+    with pytest.raises(ValueError, match="duplicate PR across farm inputs"):
+        kept_farm.freeze(combined, batch, [label], [], [(batch, [label])])
+    assert not combined.exists()
+    kept_farm.freeze(combined, batch, [label], [], [(other, [other_label])])
+    assert list(kept_farm.load_farm(combined)[0]) == [key, other_key]
     (state / "tasks" / (key + ".tgz")).write_bytes(b"different packet")
     with pytest.raises(ValueError, match="packet digest differs"):
         kept_farm.load_farm_sessions(state)

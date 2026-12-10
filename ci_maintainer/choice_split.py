@@ -10,6 +10,7 @@ TRAIN_GROUPS = ("sft", "grpo", "check")
 NEEDS = {"sft": 70, "grpo": 60, "check": 60}
 CATEGORIES = ("needs_test", "speed", "covered")
 CHOICE_KINDS = ("needs_test", "covered")
+REFRAIN_VALIDATION_REPOS = frozenset({"pmorissette/ffn", "scottcjn/rustchain"})
 SEALED_CHECK_SPEED = frozenset({
     "ESSS__oop-ext-37", "andersbogsnes__ml_tooling-752", "nipype__pydra-261",
     "polkascan__py-scale-codec-72", "scikit-rf__scikit-rf-1256", "unt-libraries__django-invite-66",
