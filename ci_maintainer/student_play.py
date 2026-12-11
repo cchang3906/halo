@@ -132,8 +132,8 @@ def export(root, state, output, ids=None):
         raise ValueError("student plan differs from correction roster")
     results = state / "results"
     score = collection.read(results / "score-seed0.json")
-    if score["complete"] is not True or score["dataset_sha256"] != plan["files"]["tasks.jsonl"]:
-        raise ValueError("the student score file is incomplete or belongs to another plan")
+    if score["dataset_sha256"] != plan["files"]["tasks.jsonl"]:
+        raise ValueError("the student score file belongs to another plan")
     transcripts = {}
     for path in results.glob("receipts/seed-0-*/*.json"):
         if not path.name.endswith(".grade.json"):

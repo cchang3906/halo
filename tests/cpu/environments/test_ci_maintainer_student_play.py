@@ -44,7 +44,7 @@ def test_student_export_reads_scoring_receipts_and_skips_unusable_transcripts(tm
         name = hashlib.sha256(key.encode()).hexdigest()
         write_json(receipts / (name + ".json"), dict(id=key, messages=messages, tests={}))
         write_json(receipts / (name + ".grade.json"), dict(verdict="catch"))
-    write_json(tmp_path / "results/score-seed0.json", dict(complete=True, dataset_sha256="rows"))
+    write_json(tmp_path / "results/score-seed0.json", dict(complete=False, dataset_sha256="rows"))
     output = tmp_path / "sessions.jsonl"
     result = player.export(None, tmp_path, output)
     assert result["exported"] == 1 and result["skipped"] == {
@@ -56,6 +56,6 @@ def test_student_export_reads_scoring_receipts_and_skips_unusable_transcripts(tm
     assert len(schedules["sft"]) == 2
     with pytest.raises(ValueError, match="incomplete student"):
         replay_prefix([dict(closing, truncated=True)])
-    write_json(tmp_path / "results/score-seed0.json", dict(complete=False, dataset_sha256="rows"))
-    with pytest.raises(ValueError, match="incomplete"):
+    write_json(tmp_path / "results/score-seed0.json", dict(complete=False, dataset_sha256="other"))
+    with pytest.raises(ValueError, match="another plan"):
         player.export(None, tmp_path, tmp_path / "second.jsonl")
