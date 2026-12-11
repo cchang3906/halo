@@ -1,5 +1,4 @@
 import argparse
-import gzip
 import hashlib
 import importlib.util
 import json
@@ -45,14 +44,6 @@ def copy_workers(lane, dest):
     dest.mkdir()
     for name in SCRIPTS:
         shutil.copyfile(lane / name, dest / name)
-    behavior = dest / "behavior.py"
-    text = replace_once(behavior.read_text(), "baseline,capture_token_ids=True", "baseline,max_retries=0,capture_token_ids=True")
-    text = replace_once(text, "baseline.episode_timeout == 2700", "baseline.episode_timeout == 1500")
-    text = replace_once(text, "            archive=clean_trajectory", """            for msg, raw in zip(traj.messages, serialized["messages"], strict=True):
-                if msg.role == "assistant":
-                    raw["truncated"] = msg.truncated
-            archive=clean_trajectory""")
-    behavior.write_text(text, encoding="utf-8")
     serve = dest / "serve.py"
     text = replace_once(serve.read_text(), '"--revision", plan["revision"],', '*revision_args,')
     text = replace_once(text, "    server = subprocess.Popen", """    revision_args = ["--revision", plan["revision"]]
@@ -107,8 +98,8 @@ def build(args):
             shutil.copyfile(args.root / "release/packets/tasks" / target.name, target)
         if digest(target) != cases[key]["archive_sha256"]:
             raise ValueError(f"visible archive differs for {key}")
-        records.append(dict(id=key, kind=collection.choice_kind(cases[key]["kind"]), seeds=[from_lane.pr_seed(key, 0)],
-                            batch=i // 16, archive_sha256=digest(target)))
+        records.append(dict(id=key, kind=collection.choice_kind(cases[key]["kind"]), batch=i // 16,
+                            archive_sha256=digest(target)))
     (inputs / "tasks.jsonl").write_bytes(b"".join(encoded(rows[k]) for k in keys))
     for name in SCRIPTS:
         if name not in ("launch.py", "plan.json"):
@@ -139,25 +130,39 @@ def export(root, state, output, ids=None):
     plan = collection.read(state / "plan.json")
     if {rec["id"]: rec["archive_sha256"] for rec in plan["tasks"]} != {k: c["archive_sha256"] for k, c in cases.items()}:
         raise ValueError("student plan differs from correction roster")
-    rows = []
+    results = state / "results"
+    score = collection.read(results / "score-seed0.json")
+    if score["complete"] is not True or score["dataset_sha256"] != plan["files"]["tasks.jsonl"]:
+        raise ValueError("the student score file is incomplete or belongs to another plan")
+    transcripts = {}
+    for path in results.glob("receipts/seed-0-*/*.json"):
+        if not path.name.endswith(".grade.json"):
+            receipt = collection.read(path)
+            transcripts[receipt["id"]] = receipt["messages"]
+    rows, skipped = [], Counter()
     for case in plan["tasks"]:
-        stem = state / "results" / ("sft__s0__" + case["id"])
-        summary = collection.read(Path(str(stem) + ".json"))
-        archive = json.loads(gzip.decompress(Path(str(stem) + ".json.gz").read_bytes()))
-        if (summary["id"] != case["id"] or archive["id"] != case["id"] or not summary["network_trace_ok"]
-                or summary.get("network_use") or summary["seed"] != case["seeds"][0]):
-            raise ValueError(f"unverified student trajectory for {case['id']}")
-        messages = archive["messages"]
-        prefix = replay_prefix(messages)
+        messages = transcripts.get(case["id"])
+        if messages is None:
+            skipped["missing receipt"] += 1
+            continue
+        try:
+            prefix = replay_prefix(messages)
+        except ValueError as error:
+            skipped[str(error)] += 1
+            continue
         if "[REDACTED]" in json.dumps(prefix) or any(not c["id"] or c["function"]["arguments"] is None for turn in prefix for c in turn):
-            raise ValueError(f"unavailable tool call in {case['id']}")
+            skipped["unavailable tool call"] += 1
+            continue
         rows.append(dict(id=case["id"], archive_sha256=case["archive_sha256"], model=plan["model"],
                          revision=plan["revision"], messages=messages))
     with output.open("xb") as stream:
         for row in rows:
             stream.write(encoded(row))
-    correction_inputs(tasks, output)
-    return dict(exported=len(rows), output=str(output))
+    usable = output.with_name(f"{ids.stem if ids else 'roster'}-usable.txt")
+    with usable.open("x", encoding="utf-8") as stream:
+        stream.write("".join(row["id"] + "\n" for row in rows))
+    correction_inputs(roster_subset(tasks, usable), output)
+    return dict(exported=len(rows), skipped=dict(skipped), output=str(output), ids=str(usable))
 
 
 def main():
