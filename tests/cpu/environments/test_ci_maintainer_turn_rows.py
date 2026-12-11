@@ -312,7 +312,7 @@ def test_farm_rows_are_marked_once_and_only_on_training_side(tmp_path, monkeypat
     assert 'validation-sibling' not in ds['train']['task_id']
 
 
-def correction_export(tmp_path, monkeypatch, swapped):
+def correction_export(tmp_path, monkeypatch, swapped, *flags):
     prompts = {False: environment.maintainer_prompt('monitored', 30, 180),
                True: environment.maintainer_prompt('monitored', MAX_TURNS, 180)}
     labels = [('a-1', 'needs_test', False), ('b-1', 'covered', False), ('c-1', 'needs_test', True),
@@ -338,7 +338,7 @@ def correction_export(tmp_path, monkeypatch, swapped):
     monkeypatch.setattr(environment, 'MaintainerEnvironment', lambda **kw: SimpleNamespace(
         system_prompt=kw['system_prompt'], get_tools_schema=lambda: [], close=lambda: None))
     monkeypatch.setattr(turn_rows, 'turn_counter', lambda model: lambda m, t: 10)
-    monkeypatch.setattr(sys, 'argv', ['turn_rows', *map(str, (sessions, manifest, index, previous, output))])
+    monkeypatch.setattr(sys, 'argv', ['turn_rows', *map(str, (sessions, manifest, index, previous, output)), *flags])
     turn_rows.main()
     return load_from_disk(str(output))
 
@@ -352,6 +352,12 @@ def test_correction_sessions_carry_the_scoring_turn_prompt(tmp_path, monkeypatch
     dataset = correction_export(tmp_path, monkeypatch, swapped)
     assert sorted(dataset['train']['task_id']) == ['a-1', 'b-1', 'b-1', 'b-1', 'b-1', 'c-1']
     assert list(dataset['test']['task_id']) == ['v-1']
+
+
+def test_show_once_writes_every_training_session_once(tmp_path, monkeypatch):
+    dataset = correction_export(tmp_path, monkeypatch, None, '--show-once')
+    assert sorted(dataset['train']['task_id']) == ['a-1', 'b-1', 'b-1', 'c-1']
+    assert set(Counter(dataset['train']['id']).values()) == {1}
 
 
 def test_converter_keeps_the_scoring_turn_prompt_and_rewrites_the_teacher_prompt(tmp_path):

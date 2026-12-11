@@ -217,6 +217,7 @@ def main():
     parser.add_argument('--reassigned-manifest', type=Path)
     parser.add_argument('--covered-replays', type=Path)
     parser.add_argument('--farm-state', type=Path, action='append', default=[])
+    parser.add_argument('--show-once', action='store_true')
     args = parser.parse_args()
     receipts = {}
     if args.covered_replays:
@@ -329,7 +330,8 @@ def main():
     training = pools['train']
     kinds = [part[0]['category'] for part in training]
     flags = [part[0]['kept_tests'] for part in training] if args.farm_state else None
-    order = training_order(kinds, args.seed, flags)
+    order = (random.Random(args.seed).sample(range(len(training)), len(training)) if args.show_once
+             else training_order(kinds, args.seed, flags))
     if not pools['test']:
         raise ValueError('no validation sessions')
     samples = {'train':[r for i in order for r in training[i]],'test':[r for part in pools['test'] for r in part]}
