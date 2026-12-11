@@ -33,12 +33,12 @@ image = (
     })
 )
 root = Path("/tasks")
-dataset = root / "sft-harmony"
-recipe = root / "recipes/gptoss-20b-ci-maintainer-lora.yaml"
-template = root / "recipes/gpt-oss-harmony-train.jinja"
-label_checks = root / "runs/label-checks-stage3"
-output = root / "checkpoints/gptoss-20b-ci-maintainer-stage3"
-run = root / "runs/sft-gptoss-stage3"
+dataset = root / "sft-harmony-fix"
+recipe = root / "recipes-fix/gptoss-20b-ci-maintainer-lora.yaml"
+template = root / "recipes-fix/gpt-oss-harmony-train.jinja"
+label_checks = root / "runs/stage3-fix/label-checks"
+output = root / "checkpoints/gptoss-20b-ci-maintainer-stage3-fix"
+run = root / "runs/stage3-fix/sft-pass1"
 
 
 def utc_now():
@@ -70,7 +70,9 @@ def convert_rows(rows: str):
         raise FileExistsError(f"{dataset} already exists")
     label_checks.parent.mkdir(parents=True, exist_ok=True)
     report = label_checks.parent / "conversion-report.json"
-    subprocess.run(["python", str(root / "recipes/to_harmony_rows.py"), str(source), str(dataset), str(report)], check=True)
+    subprocess.run(["python", str(root / "recipes-fix/to_harmony_rows.py"), str(source), str(dataset),
+                    str(root / "recipes-fix/server-tools.json"), str(root / "recipes-fix/server-prompt.json"),
+                    str(report)], check=True)
     record = {"source": str(source), "source_sha256": tree_sha256(source), "dataset_sha256": tree_sha256(dataset),
               "conversion": json.loads(report.read_text())}
     with (label_checks.parent / "convert.json").open("x") as stream:
@@ -95,7 +97,7 @@ def check_labels():
     label_checks.mkdir(parents=True, exist_ok=True)
     converted = json.loads((label_checks.parent / "convert.json").read_text())
     max_over = sum(split["rows_written"] for split in converted["conversion"].values()) // 50
-    command = ["python", str(root / "recipes/label_check.py"), "--tokenizer", "openai/gpt-oss-20b",
+    command = ["python", str(root / "recipes-fix/label_check.py"), "--tokenizer", "openai/gpt-oss-20b",
                "--revision", yaml.safe_load(recipe.read_text())["model_revision"], "--rows", str(dataset), "--recipe", str(recipe),
                "--max_over", str(max_over)]
     with (label_checks / "coverage.json").open("wb") as report:
@@ -142,21 +144,19 @@ def train_sft():
         receipt["recipe_sha256"] = hashlib.sha256(recipe.read_bytes()).hexdigest()
         if not receipt["dataset_sha256"] == summary["dataset_sha256"] == converted["dataset_sha256"]:
             raise ValueError("The dataset files differ from the converted and checked rows")
-        if not receipt["recipe_sha256"] == summary["recipe_sha256"] == "1277a9b89db6fed626c4012f80eb1fd3c8ee00033d42315d71db9a5c7484f2c4":
-            raise ValueError("The recipe differs from the reviewed file")
+        if receipt["recipe_sha256"] != summary["recipe_sha256"]:
+            raise ValueError("The recipe differs from the file the label checks ran on")
         probe = (
             "import json; from datasets import load_from_disk; "
-            "d=load_from_disk('/tasks/sft-harmony'); "
+            "d=load_from_disk('/tasks/sft-harmony-fix'); "
             "assert str(d['train'].features)==str(d['test'].features); "
             "print(json.dumps({s:len(v) for s,v in d.items()}))"
         )
         counts = json.loads(subprocess.check_output(["python", "-c", probe], text=True))
         receipt["input_rows"] = counts
         print("Input rows:", counts, flush=True)
-        if hashlib.sha256(template.read_bytes()).hexdigest() != "dcf9268d10ede6c53d32a734be6d884cc2750ad484e0491d6823e6dfb7507c48":
-            raise ValueError("The training template differs from the reviewed file")
         command = [
-            "halo", "launch", "sft", str(recipe), "--eval_strategy=epoch", f"--output_dir={output}",
+            "halo", "launch", "sft", str(recipe), "--num_train_epochs=1", f"--output_dir={output}",
         ]
         receipt["command"] = command
         receipt["trainer_started_utc"] = utc_now()

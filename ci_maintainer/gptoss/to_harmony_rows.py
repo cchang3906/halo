@@ -96,14 +96,30 @@ def later_calls(row):
     return max(0, len(parsed(row['messages'])[-1].get('tool_calls') or []) - 1)
 
 
-source, output, *report = sys.argv[1:]
+def server_tools(row, tools):
+    held = json.loads(row['tools'])
+    if held and held != json.loads(tools):
+        raise ValueError(f"{row['id']}: the row's tools differ from the server's")
+    return dict(row, tools=tools) if held else row
+
+
+def server_prompt(row, prompts):
+    messages = parsed(row['messages'])
+    if messages[0].get('role') != 'system' or messages[0].get('content') != prompts['teacher']:
+        raise ValueError(f"{row['id']}: the row's system prompt is not the 30-turn prompt")
+    return dict(row, messages=json.dumps([dict(messages[0], content=prompts['served']), *messages[1:]], ensure_ascii=False))
+
+
+source, output, tools, prompts, *report = sys.argv[1:]
+tools = Path(tools).read_text(encoding='utf-8').strip()
+prompts = json.loads(Path(prompts).read_text(encoding='utf-8'))
 data = load_from_disk(source, keep_in_memory=True)
 counts, converted = {}, {}
 for split, rows in data.items():
     results = {}
     for row in rows:
         results.setdefault(session(row), {}).update(results_by_call(parsed(row['messages'])))
-    made = [list(harmony_rows(row, results[session(row)])) for row in rows]
+    made = [list(harmony_rows(server_prompt(server_tools(row, tools), prompts), results[session(row)])) for row in rows]
     later = list(map(later_calls, rows))
     counts[split] = {'rows': len(rows), 'rows_written': sum(map(len, made)),
                      'reasoning_and_visible_text_merged': sum(map(merges_text, rows)),

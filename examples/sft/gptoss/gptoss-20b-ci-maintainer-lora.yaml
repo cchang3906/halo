@@ -1,13 +1,13 @@
 model_name_or_path: openai/gpt-oss-20b
 model_revision: 6cee5e81ee83917806bbde320786a8fb61efebee
 moe_balancing: none
-chat_template: /tasks/recipes/gpt-oss-harmony-train.jinja
+chat_template: /tasks/recipes-fix/gpt-oss-harmony-train.jinja
 force_chat_template: true
 attn_implementation: flash_attention_4
 reset_sinks: false
 
 dataset:
-- /tasks/sft-harmony
+- /tasks/sft-harmony-fix
 conversation_field: messages
 tools_field: tools
 reasoning_effort_field: reasoning_effort
@@ -27,9 +27,6 @@ lora_target_modules:
 - o_proj
 - gate_up_proj
 - down_proj
-lora_modules_to_save:
-- embed_tokens
-- lm_head
 merge_expert_lora_on_save: true
 
 per_device_train_batch_size: 1
