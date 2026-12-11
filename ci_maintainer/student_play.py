@@ -14,7 +14,7 @@ from pathlib import Path
 
 from ci_maintainer import deepseek_collection as collection
 from ci_maintainer.collection.baseline import repaired_archives, replace_once
-from ci_maintainer.collection.corrections import correction_inputs, replay_prefix
+from ci_maintainer.collection.corrections import correction_inputs, replay_prefix, roster_subset
 from ci_maintainer.collection.protocol import digest, encoded, write_json
 
 
@@ -22,17 +22,19 @@ COMPUTE = {"gpu": ["h200", 55, 5], "cpu": ["cpu-xl", 60, 1]}
 SCRIPTS = ("launch.py", "protocol.py", "behavior.py", "prepare.py", "serve.py", "plan.json")
 
 
-def roster(root):
+def roster(root, ids=None):
     repaired = repaired_archives(root / "release/packets/tasks")
     tasks, rows, sweeps, trial = collection.schedule(root, "full", repaired=repaired)
     collection.verify_release(root, collection.REPO, sweeps, tasks, trial, "full")
     tasks["sft"] = [*trial, *tasks["sft"]]
+    if ids:
+        tasks = roster_subset(tasks, ids)
     cases = {c["id"]: c for group in ("sft", "reassigned") for c in tasks[group]}
     return tasks, cases, rows, repaired
 
 
-def validate(root):
-    _, cases, _, _ = roster(root)
+def validate(root, ids=None):
+    _, cases, _, _ = roster(root, ids)
     return dict(prs=len(cases), kinds=dict(Counter(collection.choice_kind(c["kind"]) for c in cases.values())),
                 estimated_minutes=math.ceil(371.193 / 60 * len(cases) / 60), estimated_usd=round(371.193 / 3600 * len(cases) / 60 * 6, 2),
                 compute=COMPUTE, ceiling_usd=math.ceil(sum(m * rate / 60 for _, m, rate in COMPUTE.values()) * 100) / 100,
@@ -82,7 +84,7 @@ def build(args):
     if not (args.receipt or args.local_model):
         raise ValueError("supply the merged round-one checkpoint for build")
     model, revision, local_files = checkpoint(args.receipt, args.local_model)
-    tasks, cases, rows, repaired = roster(args.root)
+    tasks, cases, rows, repaired = roster(args.root, args.ids)
     state = args.state
     state.mkdir(parents=True, exist_ok=False)
     inputs = state / "input"
@@ -113,7 +115,7 @@ def build(args):
             shutil.copyfile(state / "lane" / name, inputs / name)
     (inputs / "gpt-oss-harmony.jinja").write_bytes(from_lane.source(collection.REPO, commit, from_lane.TEMPLATE))
     files = {p.relative_to(inputs).as_posix(): digest(p) for p in inputs.rglob("*") if p.is_file()}
-    group = f"ci-gptoss-student-{commit[:10]}-{revision[:10]}"
+    group = f"ci-gptoss-student-{commit[:10]}-{revision[:10]}{args.tag}"
     plan = dict(commit=commit, arm="sft", model=model, revision=revision, local_files=local_files, tasks=records, seeds=1,
                 max_active=16, level="low", stop_token_ids=[200012], reasoning_end_token_id=None, bucket=args.bucket,
                 compute=COMPUTE, group=group, prefix="student-play/" + group, files=files)
@@ -132,8 +134,8 @@ def load_lane(state):
     return module
 
 
-def export(root, state, output):
-    tasks, cases, _, _ = roster(root)
+def export(root, state, output, ids=None):
+    tasks, cases, _, _ = roster(root, ids)
     plan = collection.read(state / "plan.json")
     if {rec["id"]: rec["archive_sha256"] for rec in plan["tasks"]} != {k: c["archive_sha256"] for k, c in cases.items()}:
         raise ValueError("student plan differs from correction roster")
@@ -169,22 +171,24 @@ def main():
     model.add_argument("--local-model", type=Path)
     p.add_argument("--role", choices=("cpu", "gpu"))
     p.add_argument("--output", type=Path)
+    p.add_argument("--ids", type=Path)
     p.add_argument("--bucket", default=os.environ.get("CI_MAINTAINER_BUCKET"))
     args = p.parse_args()
     if args.action not in ("validate", "export") and not args.bucket:
         p.error("--bucket or CI_MAINTAINER_BUCKET is required")
     args.root = args.root.resolve()
-    args.state = (args.state or args.root / "student-round2").resolve()
+    args.tag = f"-{collection.require_key(args.ids.stem)}" if args.ids else ""
+    args.state = (args.state or args.root / f"student-round2{args.tag}").resolve()
     args.lane = args.lane or args.root.parent / "gptoss-lane-dec08/stage3"
     args.repo = collection.REPO
     args.arm = "sft"
     state = args.state
     if args.action == "validate":
-        print(json.dumps(validate(args.root)))
+        print(json.dumps(validate(args.root, args.ids)))
     elif args.action == "build":
         print(json.dumps(build(args)))
     elif args.action == "export":
-        print(json.dumps(export(args.root, state, args.output or state / "student-sessions.jsonl")))
+        print(json.dumps(export(args.root, state, args.output or state / "student-sessions.jsonl", args.ids)))
     else:
         lane = load_lane(state)
         plan = collection.read(state / "plan.json")

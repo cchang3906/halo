@@ -93,7 +93,7 @@ def launch(state, repo, bucket, plan, files, *, stage_only=False):
     if (state / "submission.json").exists():
         raise ValueError("a submission for this collection already exists")
     values = credentials(repo)
-    secrets = {"NEBIUS_API_KEY": values["NEBIUS_API_KEY"]}
+    secrets = {"BASETEN_API_KEY": values["BASETEN_API_KEY"]}
     write_json(state / "plan.json", plan)
     if plan["runner_kind"] == "hf-job":
         secrets["HF_TOKEN"] = values["HF_TOKEN"]

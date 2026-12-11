@@ -88,7 +88,7 @@ def release(tmp_path, monkeypatch):
     save(tmp_path / "release/packets/index.json", packets)
     save(tmp_path / "validation-repos.json", {"repos": []})
     save(tmp_path / "trials/check-c/startup2/plan.json", {"check": "C", "arms": ["deepseek"], "tasks": cohort})
-    save(tmp_path / "nebius-one-turn.json", {"passed": True, "requested": protocol.NEBIUS, "returned": protocol.NEBIUS,
+    save(tmp_path / "baseten-one-turn.json", {"passed": True, "requested": protocol.NEBIUS, "returned": protocol.NEBIUS,
          "thinking_field": "reasoning_content", "thinking_characters": 340, "estimated_usd": 0.00151536})
     jobs = []
     for i, attempt in enumerate(("check-c", "check-c/startup2")):
@@ -677,7 +677,7 @@ def test_partial_trial_exports_and_gate_uses_grades(release, scored, timed_out):
 def test_hf_submission_uses_one_bounded_cpu_job(tmp_path, monkeypatch):
     hf = MagicMock()
     monkeypatch.setitem(sys.modules, "huggingface_hub", hf)
-    monkeypatch.setattr(hosts, "credentials", lambda repo: {"HF_TOKEN": "fixture-hf", "NEBIUS_API_KEY": "fixture-n"})
+    monkeypatch.setattr(hosts, "credentials", lambda repo: {"HF_TOKEN": "fixture-hf", "BASETEN_API_KEY": "fixture-b"})
     api = hf.HfApi.return_value
     api.bucket_info.return_value.private = True
     api.list_jobs.return_value = []
@@ -689,6 +689,7 @@ def test_hf_submission_uses_one_bounded_cpu_job(tmp_path, monkeypatch):
     args = api.run_job.call_args.kwargs
     assert args["attempts"] == 1 and args["timeout"] == "115m" and args["flavor"] == "cpu-xl"
     assert args["command"] == ["bash", "-ec", hosts.COMMAND] and args["env"] == {"TZ": "UTC"}
+    assert args["secrets"] == {"BASETEN_API_KEY": "fixture-b", "HF_TOKEN": "fixture-hf"}
     assert receipts.read(tmp_path / "job.json")["minute_nusd"] == hosts.HF_MINUTE_NUSD
     with pytest.raises(ValueError, match="submission"):
         hosts.launch(tmp_path, tmp_path, "private", plan, {})
@@ -699,7 +700,7 @@ def test_hf_submission_uses_one_bounded_cpu_job(tmp_path, monkeypatch):
 def test_modal_submission_uses_prior_hf_secret_and_single_worker(tmp_path, monkeypatch, phase):
     modal = MagicMock()
     monkeypatch.setitem(sys.modules, "modal", modal)
-    monkeypatch.setattr(hosts, "credentials", lambda repo: {"NEBIUS_API_KEY": "fixture-n"})
+    monkeypatch.setattr(hosts, "credentials", lambda repo: {"BASETEN_API_KEY": "fixture-b"})
     app = modal.App.return_value
     app.app_id = "fixture-app"
     worker = app.function.return_value.return_value
@@ -714,7 +715,7 @@ def test_modal_submission_uses_prior_hf_secret_and_single_worker(tmp_path, monke
     assert config.get("nonpreemptible", False) is (phase == "topup")
     assert config["cpu"] == (16, 16) and config["memory"] == (24576, 32768)
     modal.Secret.from_name.assert_called_once_with("huggingface-secret")
-    modal.Secret.from_dict.assert_called_once_with({"NEBIUS_API_KEY": "fixture-n"})
+    modal.Secret.from_dict.assert_called_once_with({"BASETEN_API_KEY": "fixture-b"})
     worker.spawn.assert_called_once_with(plan["group"], hosts.COMMAND)
 
 
@@ -928,6 +929,48 @@ def test_correction_roster_uses_whole_hf_training_set_and_separate_seeds(release
     lines(path, [*entries, dict(entries[0], id="practice-only")])
     with pytest.raises(ValueError, match="outside"):
         correction_inputs(tasks, path)
+
+
+def test_correction_ids_limit_both_launchers_to_a_separately_named_pilot(release, monkeypatch, capsys):
+    from ci_maintainer import student_play
+
+    monkeypatch.setattr(collection, "grader_commit", lambda repo, sweep: sweep["commit"])
+    monkeypatch.setattr(collection, "runtime_commit", lambda repo, admission: admission)
+    monkeypatch.setattr(collection, "REPO", release)
+    monkeypatch.setattr(collection.subprocess, "check_output", lambda *a, **kw: b"frozen template")
+    monkeypatch.setattr(baseline, "repaired_archives", lambda _: {})
+    monkeypatch.setattr(student_play, "repaired_archives", lambda _: {})
+    plans = []
+    plan_worker = collection.worker_plan
+
+    def worker_plan(*args, **kwargs):
+        plans.append(plan_worker(*args, **kwargs))
+        return plans[-1]
+
+    monkeypatch.setattr(collection, "worker_plan", worker_plan)
+    ids = release / "pilot.txt"
+    ids.write_text("sft-30\nsft-12\nmoved\n")
+    planning = ["deepseek_collection", "correction", "--root", str(release), "--ids", str(ids)]
+    monkeypatch.setattr(sys, "argv", [*planning, "--nebius-usd", "6", "--cpu-minutes", "90"])
+    collection.main()
+    hf = json.loads(capsys.readouterr().out)["hosts"]
+    assert {k: (v["scheduled"], v["kinds"]) for k, v in hf.items()} == {
+        "hf-job": (3, {"needs_test": 1, "covered": 2}), "reassigned": (2, {"covered": 2})}
+    assert {c["id"] for plan, _ in plans for c in plan["tasks"]} == {"sft-30", "sft-12", "moved"}
+    assert all(plan["group"].endswith("-pilot") for plan, _ in plans)
+    assert all((plan["nebius_cap_nusd"], plan["timeout_seconds"]) == (6_000_000_000, 5400) for plan, _ in plans)
+    pulled = []
+    monkeypatch.setattr(hosts, "pull", lambda state, *a, **kw: pulled.append(state.name))
+    monkeypatch.setattr(sys, "argv", [*planning, "--status"])
+    collection.main()
+    assert pulled == ["correction-pilot-sft"]
+    assert set(student_play.roster(release, ids)[1]) == {"sft-30", "sft-12", "moved"}
+    ids.write_text("sft-30\ncheck-0\n")
+    with pytest.raises(ValueError, match="--ids"):
+        student_play.roster(release, ids)
+    monkeypatch.setattr(sys, "argv", planning)
+    with pytest.raises(ValueError, match="--ids"):
+        collection.main()
 
 
 def test_versioned_release_rejects_replaced_frozen_list(release):

@@ -476,8 +476,8 @@ async def main(plan, tasks):
     if budget.recovered:
         raise RuntimeError("a previous collection ledger already exists")
     rows_tokenizer = GemmaRows()
-    secret = os.environ["NEBIUS_API_KEY"]
-    url = "https://api.tokenfactory.nebius.com"
+    secret = os.environ["BASETEN_API_KEY"]
+    url = "https://inference.baseten.co"
     rows = {row["id"]: row for row in protocol.read_rows(protocol.MOUNT / "tasks.jsonl")}
     if list(rows) != list(dict.fromkeys(case["id"] for case in plan["tasks"])):
         raise ValueError("staged case order differs")

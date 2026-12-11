@@ -26,7 +26,7 @@ def test_student_export_reenters_correction_reader(tmp_path, monkeypatch):
     key = "example-1"
     case = dict(id=key, kind="covered", archive_sha256="digest", seeds=[123])
     tasks = {"sft": [case], "reassigned": []}
-    monkeypatch.setattr(player, "roster", lambda root: (tasks, {key: case}, {}, {}))
+    monkeypatch.setattr(player, "roster", lambda root, ids: (tasks, {key: case}, {}, {}))
     plan = dict(tasks=[case], model="student", revision="e" * 40)
     write_json(tmp_path / "plan.json", plan)
     results = tmp_path / "results"

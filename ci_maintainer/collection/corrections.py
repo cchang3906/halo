@@ -25,6 +25,14 @@ def replay_prefix(messages, stopped_before=None):
     return turns
 
 
+def roster_subset(tasks, path):
+    ids = set(path.read_text(encoding="utf-8-sig").splitlines())
+    kept = {stage: [case for case in tasks[stage] if case["id"] in ids] for stage in ("sft", "reassigned")}
+    if {case["id"] for cases in kept.values() for case in cases} != ids:
+        raise ValueError("--ids must name PRs of the HF correction roster")
+    return kept
+
+
 def correction_inputs(tasks, path):
     scheduled = {}
     archives = {}

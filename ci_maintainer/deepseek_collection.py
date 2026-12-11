@@ -11,7 +11,7 @@ from pathlib import Path
 
 from ci_maintainer.choice_split import CATEGORIES, REFRAIN_VALIDATION_REPOS, SEALED_CHECK_SPEED, choice_kind, repository_key
 from ci_maintainer.collection import hosts, receipts
-from ci_maintainer.collection.corrections import correction_inputs
+from ci_maintainer.collection.corrections import correction_inputs, roster_subset
 from ci_maintainer.collection.practice import practice_groups
 from ci_maintainer.collection.topup import LIMIT, decisions, grade_result
 from ci_maintainer.collection.protocol import (
@@ -149,7 +149,7 @@ def verify_release(root, repo, sweeps, tasks, trial, phase):
 
 
 def preflight(root):
-    check = read(root / "nebius-one-turn.json")
+    check = read(root / "baseten-one-turn.json")
     if (check["passed"] is not True or check["returned"] != NEBIUS or check["requested"] != NEBIUS
             or not check["thinking_field"] or check["thinking_characters"] <= 0):
         raise ValueError("the recorded Nebius route and thinking check is required")
@@ -222,7 +222,7 @@ def runtime_commit(repo, admission):
     return commit
 
 
-def worker_plan(root, repo, stage, phase, cases, rows, sweep, budget, *, repaired=None, prefixes=None, packet_root=None):
+def worker_plan(root, repo, stage, phase, cases, rows, sweep, budget, *, repaired=None, prefixes=None, packet_root=None, tag=""):
     candidates = {case["id"]: rows[case["id"]] for case in cases}
     files = {"tasks.jsonl": b"".join(encoded(row) for row in candidates.values())}
     if prefixes:
@@ -246,7 +246,7 @@ def worker_plan(root, repo, stage, phase, cases, rows, sweep, budget, *, repaire
     checksums = {name: (digest(data) if isinstance(data, Path) else hashlib.sha256(data).hexdigest())
                  for name, data in files.items()}
     collector = hashlib.sha256(encoded({s: checksums[s] for s in WORKER_FILES})).hexdigest()
-    group = f"ci-deepseek-{phase}-{stage}-{sweep['dataset_sha256'][:12]}"
+    group = f"ci-deepseek-{phase}-{stage}-{sweep['dataset_sha256'][:12]}{tag}"
     plan = dict(group=group, check="C", phase=phase, model=NEBIUS, arms=["deepseek"], max_active=MAX_ACTIVE,
                 runner_kind=HOSTS[stage], tasks=cases, sweep=sweep, commit=pin, admission_commit=admission,
                 recipe=RECIPE, grader_bundle=True,
@@ -384,7 +384,10 @@ def extra_covered(tasks, ids, labels, validation):
 def run(args):
     root = args.root.resolve()
     base = root / "deepseek-collection"
-    state = base / f"{args.phase}-{args.stage}"
+    if (args.ids or args.nebius_usd or args.cpu_minutes) and args.phase != "correction":
+        raise ValueError("--ids, --nebius-usd and --cpu-minutes apply to the correction phase")
+    tag = f"-{require_key(args.ids.stem)}" if args.ids else ""
+    state = base / f"{args.phase}{tag}-{args.stage}"
     if args.phase == "trial" and args.stage != "sft":
         raise ValueError("the trial uses only the HF training list")
     if args.trial_only and (args.phase != "topup" or any((args.launch, args.stage_inputs, args.sessions, args.status, args.pull))):
@@ -408,6 +411,8 @@ def run(args):
         if not args.student_sessions and (args.launch or args.stage_inputs or args.sessions):
             raise ValueError("--student-sessions is required for correction collection and export")
         tasks["sft"] = [*trial, *tasks["sft"]]
+        if args.ids:
+            tasks = roster_subset(tasks, args.ids)
         tasks, prefixes = correction_inputs(tasks, args.student_sessions)
     wave_report = None
     if args.phase == "extra-covered":
@@ -425,7 +430,7 @@ def run(args):
         if args.phase == "full":
             groups.extend((base / f"full-{stage}", cases) for stage, cases in tasks.items())
         if args.phase in ("topup", "extra-covered", "correction"):
-            groups = [(base / f"{args.phase}-{stage}", cases) for stage, cases in tasks.items() if cases]
+            groups = [(base / f"{args.phase}{tag}-{stage}", cases) for stage, cases in tasks.items() if cases]
         old_trial = {case["id"]: case for case in trial}
         from ci_maintainer.choice_report import paid
         by_commit, by_kind, before, after = Counter(), Counter(), Counter(), Counter()
@@ -449,13 +454,19 @@ def run(args):
     if args.phase != "trial":
         measured = receipts.measured_trial(args.trial or base / "trial-sft", trial, sweeps["sft"],
                                            required=args.launch or args.stage_inputs or args.trial is not None)
+    explicit = None
+    if args.nebius_usd or args.cpu_minutes:
+        from ci_maintainer import kept_farm
+
+        explicit = kept_farm.budget(args.nebius_usd, args.cpu_minutes)
     prepared = {}
     for stage, cases in tasks.items():
         if not cases:
             continue
-        budget = (trial_budget(root) if args.phase == "trial" else
+        budget = (trial_budget(root) if args.phase == "trial" else explicit if explicit else
                   full_budget(measured, len(cases), stage, topup=is_topup) if measured is not None else None)
-        plan, files = worker_plan(root, args.repo, stage, args.phase, cases, rows, sweeps[stage], budget, repaired=repaired, prefixes=prefixes)
+        plan, files = worker_plan(root, args.repo, stage, args.phase, cases, rows, sweeps[stage], budget, repaired=repaired,
+                                  prefixes=prefixes, tag=tag)
         prepared[stage] = (plan, files)
     if args.launch or args.stage_inputs:
         if is_topup and sum(p["nebius_dispatch_cutoff_nusd"] for p, _ in prepared.values()) > TOPUP_DISPATCH_LIMIT_NUSD:
@@ -505,6 +516,9 @@ def main():
     parser.add_argument("--trial", type=Path)
     parser.add_argument("--trial-only", action="store_true")
     parser.add_argument("--student-sessions", type=Path)
+    parser.add_argument("--ids", type=Path)
+    parser.add_argument("--nebius-usd")
+    parser.add_argument("--cpu-minutes", type=int)
     parser.add_argument("--stage", choices=tuple(HOSTS), default="sft")
     parser.add_argument("--bucket", default=os.environ.get("CI_MAINTAINER_BUCKET"))
     action = parser.add_mutually_exclusive_group()
