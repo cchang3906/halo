@@ -242,6 +242,16 @@ def test_dry_cli_has_no_provider_dependencies(release, monkeypatch, capsys):
     assert not (release / "deepseek-collection").exists()
 
 
+def test_only_correction_requests_with_tools_ask_for_one_call():
+    tools = [{"type": "function", "function": {"name": "read_file"}}]
+    today = {"model": protocol.NEBIUS, "messages": [], "tools": tools, "tool_choice": "auto", "reasoning_effort": "low",
+             "max_completion_tokens": 8, "service_tier": "default", "store": False, "extra_body": {"seed": 1}}
+    assert json.dumps(protocol.nebius_body([], tools, 8, 1)) == json.dumps(today)
+    assert protocol.nebius_body([], tools, 8, 1, True) == dict(today, parallel_tool_calls=False)
+    untooled = {k: v for k, v in today.items() if k not in ("tools", "tool_choice")}
+    assert json.dumps(protocol.nebius_body([], None, 8, 1, True)) == json.dumps(untooled)
+
+
 def run_provider_turn(tmp_path, responses):
     class Client:
         async def post(self, path, *, json, timeout):
@@ -852,7 +862,7 @@ def test_correction_teacher_reads_the_fresh_checkout(tmp_path, monkeypatch, shel
     seen = []
     class Client:
         async def post(self, path, *, json, timeout):
-            seen.append((json["messages"], "tools" in json, "tool_choice" in json))
+            seen.append((json["messages"], "tools" in json, "tool_choice" in json, "parallel_tool_calls" in json))
             final = reply(None, [])
             final["choices"][0]["message"]["content"] = "Reviewed."
             return SimpleNamespace(is_success=True, json=lambda: final)
@@ -879,9 +889,9 @@ def test_correction_teacher_reads_the_fresh_checkout(tmp_path, monkeypatch, shel
     finally:
         env.close()
     assert len(seen) == 1, record.get("error")
-    messages, has_tools, automatic = seen[0]
+    messages, has_tools, automatic, single_call = seen[0]
     assert any(m["role"] == "tool" and m["content"].startswith("fresh checkout value") for m in messages)
-    assert has_tools == automatic == shell_edit
+    assert has_tools == automatic == single_call == shell_edit
     if not shell_edit:
         assert messages[-1]["role"] == "user" and "Summarize" in messages[-1]["content"]
         assert record["messages"][-1]["summary_only"]
@@ -1012,6 +1022,7 @@ def test_worker_archives_the_unreasoned_tool_call_and_closing_reply(tmp_path, mo
     responses = iter([final] if correction else [reply(None, action, "tool_calls"), final])
     class Client:
         async def post(self, *args, **kwargs):
+            assert kwargs["json"].get("parallel_tool_calls") is (False if correction else None)
             if correction:
                 assert kwargs["json"]["messages"][-1]["content"] == "tests"
                 assert all("student-secret" not in str(m) for m in kwargs["json"]["messages"])

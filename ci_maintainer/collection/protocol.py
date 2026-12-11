@@ -49,11 +49,12 @@ def arm_seed(check, case):
     return int.from_bytes(seed[:4], "big") & 0x7FFFFFFF
 
 
-def nebius_body(messages, tools, max_tokens, seed):
+def nebius_body(messages, tools, max_tokens, seed, single_call=False):
     return {
         "model": NEBIUS,
         "messages": messages,
-        **({"tools": tools, "tool_choice": "auto"} if tools is not None else {}),
+        **({"tools": tools, "tool_choice": "auto", **({"parallel_tool_calls": False} if single_call else {})}
+           if tools is not None else {}),
         "reasoning_effort": "low",
         "max_completion_tokens": max_tokens,
         "service_tier": "default",
@@ -125,10 +126,10 @@ async def request(client, path, body, timeout):
     return response.json()
 
 
-async def provider_turn(client, messages, tools, limits, seed, budget, key, trace, parse):
+async def provider_turn(client, messages, tools, limits, seed, budget, key, trace, parse, single_call=False):
     if httpx is None:
         raise ImportError("live collection requires httpx")
-    body = nebius_body(messages, tools, limits.max_tokens, seed)
+    body = nebius_body(messages, tools, limits.max_tokens, seed, single_call)
     for attempt in range(1 + OVERLOAD_RETRIES):
         serial = await budget.reserve(key, limits.max_tokens)
         if attempt:
