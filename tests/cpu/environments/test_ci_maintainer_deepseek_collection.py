@@ -1021,6 +1021,73 @@ def test_replayed_shell_commands_leave_no_grader_files(tmp_path, monkeypatch):
     assert not record["refused_outside_write"] and not record["turn_stats"][0]["calls"][0]["source_edit_attempt"]
 
 
+def test_replayed_calls_name_this_sessions_workspace_root(tmp_path, monkeypatch):
+    from ci_maintainer.collection import runner
+    from halo.environments.episodes.episode_scoring import EpisodeGrade
+
+    if os.name != "posix":
+        pytest.skip("uses the Linux session sandbox")
+    key = "rooted"
+    task = tmp_path / "tasks" / key
+    (task / "B").mkdir(parents=True)
+    (task / "B/value.py").write_text("value = 1\n")
+    (task / "env/bin").mkdir(parents=True)
+    (task / "env/bin/python").symlink_to(sys.executable)
+    (task / "activate").touch()
+    (task / "task.json").write_text("{}")
+    (task / "base-outcomes.json").write_text("{}")
+    for folder in (tmp_path, *tmp_path.parents[:2]):
+        folder.chmod(0o755)
+    monkeypatch.setattr(protocol, "OUTPUT", tmp_path)
+    (tmp_path / "deepseek").mkdir()
+    def shell(call_id, command):
+        return {"type": "function", "id": call_id,
+                "function": {"name": "run_bash_command", "arguments": json.dumps({"command": command})}}
+    student_root = "/tmp/halo_sandbox_m8k4vr_l"
+    rooted, plain = shell("s1", f"cd {student_root} && pwd && cat value.py"), shell("s2", "ls -A")
+    prefix = {"turns": [[rooted], [plain]], "model": "student", "revision": "a" * 40}
+    digest = hashlib.sha256(protocol.encoded(prefix)).hexdigest()
+    case = collection.session(key, "covered", 0, {"archive": "archive"})
+    case.update(correction=True, student_prefix_sha256=digest)
+    plan = {"check": "C", "commit": "b" * 40, "runner_kind": "hf-job", "collector_sha256": "fixture", "sweep": {"stage": "sft"}}
+    closing = reply(None, [])
+    closing["choices"][0]["message"]["content"] = "Reviewed."
+    seen = []
+    class Client:
+        async def post(self, path, *, json, timeout):
+            seen.append(json["messages"])
+            return SimpleNamespace(is_success=True, headers={}, json=lambda: closing)
+    def grade(trajectory, context=None):
+        trajectory.info["grade"] = {"network_trace_missing": False, "network_use": [], "verdict": "covered",
+                                    "reviewed_cover": True, "train_reward": 1}
+        return EpisodeGrade(1.)
+    env = runner.CorrectionEnvironment(tasks_root=str(task.parent), sandbox_backend="local", max_turns=30,
+                                       reasoning_effort="low")
+    grader = env._run_grader
+    monkeypatch.setattr(env, "_run_grader", lambda session, spec, timeout:
+                        grader(session, spec, timeout) if spec.get("snapshot") else {})
+    monkeypatch.setattr(env, "_grade_episode", grade)
+    contract = runner.TrainingContract.load(protocol.RECIPE)
+    limits = replace(contract.async_config.get_rollout_config(stop_token_ids=None, reasoning_end_token_id=None,
+                                                              in_process_group=False), episode_timeout=60)
+    measure = SimpleNamespace(measure=lambda *args: {"gemma_prefix_matches": True, "gemma_row_tokens": 23})
+    try:
+        record = asyncio.run(runner.trial_episode(plan, case, {"prompt": "Review the suite", "answer": "[]"}, "deepseek",
+                                                  limits, env, Client(), env.get_tools_schema(), task.parent,
+                                                  protocol.NebiusBudget(tmp_path / "ledger"), measure, [], prefix))
+    finally:
+        env.close()
+    first, second = [m for m in record["messages"] if m.get("replayed_student")]
+    output = next(m["content"] for m in record["messages"] if m["role"] == "tool")
+    root = output.splitlines()[0]
+    assert Path(root).is_absolute() and Path(root).name.startswith("halo_sandbox_") and root != student_root, output
+    assert "value = 1" in output and "No such file" not in output, output
+    assert first["tool_calls"] == [shell("s1", f"cd {root} && pwd && cat value.py")]
+    assert any(m.get("tool_calls") == first["tool_calls"] for m in seen[0])
+    assert second["tool_calls"] == [plain]
+    assert hashlib.sha256(protocol.encoded(prefix)).hexdigest() == digest
+
+
 @pytest.mark.parametrize(("phase", "turns"), [("correction", 48), ("full", 30)])
 def test_only_correction_sessions_run_at_the_scoring_turn_limit(monkeypatch, phase, turns):
     from ci_maintainer.collection import runner

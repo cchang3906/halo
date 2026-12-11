@@ -41,6 +41,7 @@ else:
 
 EDIT_TOOLS = {"edit_file", "write_file"}
 DECL = re.compile(r"(?m)^[ \t]*(?:async[ \t]+)?(?:def|class)[ \t]+(\w+)")
+SANDBOX_ROOT = re.compile(r"/(?:var/)?tmp/halo_sandbox_\w+")
 
 
 
@@ -156,6 +157,15 @@ class PrefixEdit(Exception):
 
 
 class CorrectionEnvironment(MaintainerEnvironment):
+    def _add_action_message(self, trajectory, action, context):
+        state = trajectory.info[CONTEXT_KEY].get("student_replay")
+        calls = context.get("tool_calls", []) if state and state["active"] else []
+        if any(SANDBOX_ROOT.search(call["function"]["arguments"]) for call in calls):
+            root = self._session_for(trajectory).workdir
+            context["tool_calls"] = [dict(call, function=dict(call["function"], arguments=SANDBOX_ROOT.sub(
+                root, call["function"]["arguments"]))) for call in calls]
+        super()._add_action_message(trajectory, action, context)
+
     def _run_bash(self, command):
         state = self.active_trajectory().info[CONTEXT_KEY].get("student_replay")
         if not state or not state["active"]:
