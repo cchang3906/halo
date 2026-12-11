@@ -950,6 +950,7 @@ def test_correction_ids_limit_both_launchers_to_a_separately_named_pilot(release
     monkeypatch.setattr(collection, "worker_plan", worker_plan)
     ids = release / "pilot.txt"
     ids.write_text("sft-30\nsft-12\nmoved\n")
+    save(release / "deepseek-collection/trial-sft/meter.json", {})
     planning = ["deepseek_collection", "correction", "--root", str(release), "--ids", str(ids)]
     monkeypatch.setattr(sys, "argv", [*planning, "--nebius-usd", "6", "--cpu-minutes", "90"])
     collection.main()

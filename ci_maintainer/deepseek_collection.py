@@ -450,15 +450,15 @@ def run(args):
                           "exported_by_commit": by_commit, "exported_by_kind": by_kind, "output": str(args.sessions),
                           "credited_before": before, "credited_after": after}))
         return
-    measured = None
-    if args.phase != "trial":
-        measured = receipts.measured_trial(args.trial or base / "trial-sft", trial, sweeps["sft"],
-                                           required=args.launch or args.stage_inputs or args.trial is not None)
     explicit = None
     if args.nebius_usd or args.cpu_minutes:
         from ci_maintainer import kept_farm
 
         explicit = kept_farm.budget(args.nebius_usd, args.cpu_minutes)
+    measured = None
+    if args.phase != "trial" and explicit is None:
+        measured = receipts.measured_trial(args.trial or base / "trial-sft", trial, sweeps["sft"],
+                                           required=args.launch or args.stage_inputs or args.trial is not None)
     prepared = {}
     for stage, cases in tasks.items():
         if not cases:
