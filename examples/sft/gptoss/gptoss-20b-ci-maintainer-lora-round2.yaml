@@ -38,7 +38,7 @@ warmup_steps: 4
 
 save_strategy: epoch
 eval_strategy: steps
-eval_steps: 25
+eval_steps: 10
 save_total_limit: 1
 output_dir: checkpoints/sft-gptoss-20b-ci-maintainer-lora
 
