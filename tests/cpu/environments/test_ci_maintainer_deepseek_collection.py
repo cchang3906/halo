@@ -891,6 +891,22 @@ def test_correction_teacher_reads_the_fresh_checkout(tmp_path, monkeypatch, shel
     assert record["scored"] and record["builder_eligible_turns"] == 1, record.get("error")
 
 
+@pytest.mark.parametrize(("phase", "turns"), [("correction", 48), ("full", 30)])
+def test_only_correction_sessions_run_at_the_scoring_turn_limit(monkeypatch, phase, turns):
+    from ci_maintainer.collection import runner
+
+    built = {}
+    def environment(**config):
+        built.update(config)
+        raise LookupError
+    monkeypatch.setattr(runner, "CorrectionEnvironment", environment)
+    monkeypatch.setattr(runner, "MaintainerEnvironment", environment)
+    plan = dict(check="C", arms=["deepseek"], model=protocol.NEBIUS, recipe=protocol.RECIPE, phase=phase)
+    with pytest.raises(LookupError):
+        asyncio.run(runner.main(plan, Path("tasks")))
+    assert built["max_turns"] == turns
+
+
 def test_student_prefix_strips_old_results_and_stops_before_entire_edit_turn():
     from ci_maintainer.collection.corrections import replay_prefix
 

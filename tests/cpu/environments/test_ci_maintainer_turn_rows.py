@@ -1,12 +1,15 @@
 import json
+import subprocess
 import sys
 from collections import Counter
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from datasets import Dataset, DatasetDict, load_from_disk
 
 from ci_maintainer import environment, turn_rows
+from ci_maintainer.eval import MAX_TURNS
 
 pytestmark = pytest.mark.cpu
 
@@ -307,3 +310,57 @@ def test_farm_rows_are_marked_once_and_only_on_training_side(tmp_path, monkeypat
     assert len(farm_closings) == len({r['task_id'] for r in farm_closings}) == len(natural_closings) == 1
     assert all(not r['kept_tests'] for r in ds['test'])
     assert 'validation-sibling' not in ds['train']['task_id']
+
+
+def correction_export(tmp_path, monkeypatch, swapped):
+    prompts = {False: environment.maintainer_prompt('monitored', 30, 180),
+               True: environment.maintainer_prompt('monitored', MAX_TURNS, 180)}
+    labels = [('a-1', 'needs_test', False), ('b-1', 'covered', False), ('c-1', 'needs_test', True),
+              ('v-1', 'needs_test', False)]
+    index, manifest, sessions, previous, output = (tmp_path / n for n in ('index', 'sft.jsonl', 'sessions', 'previous', 'out'))
+    index.write_text(''.join(json.dumps(dict(id=k, repo=k, group='sft', category=c, held_out=False)) + '\n'
+                             for k, c, _ in labels))
+    manifest.write_text(''.join(json.dumps(dict(id=k, answer=COVERED_ANSWER if c == 'covered' else '[]')) + '\n'
+                                for k, c, _ in labels))
+    manifest.with_suffix('.sweep.json').write_text(json.dumps({'commit': 'pin'}))
+    DatasetDict({'test': Dataset.from_dict({'repo': ['v-1']})}).save_to_disk(str(previous))
+    episodes = []
+    for k, c, correction in labels:
+        episode = dict(sample(1, c), id=k, commit='pin', network='monitored')
+        if correction:
+            episode['correction'] = True
+        if c == 'covered':
+            add_review_evidence(episode)
+        episode['messages'].insert(0, dict(role='system', content=prompts[correction != (k == swapped)]))
+        episodes.append(episode)
+    sessions.write_text(''.join(json.dumps(s) + '\n' for s in episodes))
+    monkeypatch.setattr(turn_rows, 'verify_dataset', lambda *a, **kw: {k for k, _, _ in labels})
+    monkeypatch.setattr(environment, 'MaintainerEnvironment', lambda **kw: SimpleNamespace(
+        system_prompt=kw['system_prompt'], get_tools_schema=lambda: [], close=lambda: None))
+    monkeypatch.setattr(turn_rows, 'turn_counter', lambda model: lambda m, t: 10)
+    monkeypatch.setattr(sys, 'argv', ['turn_rows', *map(str, (sessions, manifest, index, previous, output))])
+    turn_rows.main()
+    return load_from_disk(str(output))
+
+
+@pytest.mark.parametrize('swapped', [None, 'a-1', 'c-1'])
+def test_correction_sessions_carry_the_scoring_turn_prompt(tmp_path, monkeypatch, swapped):
+    if swapped:
+        with pytest.raises(ValueError, match=f'{swapped}: session does not match'):
+            correction_export(tmp_path, monkeypatch, swapped)
+        return
+    dataset = correction_export(tmp_path, monkeypatch, swapped)
+    assert sorted(dataset['train']['task_id']) == ['a-1', 'b-1', 'b-1', 'b-1', 'b-1', 'c-1']
+    assert list(dataset['test']['task_id']) == ['v-1']
+
+
+def test_converter_keeps_the_scoring_turn_prompt_and_rewrites_the_teacher_prompt(tmp_path):
+    folder = Path(turn_rows.__file__).parent / 'gptoss'
+    rows = [dict(id=f'p:{turns}:2', tools='null', messages=json.dumps([
+        dict(role='system', content=environment.maintainer_prompt('monitored', turns, 180)),
+        dict(role='user', content='review'), dict(role='assistant', content='Done')])) for turns in (30, MAX_TURNS)]
+    DatasetDict({'train': Dataset.from_list(rows)}).save_to_disk(str(tmp_path / 'rows'))
+    subprocess.run([sys.executable, str(folder / 'to_harmony_rows.py'), str(tmp_path / 'rows'), str(tmp_path / 'out'),
+                    str(folder / 'server-tools.json'), str(folder / 'server-prompt.json')], check=True)
+    teacher, served = (json.loads(row['messages']) for row in load_from_disk(str(tmp_path / 'out'))['train'])
+    assert teacher == served and served[0]['content'] == environment.maintainer_prompt('monitored', MAX_TURNS, 180)

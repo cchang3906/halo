@@ -206,6 +206,7 @@ def runtime_is_admitted(admission, runtime):
 def main():
     from datasets import Dataset, DatasetDict, load_from_disk
     from ci_maintainer.environment import MaintainerEnvironment, maintainer_prompt
+    from ci_maintainer.eval import MAX_TURNS
     from ci_maintainer.session_archive import hidden_literals
     parser = argparse.ArgumentParser()
     for name in ('sessions','manifest','index','previous_dataset','output'):
@@ -281,6 +282,7 @@ def main():
         prompt, tools = env.system_prompt, env.get_tools_schema()
     finally:
         env.close()
+    prompts = {False: prompt, True: maintainer_prompt('monitored', MAX_TURNS, 180)}
     eligible = []
     measured_misses = {key for key, row in tasks.items() if any(
         future.get('kept_test_measurements', {}).get('misses', 0) > 0 for future in json.loads(row['answer']))}
@@ -296,7 +298,7 @@ def main():
         if (k not in tasks or admission not in provenance[k][1] or not runtime_is_admitted(admission, s['commit'])
                 or s['network']!='monitored'
                 or ((former is not None or farm) and s.get('runner_kind') != provenance[k][0])
-                or s['reasoning_effort']!='low' or s['tools']!=tools or s['messages'][0]!={'role':'system','content':prompt}):
+                or s['reasoning_effort']!='low' or s['tools']!=tools or s['messages'][0]!={'role':'system','content':prompts[s.get('correction') is True]}):
             raise ValueError(f'{k}: session does not match the frozen SFT sweep and harness')
         if s.get('session_id') in receipts:
             s = apply_covered_receipt(s, receipts.pop(s['session_id']))

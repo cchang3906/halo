@@ -15,6 +15,7 @@ from ci_maintainer.choice_report import mean, outcome_counts, paid
 from ci_maintainer.choice_split import CHOICE_KINDS, choice_kind
 from ci_maintainer.covered_judge import check_closed
 from ci_maintainer.environment import MaintainerEnvironment, preserve_grading_input, successful_grade
+from ci_maintainer.eval import MAX_TURNS
 from ci_maintainer.replay_suite import writable_test
 from ci_maintainer.session_archive import hidden_literals
 from ci_maintainer.sft_rows import attempted_source_write, cover_evidence
@@ -457,6 +458,8 @@ async def main(plan, tasks):
     if config.get("network") != "monitored" or config.get("reasoning_effort") != "low" or config.get("max_turns") != 30:
         raise ValueError("saved environment contract changed")
     config.update(tasks_root=str(tasks), sandbox_backend="local")
+    if plan["phase"] == "correction":
+        config["max_turns"] = MAX_TURNS
     env_type = CorrectionEnvironment if plan["phase"] == "correction" else MaintainerEnvironment
     env = env_type(**config)
     if env.carry_reasoning:

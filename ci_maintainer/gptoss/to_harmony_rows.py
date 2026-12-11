@@ -105,6 +105,8 @@ def server_tools(row, tools):
 
 def server_prompt(row, prompts):
     messages = parsed(row['messages'])
+    if messages[0].get('role') == 'system' and messages[0].get('content') == prompts['served']:
+        return row
     if messages[0].get('role') != 'system' or messages[0].get('content') != prompts['teacher']:
         raise ValueError(f"{row['id']}: the row's system prompt is not the 30-turn prompt")
     return dict(row, messages=json.dumps([dict(messages[0], content=prompts['served']), *messages[1:]], ensure_ascii=False))
