@@ -13,6 +13,7 @@ from huggingface_hub import HfApi
 plan = json.loads((Path(__file__).parent / "plan.json").read_bytes()) if modal.is_local() else None
 name = plan["name"] if plan else os.environ["STAGE3_NAME"]
 minutes = plan["compute"]["train_sft"] if plan else int(os.environ["STAGE3_TRAIN_MINUTES"])
+round_name = os.environ.get("STAGE3_ROUND", "fix")
 app = modal.App("ci-maintainer-gptoss20b-stage3", tags={"experiment": "sft-gptoss20b-stage3"})
 volume = modal.Volume.from_name(f"halo-ci-maintainer-gptoss-{name}", create_if_missing=True, version=2)
 image = (
@@ -30,15 +31,16 @@ image = (
         "TMPDIR": "/tasks/tmp",
         "STAGE3_NAME": name,
         "STAGE3_TRAIN_MINUTES": str(minutes),
+        "STAGE3_ROUND": round_name,
     })
 )
 root = Path("/tasks")
-dataset = root / "sft-harmony-fix"
-recipe = root / "recipes-fix/gptoss-20b-ci-maintainer-lora.yaml"
-template = root / "recipes-fix/gpt-oss-harmony-train.jinja"
-label_checks = root / "runs/stage3-fix/label-checks"
-output = root / "checkpoints/gptoss-20b-ci-maintainer-stage3-fix"
-run = root / "runs/stage3-fix/sft-pass1"
+dataset = root / f"sft-harmony-{round_name}"
+recipe = root / f"recipes-{round_name}/gptoss-20b-ci-maintainer-lora.yaml"
+template = root / f"recipes-{round_name}/gpt-oss-harmony-train.jinja"
+label_checks = root / f"runs/stage3-{round_name}/label-checks"
+output = root / f"checkpoints/gptoss-20b-ci-maintainer-stage3-{round_name}"
+run = root / f"runs/stage3-{round_name}/sft-pass1"
 
 
 def utc_now():
@@ -70,8 +72,8 @@ def convert_rows(rows: str):
         raise FileExistsError(f"{dataset} already exists")
     label_checks.parent.mkdir(parents=True, exist_ok=True)
     report = label_checks.parent / "conversion-report.json"
-    subprocess.run(["python", str(root / "recipes-fix/to_harmony_rows.py"), str(source), str(dataset),
-                    str(root / "recipes-fix/server-tools.json"), str(root / "recipes-fix/server-prompt.json"),
+    subprocess.run(["python", str(recipe.parent / "to_harmony_rows.py"), str(source), str(dataset),
+                    str(recipe.parent / "server-tools.json"), str(recipe.parent / "server-prompt.json"),
                     str(report)], check=True)
     record = {"source": str(source), "source_sha256": tree_sha256(source), "dataset_sha256": tree_sha256(dataset),
               "conversion": json.loads(report.read_text())}
@@ -97,8 +99,10 @@ def check_labels():
     label_checks.mkdir(parents=True, exist_ok=True)
     converted = json.loads((label_checks.parent / "convert.json").read_text())
     max_over = sum(split["rows_written"] for split in converted["conversion"].values()) // 50
-    command = ["python", str(root / "recipes-fix/label_check.py"), "--tokenizer", "openai/gpt-oss-20b",
-               "--revision", yaml.safe_load(recipe.read_text())["model_revision"], "--rows", str(dataset), "--recipe", str(recipe),
+    settings = yaml.safe_load(recipe.read_text())
+    revision = ["--revision", settings["model_revision"]] if "model_revision" in settings else []
+    command = ["python", str(recipe.parent / "label_check.py"), "--tokenizer", settings["model_name_or_path"],
+               *revision, "--rows", str(dataset), "--recipe", str(recipe),
                "--max_over", str(max_over)]
     with (label_checks / "coverage.json").open("wb") as report:
         subprocess.run([*command, "--coverage"], stdout=report)
@@ -148,7 +152,7 @@ def train_sft():
             raise ValueError("The recipe differs from the file the label checks ran on")
         probe = (
             "import json; from datasets import load_from_disk; "
-            "d=load_from_disk('/tasks/sft-harmony-fix'); "
+            f"d=load_from_disk('{dataset}'); "
             "assert str(d['train'].features)==str(d['test'].features); "
             "print(json.dumps({s:len(v) for s,v in d.items()}))"
         )

@@ -1,0 +1,51 @@
+model_name_or_path: /tasks/checkpoints/gptoss-20b-ci-maintainer-stage3-fix/checkpoint-529
+moe_balancing: none
+chat_template: /tasks/recipes-round2/gpt-oss-harmony-train.jinja
+force_chat_template: true
+attn_implementation: flash_attention_4
+reset_sinks: false
+
+dataset:
+- /tasks/sft-harmony-round2
+conversation_field: messages
+tools_field: tools
+reasoning_effort_field: reasoning_effort
+train_on_last_assistant_only: true
+test_size: null
+
+expert_parallel_size: 1
+max_length: 32768
+
+use_peft: true
+lora_r: 64
+lora_alpha: 128
+lora_target_modules:
+- q_proj
+- k_proj
+- v_proj
+- o_proj
+- gate_up_proj
+- down_proj
+merge_expert_lora_on_save: true
+
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 8
+num_train_epochs: 3.0
+learning_rate: 1.0e-04
+lr_scheduler_type: cosine
+warmup_steps: 4
+
+save_strategy: epoch
+eval_strategy: steps
+eval_steps: 25
+save_total_limit: 1
+output_dir: checkpoints/sft-gptoss-20b-ci-maintainer-lora
+
+logging_steps: 1
+logging_first_step: true
+report_to: none
+remove_unused_columns: false
+dataloader_num_workers: 2
+
+assistant_message_template: "assistant<|channel|>analysis<|message|>"
