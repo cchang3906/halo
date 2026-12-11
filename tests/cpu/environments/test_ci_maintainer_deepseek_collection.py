@@ -1,9 +1,12 @@
 import asyncio
 import gzip
+import hashlib
 import json
+import os
 import sys
 import tarfile
 import time
+from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -958,6 +961,64 @@ def test_correction_teacher_reads_the_fresh_checkout(tmp_path, monkeypatch, shel
         assert exported["tools"] is None
     assert record.get("student_shell_edit_turn") == (2 if shell_edit else None)
     assert record["scored"] and record["builder_eligible_turns"] == 1, record.get("error")
+
+
+def test_replayed_shell_commands_leave_no_grader_files(tmp_path, monkeypatch):
+    from ci_maintainer.collection import runner
+    from halo.environments.episodes.episode_scoring import EpisodeGrade
+
+    if os.name != "posix":
+        pytest.skip("uses the Linux session sandbox")
+    key = "listed"
+    task = tmp_path / "tasks" / key
+    (task / "B").mkdir(parents=True)
+    (task / "B/value.py").write_text("value = 1\n")
+    (task / "env/bin").mkdir(parents=True)
+    (task / "env/bin/python").symlink_to(sys.executable)
+    (task / "activate").touch()
+    (task / "task.json").write_text("{}")
+    (task / "base-outcomes.json").write_text("{}")
+    for folder in (tmp_path, *tmp_path.parents[:2]):
+        folder.chmod(0o755)
+    monkeypatch.setattr(protocol, "OUTPUT", tmp_path)
+    (tmp_path / "deepseek").mkdir()
+    def listing(call_id):
+        return {"type": "function", "id": call_id,
+                "function": {"name": "run_bash_command", "arguments": json.dumps({"command": "ls -A"})}}
+    prefix = {"turns": [[listing("s1")], [listing("s2")]], "model": "student", "revision": "a" * 40}
+    case = collection.session(key, "covered", 0, {"archive": "archive"})
+    case.update(correction=True, student_prefix_sha256=hashlib.sha256(protocol.encoded(prefix)).hexdigest())
+    plan = {"check": "C", "commit": "b" * 40, "runner_kind": "hf-job", "collector_sha256": "fixture", "sweep": {"stage": "sft"}}
+    closing = reply(None, [])
+    closing["choices"][0]["message"]["content"] = "Reviewed."
+    replies = iter([reply(None, [listing("t1")], "tool_calls"), closing])
+    class Client:
+        async def post(self, path, *, json, timeout):
+            data = next(replies)
+            return SimpleNamespace(is_success=True, headers={}, json=lambda: data)
+    def grade(trajectory, context=None):
+        trajectory.info["grade"] = {"network_trace_missing": False, "network_use": [], "verdict": "covered",
+                                    "reviewed_cover": True, "train_reward": 1}
+        return EpisodeGrade(1.)
+    env = runner.CorrectionEnvironment(tasks_root=str(task.parent), sandbox_backend="local", max_turns=30,
+                                       reasoning_effort="low")
+    grader = env._run_grader
+    monkeypatch.setattr(env, "_run_grader", lambda session, spec, timeout:
+                        grader(session, spec, timeout) if spec.get("snapshot") else {})
+    monkeypatch.setattr(env, "_grade_episode", grade)
+    contract = runner.TrainingContract.load(protocol.RECIPE)
+    limits = replace(contract.async_config.get_rollout_config(stop_token_ids=None, reasoning_end_token_id=None,
+                                                              in_process_group=False), episode_timeout=60)
+    measure = SimpleNamespace(measure=lambda *args: {"gemma_prefix_matches": True, "gemma_row_tokens": 23})
+    try:
+        record = asyncio.run(runner.trial_episode(plan, case, {"prompt": "Review the suite", "answer": "[]"}, "deepseek",
+                                                  limits, env, Client(), env.get_tools_schema(), task.parent,
+                                                  protocol.NebiusBudget(tmp_path / "ledger"), measure, [], prefix))
+    finally:
+        env.close()
+    listings = [m["content"] for m in record["messages"] if m["role"] == "tool"]
+    assert len(listings) == 3 and listings == [listings[0]] * 3 and "guards.py" not in listings[0], listings
+    assert not record["refused_outside_write"] and not record["turn_stats"][0]["calls"][0]["source_edit_attempt"]
 
 
 @pytest.mark.parametrize(("phase", "turns"), [("correction", 48), ("full", 30)])

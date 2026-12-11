@@ -165,6 +165,7 @@ class CorrectionEnvironment(MaintainerEnvironment):
         trajectory = self.active_trajectory()
         spec = {"task_dir": self._task(trajectory), "snapshot": True}
         snapshot = self._run_grader(self._session_for(trajectory), spec, self.code_timeout)
+        self._restore(self._session_for(trajectory), spec["task_dir"], trajectory.info[CONTEXT_KEY]["id"])
         if snapshot["tests"] or snapshot.get("tests_deleted"):
             state["edited"] = True
         state["checked"] = True
