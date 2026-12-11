@@ -3,6 +3,7 @@ import gzip
 import json
 import sys
 import tarfile
+import time
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -257,7 +258,7 @@ def run_provider_turn(tmp_path, responses):
         async def post(self, path, *, json, timeout):
             assert path == "/v1/chat/completions" and json["model"] == protocol.NEBIUS and timeout == 10
             reply = next(responses)
-            return SimpleNamespace(is_success=True, json=lambda: reply)
+            return SimpleNamespace(is_success=True, headers={}, json=lambda: reply)
     def parse(reply, limits):
         choice = reply["choices"][0]
         return SimpleNamespace(reasoning=choice["message"].get("reasoning_content") or "",
@@ -322,9 +323,11 @@ def test_unreadable_json_keeps_the_next_session_runnable(tmp_path):
     assert budget.unknown_nusd == protocol.request_bound(32) and not budget.held
 
 
-@pytest.mark.parametrize(("header", "expected"), [("3600", 10), ("10", 10), ("3", 3), ("0", 0), ("", 1)])
-def test_provider_retry_wait(header, expected):
-    assert protocol.ProviderHTTPError(429, [], header, {}).retry_after == expected
+@pytest.mark.parametrize(("status", "header", "expected"), [
+    (529, "3600", 10), (529, "10", 10), (529, "3", 3), (529, "0", 0), (529, "", 1),
+    (429, "3600", 3600), (429, "3", 3), (429, "", 60)])
+def test_provider_retry_wait(status, header, expected):
+    assert protocol.ProviderHTTPError(status, [], header, {}).retry_after == expected
 
 
 @pytest.mark.parametrize("failure", ["connect", "rate", "busy", "read", "overload", "zero_usage", "billed_error"])
@@ -414,6 +417,62 @@ def test_repeated_overload_retries_identical_request_with_accounted_reservations
                 len(calls) * 10 * protocol.INPUT_RATE if billed else 0)
     assert not budget.held and budget.settled == budget.committed == expected
     assert protocol.NebiusBudget(budget.path, cap=budget.cap).stats() == budget.stats()
+
+
+@pytest.mark.parametrize(("header", "wait"), [({}, 60), ({"retry-after": "30"}, 30)])
+def test_rate_limit_retries_until_it_clears_and_releases_each_refusal(tmp_path, monkeypatch, header, wait):
+    calls, sleeps = [], []
+    async def sleep(seconds):
+        sleeps.append(seconds)
+    async def post(path, *, json, timeout):
+        calls.append(json)
+        if len(calls) <= 6:
+            return httpx.Response(429, headers=header, json={})
+        return httpx.Response(200, json=reply("ok", []))
+    monkeypatch.setattr(protocol.asyncio, "sleep", sleep)
+    budget = protocol.NebiusBudget(tmp_path / "ledger.jsonl")
+    limits = SimpleNamespace(max_tokens=32, request_timeout=1)
+    trace = {}
+    gen = SimpleNamespace(reasoning="", finish_reason="stop", tokens=7, tool_calls=[])
+    assert asyncio.run(protocol.provider_turn(SimpleNamespace(post=post), [], [], limits, 1, budget,
+                                              "slot/1", trace, lambda *_: gen)) is gen
+    assert len(calls) == 7 and all(body == calls[0] for body in calls) and sleeps == [wait] * 6
+    assert [*trace["earlier_retries"], trace["retry_of"], trace["ledger_request"]] == list(range(1, 8))
+    released = [row["reason"] for row in protocol.read_rows(budget.path) if row["event"] == "release"]
+    assert released == ["http_429"] * 6 and not budget.held
+    assert budget.settled == budget.committed == protocol.usage_cost(reply("ok", [])["usage"], 32)
+
+
+def test_requests_wait_for_room_under_the_reported_token_limit(tmp_path, monkeypatch):
+    monkeypatch.setattr(protocol, "TOKEN_WINDOW_SECONDS", 0.5)
+    sent = []
+    async def post(path, *, json, timeout):
+        sent.append(time.monotonic())
+        return httpx.Response(200, headers={"x-ratelimit-limit-tokens": "100"}, json=reply("ok", []))
+    budget = protocol.NebiusBudget(tmp_path / "ledger.jsonl")
+    limits = SimpleNamespace(max_tokens=32, request_timeout=1)
+    gen = SimpleNamespace(reasoning="", finish_reason="stop", tokens=7, tool_calls=[])
+    async def turn(key, prompt_tokens):
+        await protocol.provider_turn(SimpleNamespace(post=post), [], [], limits, 1, budget, key, {}, lambda *_: gen,
+                                     False, prompt_tokens)
+    async def sessions():
+        await turn("a/1", 0)
+        await turn("b/1", 40)
+        await turn("a/2", 31)
+    asyncio.run(sessions())
+    assert budget.token_limit == 100
+    assert sent[1] - sent[0] < 0.4 and sent[2] - sent[0] > 0.45
+
+    in_flight = protocol.NebiusBudget(tmp_path / "in-flight.jsonl")
+    in_flight.token_limit = 100
+    async def refused():
+        first = await in_flight.reserve("c/1", 32, 80)
+        waiter = asyncio.create_task(in_flight.reserve("d/1", 32, 20))
+        await asyncio.sleep(0.1)
+        assert not waiter.done()
+        await in_flight.release(first, "http_429")
+        await asyncio.wait_for(waiter, 0.1)
+    asyncio.run(refused())
 
 
 def trial_receipts(root, retries=0, rejections=1):
@@ -865,7 +924,7 @@ def test_correction_teacher_reads_the_fresh_checkout(tmp_path, monkeypatch, shel
             seen.append((json["messages"], "tools" in json, "tool_choice" in json, "parallel_tool_calls" in json))
             final = reply(None, [])
             final["choices"][0]["message"]["content"] = "Reviewed."
-            return SimpleNamespace(is_success=True, json=lambda: final)
+            return SimpleNamespace(is_success=True, headers={}, json=lambda: final)
     def grade(trajectory, context=None):
         trajectory.info["grade"] = dict(network_trace_missing=False, network_use=[], verdict="covered", reviewed_cover=True, train_reward=1)
         return EpisodeGrade(1.)
@@ -1027,7 +1086,7 @@ def test_worker_archives_the_unreasoned_tool_call_and_closing_reply(tmp_path, mo
                 assert kwargs["json"]["messages"][-1]["content"] == "tests"
                 assert all("student-secret" not in str(m) for m in kwargs["json"]["messages"])
             data = next(responses)
-            return SimpleNamespace(is_success=True, json=lambda: data)
+            return SimpleNamespace(is_success=True, headers={}, json=lambda: data)
     limits = SimpleNamespace(max_tokens=64, max_thinking_tokens=None, max_answer_tokens=None, max_episode_tokens=100,
                              capture_routed_experts=False, capture_token_ids=False, capture_candidate_logprobs=0,
                              backend="vllm", episode_timeout=20, request_timeout=10)
@@ -1064,10 +1123,17 @@ def test_worker_archives_the_unreasoned_tool_call_and_closing_reply(tmp_path, mo
         prefix = dict(turns=[action], model="student", revision="e" * 40)
         case.update(correction=True, student_prefix_sha256=hashlib.sha256(protocol.encoded(prefix)).hexdigest())
     budget = protocol.NebiusBudget(tmp_path / "ledger.jsonl")
+    estimates = []
+    reserve = budget.reserve
+    async def estimated(key, max_tokens, tokens):
+        estimates.append(tokens)
+        return await reserve(key, max_tokens, tokens)
+    monkeypatch.setattr(budget, "reserve", estimated)
     row = {"prompt": "visible", "answer": "[]"}
     record = asyncio.run(runner.trial_episode(plan, case, row, "deepseek", limits, SimpleNamespace(max_turns=30),
                                               Client(), [], tmp_path, budget, measure, [], prefix))
     assert record["scored"], record.get("error")
+    assert estimates == ([0] if correction else [0, 31])
     assert record["runner_kind"] == "modal-cpu" and record["commit"] == plan["commit"] and record["done"]
     assert record["reasoning_valid"] and not record["all_turns_reasoning"] and record["builder_eligible_turns"] == (1 if correction else 2)
     archived = json.loads(gzip.decompress((tmp_path / "deepseek" / (case["session_id"] + ".json.gz")).read_bytes()))

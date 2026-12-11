@@ -219,7 +219,8 @@ async def trial_episode(plan, item, row, arm, rollout, env, client, tools, tasks
             trace["summary_only"] = offered is None
             gen = await protocol.provider_turn(client, messages, offered, limits, item["seed"], budget,
                                       f"{session_id}/{trace['turn']}", trace, turn_from_chat_completion,
-                                      item.get("correction") is True)
+                                      item.get("correction") is True,
+                                      traces[-2]["usage"]["prompt_tokens"] if len(traces) > 1 else 0)
             observations.append(messages)
             return gen
         except BaseException as exc:

@@ -1,8 +1,10 @@
 import asyncio
 import hashlib
+import itertools
 import json
 import os
 import random
+import time
 from contextlib import suppress
 from pathlib import Path
 
@@ -20,6 +22,8 @@ TRIAL_MIN_SCORED = 27
 SESSION_SECONDS = 25 * 60
 MAX_RETRY_WAIT_SECONDS = 10
 OVERLOAD_RETRIES = 4
+TOKEN_WINDOW_SECONDS = 60
+TOKEN_LIMIT_SHARE = 0.9
 INPUT_RATE, CACHE_RATE, OUTPUT_RATE = 1320, 132, 3960
 RECIPE = "examples/grpo/environmental/gemma4/vllm/gemma4-26b-a4b-ci-maintainer-lora-ep1.yaml"
 TEMPLATE = "jinja-templates/gemma4/gemma4-reasoning-effort.jinja"
@@ -98,7 +102,10 @@ class ProviderHTTPError(RequestError):
     def __init__(self, status, known, retry_after, data):
         super().__init__(f"HTTP {status}; mentioned parameters: {', '.join(known)}")
         self.status = status
-        self.retry_after = min(int(retry_after), MAX_RETRY_WAIT_SECONDS) if retry_after.isdecimal() else 1
+        if status == 429:
+            self.retry_after = int(retry_after) if retry_after.isdecimal() else TOKEN_WINDOW_SECONDS
+        else:
+            self.retry_after = min(int(retry_after), MAX_RETRY_WAIT_SECONDS) if retry_after.isdecimal() else 1
         self.usage = data.get("usage")
         route = data.get("model")
         standard = data.get("service_tier") in (None, "default")
@@ -123,22 +130,23 @@ async def request(client, path, body, timeout):
         known = [key for key in ("reasoning_content", "reasoning_effort", "thinking_token_budget", "max_completion_tokens",
                                 "context length", "rate limit", "seed") if key in explanation.lower()]
         raise ProviderHTTPError(response.status_code, known, response.headers.get("retry-after", ""), data)
-    return response.json()
+    return response.json(), response.headers
 
 
-async def provider_turn(client, messages, tools, limits, seed, budget, key, trace, parse, single_call=False):
+async def provider_turn(client, messages, tools, limits, seed, budget, key, trace, parse, single_call=False,
+                        prompt_tokens=0):
     if httpx is None:
         raise ImportError("live collection requires httpx")
     body = nebius_body(messages, tools, limits.max_tokens, seed, single_call)
-    for attempt in range(1 + OVERLOAD_RETRIES):
-        serial = await budget.reserve(key, limits.max_tokens)
+    for attempt in itertools.count():
+        serial = await budget.reserve(key, limits.max_tokens, prompt_tokens)
         if attempt:
             if "retry_of" in trace:
                 trace.setdefault("earlier_retries", []).append(trace["retry_of"])
             trace["retry_of"] = trace["ledger_request"]
         trace.update(request_dispatched=True, ledger_request=serial)
         try:
-            response = await request(client, "/v1/chat/completions", body, limits.request_timeout)
+            response, headers = await request(client, "/v1/chat/completions", body, limits.request_timeout)
             break
         except (ProviderHTTPError, httpx.TransportError, TimeoutError) as exc:
             status = exc.status if isinstance(exc, ProviderHTTPError) else None
@@ -154,7 +162,9 @@ async def provider_turn(client, messages, tools, limits, seed, budget, key, trac
             else:
                 await budget.unknown(serial)
             overload = status == 529 and exc.rejected
-            if attempt >= (OVERLOAD_RETRIES if overload else 1) or status not in (None, 429, 500, 502, 503, 504, 529):
+            limited = status == 429 and exc.rejected
+            if ((attempt >= (OVERLOAD_RETRIES if overload else 1) and not limited)
+                    or status not in (None, 429, 500, 502, 503, 504, 529)):
                 raise
             trace["retry_reason"] = f"HTTP {status}" if status else type(exc).__name__
             wait = exc.retry_after if isinstance(exc, ProviderHTTPError) else 1
@@ -166,6 +176,8 @@ async def provider_turn(client, messages, tools, limits, seed, budget, key, trac
             await budget.unknown(serial)
             raise
     try:
+        if "x-ratelimit-limit-tokens" in headers:
+            budget.token_limit = int(headers["x-ratelimit-limit-tokens"])
         if not isinstance(response, dict):
             raise RequestError("unreadable provider reply")
         if response.get("service_tier") not in (None, "default"):
@@ -211,6 +223,8 @@ class NebiusBudget:
         self.new_id = 0
         self.changed = asyncio.Condition()
         self.recovered = False
+        self.token_limit = None
+        self.sent = {}
         if path.exists():
             for item in read_rows(path):
                 serial = item["serial"]
@@ -248,7 +262,15 @@ class NebiusBudget:
             stream.write(encoded(item))
             os.fsync(stream.fileno())
 
-    async def reserve(self, key, max_tokens):
+    def token_pause(self, tokens):
+        now = time.monotonic()
+        recent = [(start, count) for start, count in self.sent.values() if now - start < TOKEN_WINDOW_SECONDS]
+        if (self.token_limit is None or not recent
+                or sum(count for _, count in recent) + tokens <= self.token_limit * TOKEN_LIMIT_SHARE):
+            return 0
+        return min(start for start, _ in recent) + TOKEN_WINDOW_SECONDS - now
+
+    async def reserve(self, key, max_tokens, tokens=0):
         bound = request_bound(max_tokens)
         async with self.changed:
             while True:
@@ -256,15 +278,18 @@ class NebiusBudget:
                     raise BudgetStop("Nebius dispatch stopped after an unresolved or invalid request")
                 if self.at_dispatch_cutoff:
                     raise BudgetStop("Nebius dispatch cutoff reached")
-                if self.committed + bound <= self.cap:
+                pause = self.token_pause(tokens)
+                if self.committed + bound <= self.cap and not pause:
                     break
                 if self.settled + self.unknown_nusd + bound > self.cap:
                     raise BudgetStop("Nebius budget cannot cover the next request")
-                await self.changed.wait()
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(self.changed.wait(), pause or None)
             self.new_id += 1
             self.append({"event": "reserve", "serial": self.new_id, "request": key, "max_completion_tokens": max_tokens,
                              "bound_nusd": bound})
             self.held[self.new_id] = bound
+            self.sent[self.new_id] = (time.monotonic(), tokens)
             return self.new_id
 
     async def settle(self, serial, usage, max_tokens):
@@ -275,6 +300,7 @@ class NebiusBudget:
             self.append({"event": "settle", "serial": serial, "charge_nusd": cost, "usage": usage})
             self.held.pop(serial)
             self.settled += cost
+            self.sent[serial] = (self.sent[serial][0], usage["prompt_tokens"] + usage["completion_tokens"])
             self.changed.notify_all()
         return cost
 
@@ -282,6 +308,7 @@ class NebiusBudget:
         async with self.changed:
             self.append({"event": "release", "serial": serial, "reason": reason})
             self.held.pop(serial)
+            del self.sent[serial]
             self.changed.notify_all()
 
     async def unknown(self, serial):
