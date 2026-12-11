@@ -36,6 +36,8 @@ from scripts.cli_arguments import add_openai_endpoint_args
 from scripts.environments.inference.eval_env import configure_cli_logging, parse_args, run_generic_env_eval
 
 WORKERS = 16
+MAX_TURNS = 48
+TOP_P = 0.95
 ROOT = Path(__file__).resolve().parents[1]
 LABELS = ROOT / "ci_maintainer/tasks/choice-split.jsonl"
 session_deadline = ContextVar("ci_maintainer_eval_deadline")
@@ -119,6 +121,15 @@ def build_eval_environment(config):
     if config.get("reasoning_effort", "low") != "low":
         raise SystemExit("CI maintainer evaluation requires reasoning_effort=low")
     return MaintainerEnvironment(**dict(config, network=network, sandbox_backend="local", reasoning_effort="low"))
+
+
+def scoring_contract():
+    contract = TrainingContract.load(str(ROOT / RECIPE))
+    return contract, dict(contract.env_config.to_env_config(), max_turns=MAX_TURNS)
+
+
+def scoring_rollout(contract, env, model):
+    return replace(contract.rollout_config(env), model_name=model, episode_timeout=SESSION_SECONDS, top_p=TOP_P)
 
 
 def task_seed(seed, case):
@@ -231,8 +242,7 @@ def score(argv):
     ):
         raise ValueError("Evaluation requires a distinct verified category label for each admitted PR")
     verify_evaluation_roster(manifest, (label["category"] for label in labels.values()))
-    contract = TrainingContract.load(str(ROOT / RECIPE))
-    config = contract.env_config.to_env_config()
+    contract, config = scoring_contract()
     install_strace()
     sandbox = EvaluationSandbox(network="monitored", **config["sandbox_options"])
     env = build_eval_environment(dict(config, tasks_root=str(args.tasks_root), sandbox=sandbox))
@@ -241,7 +251,7 @@ def score(argv):
         args.receipts_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         env.grade_inputs = Path(tempfile.mkdtemp(prefix=f"seed-{args.seed}-", dir=args.receipts_dir)).resolve()
         print(f"Private pre-grading transcripts and test snapshots: {env.grade_inputs}", file=sys.stderr)
-        rollout = replace(contract.rollout_config(env), model_name=args.model, episode_timeout=SESSION_SECONDS)
+        rollout = scoring_rollout(contract, env, args.model)
 
         async def run():
             async with build_openai_client(args.base_url, args.api_key) as client:

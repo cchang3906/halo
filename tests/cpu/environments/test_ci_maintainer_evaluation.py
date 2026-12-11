@@ -345,16 +345,17 @@ def test_score_command_verifies_roster_pins_recipe_and_emits_one_aggregate(tmp_p
         assert (env.network, env.reasoning_effort, env.max_turns, env.tasks_root) == (
             "monitored",
             "low",
-            30,
+            48,
             str(tmp_path),
         )
+        assert "You have 48 turns" in env.system_prompt
         assert (
             rollout.model_name,
             rollout.episode_timeout,
             rollout.max_tokens,
             rollout.temperature,
             rollout.top_p,
-        ) == ("fixture", 1500, 8192, 1.0, 1.0)
+        ) == ("fixture", 1500, 8192, 1.0, 0.95)
         scores = evaluation.exam_scores(
             {
                 "0": [{"verdict": "catch", "clean_caught": {"P": True}}],
