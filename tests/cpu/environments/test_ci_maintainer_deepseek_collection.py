@@ -916,7 +916,7 @@ def test_student_prefix_strips_old_results_and_stops_before_entire_edit_turn():
     tool = {"role": "tool", "content": "old-output"}
     assert replay_prefix([read, tool, {"role": "assistant", "tool_calls": [call("read_file"), call("edit_file")]}]) == [[call("list_files")]]
     assert replay_prefix([{"role": "assistant", "content": "I would close"}]) == []
-    assert len(replay_prefix([read, tool] * 15)) == 14
+    assert len(replay_prefix([read, tool] * 19)) == 18
     with pytest.raises(ValueError, match="before the handoff"):
         replay_prefix([read, tool])
 
