@@ -5,8 +5,8 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## Track
 
-- Track: ft-gemma
-- Model: google/gemma-4-26B-A4B-it
+- Track: ft-gpt-oss
+- Model: openai/gpt-oss-20b
 - Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
 - Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
 - Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
@@ -16,6 +16,10 @@ update this file in the same commit as the manifest, and state no number here th
 ## What changed and why
 
 <!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+
+gpt-oss-20b is post-trained with Halo to maintain a Python repository's test suite when a pull request arrives. The agent writes tests only, never source. The request does not say what to do, so the agent has to choose. The change may need a new test. Or the suite already covers the change and should be left alone.
+
+`ci_maintainer/` holds the Halo environment, the grader, the data pipeline and the eval. Every score comes from running code on real merged pull requests. New tests are scored against hidden faulty versions of the source. On a pull request the suite already covers, an edited test earns credit only if it catches a small fault, built from the source diff, that the old suite missed. Leaving the suite alone is scored against the test that already guards the change.
 
 ## Result
 
@@ -38,9 +42,18 @@ The checkout takes precedence over the image's installed Halo. Before opening th
 
 <!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
 
+- [SWE-rebench](https://huggingface.co/datasets/nebius/SWE-rebench) (Nebius, CC BY 4.0): the source of most of our pull requests.
+- [BugSwarm](https://github.com/BugSwarm/bugswarm) (Tomassi et al., ICSE 2019): the source of a few of our pull requests.
+
 ## Limits
 
 <!-- Where it does not help, what it costs, what you did not test. -->
+
+- Python repositories with pytest suites only.
+- The agent never edits source.
+- Pull requests whose suites reach the public internet, or give different results on the grading host than when they were recorded, are left out and listed in the writeup.
+- Speed-ups add nothing to the headline. They are reported beside it, and the time they save varies with machine load.
+- The steps from a new pull request to an admitted task exist as separate commands, not yet as one documented command.
 
 ## Acknowledgment
 
