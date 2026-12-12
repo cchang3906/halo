@@ -59,3 +59,7 @@ def test_student_export_reads_scoring_receipts_and_skips_unusable_transcripts(tm
     write_json(tmp_path / "results/score-seed0.json", dict(complete=False, dataset_sha256="other"))
     with pytest.raises(ValueError, match="another plan"):
         player.export(None, tmp_path, tmp_path / "second.jsonl")
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

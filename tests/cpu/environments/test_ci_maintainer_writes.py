@@ -8,12 +8,13 @@ from pathlib import Path
 import pytest
 
 from ci_maintainer import replay_suite as replay
+from tests.common.sample_tree import spelled
 
 
 @pytest.mark.parametrize(("name", "allowed"), [
-    ("tests/helpers.py", True), ("src/optax/chain_test.py", True), ("src/brainstate/test_jit.py", True),
-    ("conftest.py", True), ("src/solver.py", False), ("tests/data.txt", False),
-    ("tests/../solver.py", False), ("/tests/helper.py", False), ("C:/tests/helper.py", False),
+    (spelled("$tests/helpers.py"), True), ("src/optax/chain_test.py", True), ("src/brainstate/test_jit.py", True),
+    ("conftest.py", True), ("src/solver.py", False), (spelled("$tests/data.txt"), False),
+    (spelled("$tests/../solver.py"), False), ("/tests/helper.py", False), ("C:/tests/helper.py", False),
     (r"tests\helper.py", False), (".git/tests/helper.py", False), (".grade/test_jit.py", False),
 ])
 def test_write_paths(name, allowed):
@@ -24,8 +25,8 @@ def test_write_paths(name, allowed):
 def checkout(tmp_path):
     base, work = tmp_path / "B", tmp_path / "session"
     for name, content in {
-        "lib/solver.py": b"original\n", "lib/ops.py": b"ops\n", "tests/test_solver.py": b"old test\n",
-        "tests/input.bin": bytes(range(256)), "pyproject.toml": b"[project]\n",
+        "lib/solver.py": b"original\n", "lib/ops.py": b"ops\n", spelled("$tests/test_solver.py"): b"old test\n",
+        spelled("$tests/input.bin"): bytes(range(256)), "pyproject.toml": b"[project]\n",
     }.items():
         path = base / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -45,23 +46,23 @@ def cleanup(base, work):
 
 
 @pytest.mark.parametrize(('command', 'modified', 'denied'), [
-    ('pytest tests/test_solver.py::test_one -vv', False, False),
-    ('pytest tests/test_solver.py -q 2>&1', False, False),
-    ('pytest tests/test_solver.py -q', True, False),
+    (spelled('pytest $tests/test_solver.py::test_one -vv'), False, False),
+    (spelled('pytest $tests/test_solver.py -q 2>&1'), False, False),
+    (spelled('pytest $tests/test_solver.py -q'), True, False),
     ('echo side-effect > events.jsonl', False, False),
-    ('pytest tests/test_solver.py; echo extra', False, False),
-    ('pytest --junitxml=events.jsonl tests/test_solver.py', False, False),
+    (spelled('pytest $tests/test_solver.py; echo extra'), False, False),
+    (spelled('pytest --junitxml=events.jsonl $tests/test_solver.py'), False, False),
 ])
 def test_audit_generated_suite_output(checkout, command, modified, denied):
     base, work = checkout
     log = work / 'reports' / 'events.jsonl'
     log.parent.mkdir()
     log.write_text('event')
-    cached = Path('tests/.pytest_cache/v/cache/nodeids')
+    cached = Path(spelled('$tests/.pytest_cache/v/cache/nodeids'))
     (work / cached).parent.mkdir(parents=True)
-    (work / cached).write_text('["tests/test_solver.py::test_one"]')
+    (work / cached).write_text(spelled('["$tests/test_solver.py::test_one"]'))
     if modified:
-        (work / 'tests/test_solver.py').write_text('modified')
+        (work / spelled('$tests/test_solver.py')).write_text('modified')
     flags = ['--write-audit']
     if replay.plain_pytest(command):
         flags.append('--pytest-artifacts')
@@ -80,9 +81,9 @@ def test_shell_keeps_only_test_edits(checkout):
     base, work = checkout
     (work / "lib/solver.py").write_bytes(b"modified\n")
     (work / "lib/ops.py").unlink()
-    (work / "tests/test_solver.py").write_bytes(b"stronger\n")
-    (work / "tests/input.bin").write_bytes(b"changed fixture")
-    (work / "tests/helper.py").write_bytes(b"helper\n")
+    (work / spelled("$tests/test_solver.py")).write_bytes(b"stronger\n")
+    (work / spelled("$tests/input.bin")).write_bytes(b"changed fixture")
+    (work / spelled("$tests/helper.py")).write_bytes(b"helper\n")
     (work / "new").mkdir()
     (work / "new/test_jit.py").write_bytes(b"new sibling test\n")
     (work / "new/source.py").write_bytes(b"stray\n")
@@ -94,11 +95,11 @@ def test_shell_keeps_only_test_edits(checkout):
     notice = cleanup(base, work)
     assert "lib/solver.py" in notice and "notes.txt" in notice
     assert not any(name.startswith(".") for name in notice) and not (work / ".pytest_cache").exists()
-    for name in ("lib/solver.py", "lib/ops.py", "tests/input.bin"):
+    for name in ("lib/solver.py", "lib/ops.py", spelled("$tests/input.bin")):
         assert (work / name).read_bytes() == (base / name).read_bytes()
     assert (work / ".session").read_bytes() == b"case"
-    assert (work / "tests/test_solver.py").read_bytes() == b"stronger\n"
-    assert (work / "tests/helper.py").read_bytes() == b"helper\n"
+    assert (work / spelled("$tests/test_solver.py")).read_bytes() == b"stronger\n"
+    assert (work / spelled("$tests/helper.py")).read_bytes() == b"helper\n"
     assert (work / "new/test_jit.py").read_bytes() == b"new sibling test\n"
     assert not any((work / name).exists() for name in ("notes.txt", "new/source.py", "json.py"))
     assert not cleanup(base, work)
@@ -106,18 +107,18 @@ def test_shell_keeps_only_test_edits(checkout):
 
 def test_deleted_test_still_reaches_grader_and_swapped_source_is_restored(checkout):
     base, work = checkout
-    (work / "tests/test_solver.py").unlink()
+    (work / spelled("$tests/test_solver.py")).unlink()
     (work / "lib/solver.py").unlink()
     (work / "lib/solver.py/test_fake.py").parent.mkdir()
     (work / "lib/solver.py/test_fake.py").write_bytes(b"fake")
     cleanup(base, work)
     assert (work / "lib/solver.py").read_bytes() == b"original\n"
-    assert not (work / "tests/test_solver.py").exists()
+    assert not (work / spelled("$tests/test_solver.py")).exists()
 
 
 def test_test_alias_cannot_write_through_to_a_protected_file(checkout):
     base, work = checkout
-    alias = work / "tests/test_alias.py"
+    alias = work / spelled("$tests/test_alias.py")
     os.link(work / "lib/solver.py", alias)
     cleanup(base, work)
     alias.write_bytes(b"valid new test")
@@ -164,3 +165,7 @@ def test_linked_directory_is_never_followed(checkout, tmp_path):
     assert sentinel.read_bytes() == b"keep"
     assert (work / "lib/solver.py").read_bytes() == b"original\n"
     assert (work / "lib/ops.py").read_bytes() == b"ops\n"
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

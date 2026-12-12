@@ -21,3 +21,7 @@ def test_gemma_consumes_the_same_preconversion_rows_as_gptoss(tmp_path):
     file.write_bytes(b'{"splits":["other"]}')
     with pytest.raises(ValueError, match='differ'):
         shared_rows(tmp_path)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

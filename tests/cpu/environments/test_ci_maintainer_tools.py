@@ -7,6 +7,7 @@ import pytest
 
 from ci_maintainer.environment import MaintainerEnvironment
 from halo.environments.episodes.episode_keys import SANDBOX_FAULT_KEY
+from tests.common.sample_tree import spelled
 
 
 @pytest.fixture
@@ -277,14 +278,14 @@ def test_write_protects_original_paths_and_allows_rewriting_a_new_test(episode):
         ("read_file", {"path": path}),
         ("run_bash_command", {"command": "rm lib/solver_test.py"}),
         ("write_file", {"path": "./" + path, "content": "overwrite"}),
-        ("write_file", {"path": "tests/test_new.py", "content": "draft"}),
+        ("write_file", {"path": spelled("$tests/test_new.py"), "content": "draft"}),
     )
     assert "edit_file" in refused and original == "original test"
     assert "edit_file" in refused_again
     _, _, new, missing = step(
-        ("write_file", {"path": "tests/test_new.py", "content": "second draft"}),
-        ("edit_file", {"path": "tests/test_new.py", "old_string": "second ", "new_string": ""}),
-        ("read_file", {"path": "tests/test_new.py"}),
+        ("write_file", {"path": spelled("$tests/test_new.py"), "content": "second draft"}),
+        ("edit_file", {"path": spelled("$tests/test_new.py"), "old_string": "second ", "new_string": ""}),
+        ("read_file", {"path": spelled("$tests/test_new.py")}),
         ("read_file", {"path": path}),
     )
     assert new == "draft" and "not found" in missing.lower()
@@ -393,3 +394,7 @@ def test_insert_before_rejects_both_neither_missing_ambiguous_and_source(episode
         {"path":"lib/solver.py","insert_before":"f"})])
     assert all("exactly one" in x for x in seen[:2])
     assert "0 declarations" in seen[2] and "2 declarations" in seen[3] and "outside" in seen[4]
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

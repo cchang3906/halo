@@ -9,6 +9,7 @@ import pytest
 
 from ci_maintainer import guards
 from ci_maintainer import replay_suite as replay
+from tests.common.sample_tree import spelled
 
 COMMAND = [sys.executable, "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider"]
 ENV = os.environ | {"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}
@@ -20,11 +21,12 @@ SMALL = "    assert price(10, 2) == 20\n"
 BULK = "    assert price(11, 2) == 17\n"
 ORDERS = (f"import time\n\nfrom pkg.core import price\n\n\ndef test_small_order():\n{SLEEP}{SMALL}\n\n"
           f"def test_bulk_order():\n{SLEEP}{BULK}")
+ORDERS_PATH = spelled("$tests/test_orders.py")
 FILES = {
-    "pkg/__init__.py": "", "pkg/core.py": CORE, "pkg/extra.py": EXTRA, "pkg/spin.py": SPIN, "tests/test_orders.py": ORDERS,
-    "tests/test_label.py": "from pkg.extra import label\n\n\ndef test_label():\n    assert label(True) == 'on'\n",
-    "tests/test_spin.py": "from pkg.spin import spin\n\n\ndef test_spin():\n    assert spin(3) == 0\n",
-    "tests/test_plain.py": "def test_plain():\n    assert sum([1, 2]) == 3\n",
+    "pkg/__init__.py": "", "pkg/core.py": CORE, "pkg/extra.py": EXTRA, "pkg/spin.py": SPIN, ORDERS_PATH: ORDERS,
+    spelled("$tests/test_label.py"): "from pkg.extra import label\n\n\ndef test_label():\n    assert label(True) == 'on'\n",
+    spelled("$tests/test_spin.py"): "from pkg.spin import spin\n\n\ndef test_spin():\n    assert spin(3) == 0\n",
+    spelled("$tests/test_plain.py"): "def test_plain():\n    assert sum([1, 2]) == 3\n",
 }
 SAMPLE = ("def outside(x):\n    return x + 1\n\n\ndef sample(a, b):  # a < b\n    if (a < b) and a is not None:\n"
           "        return a * 2 - b\n    return a in b or True\n")
@@ -42,7 +44,7 @@ def trees(tmp_path):
     return original, edited, work
 
 
-def guard(trees, edited_test, target="tests/test_orders.py", **options):
+def guard(trees, edited_test, target=ORDERS_PATH, **options):
     original, edited, work = trees
     (edited / target).write_text(edited_test)
     return guards.check(COMMAND, ENV, work, original, edited, target, **options)
@@ -62,10 +64,10 @@ def test_only_additions_leave_existing_code_unchanged():
 
 def test_durations_use_outcome_keys(tmp_path):
     xml = tmp_path / "run.xml"
-    xml.write_text('<testsuites><testsuite><testcase classname="tests.test_a" name="test_x" time="0.25"/>'
-                   '<testcase classname="tests.test_a" name="test_x" time="0.5"><error/></testcase>'
-                   '<testcase classname="tests.test_a" name="test_y" time="1.0"><skipped/></testcase></testsuite></testsuites>')
-    assert guards.durations(xml) == {"tests.test_a::test_x": 0.75, "tests.test_a::test_y": 1.0}
+    xml.write_text(spelled('<testsuites><testsuite><testcase classname="$tests.test_a" name="test_x" time="0.25"/>'
+                   '<testcase classname="$tests.test_a" name="test_x" time="0.5"><error/></testcase>'
+                   '<testcase classname="$tests.test_a" name="test_y" time="1.0"><skipped/></testcase></testsuite></testsuites>'))
+    assert guards.durations(xml) == {spelled("$tests.test_a::test_x"): 0.75, spelled("$tests.test_a::test_y"): 1.0}
     assert guards.durations(xml).keys() == replay.outcomes(xml).keys()
 
 
@@ -95,7 +97,7 @@ def test_seeded_faults_are_repeatable_single_edits_inside_listed_functions():
 
 def test_executed_functions_skip_tests_and_honour_watch(trees):
     original, _, work = trees
-    paths = ["tests/test_orders.py", "tests/test_label.py"]
+    paths = [ORDERS_PATH, spelled("$tests/test_label.py")]
     assert guards.executed_functions(COMMAND, ENV, original, paths, work) == {("pkg/core.py", 1), ("pkg/extra.py", 4)}
     assert guards.executed_functions(COMMAND, ENV, original, paths, work, watch=["pkg/extra.py"]) == {("pkg/extra.py", 4)}
     assert len(guards.seeded_faults(EXTRA, {4}, "seed", 12)) == 2
@@ -103,7 +105,7 @@ def test_executed_functions_skip_tests_and_honour_watch(trees):
 
 def test_guard_traces_child_python_calls_and_ignores_collection_only_code(trees):
     original, _, work = trees
-    target = "tests/test_command.py"
+    target = spelled("$tests/test_command.py")
     (original / target).write_text(
         "import subprocess, sys, pytest\nfrom pkg.extra import label\nfrom pkg.spin import spin\nlabel(True)\n"
         "@pytest.fixture\ndef value():\n    return spin(1)\n"
@@ -166,16 +168,16 @@ def test_assertion_moved_to_a_new_test_keeps_every_catch(trees):
 
 
 def test_unreported_timeout_cannot_establish_a_catch_or_loss(trees):
-    report = guard(trees, "def test_spin():\n    assert True\n", target="tests/test_spin.py")
+    report = guard(trees, "def test_spin():\n    assert True\n", target=spelled("$tests/test_spin.py"))
     assert report["tried"] == 1 and report["caught_before"] == report["lost"] == []
     assert report["reason"]
     assert all((tree / "pkg/spin.py").read_text() == SPIN for tree in trees[:2])
 
 
 @pytest.mark.parametrize("side", ["original", "edited"])
-@pytest.mark.parametrize("outcomes", [None, {"::collection": "error"}, {"tests.test_label::test_label": "skipped"}])
+@pytest.mark.parametrize("outcomes", [None, {"::collection": "error"}, {spelled("$tests.test_label::test_label"): "skipped"}])
 def test_inconclusive_fault_replay_neither_earns_speed_nor_loses_coverage(trees, monkeypatch, side, outcomes):
-    target = "tests/test_label.py"
+    target = spelled("$tests/test_label.py")
     measure = guards.measure
 
     def replay_fault(command, env, tree, paths, xml, timeout):
@@ -190,7 +192,7 @@ def test_inconclusive_fault_replay_neither_earns_speed_nor_loses_coverage(trees,
 
 
 def test_unfinished_ordinary_edited_run_is_not_a_lost_catch(trees, monkeypatch):
-    target = "tests/test_label.py"
+    target = spelled("$tests/test_label.py")
     measure = guards.measure
 
     def replay_except_edited(command, env, tree, paths, xml, timeout):
@@ -204,7 +206,7 @@ def test_unfinished_ordinary_edited_run_is_not_a_lost_catch(trees, monkeypatch):
 
 
 def test_a_confirmed_loss_survives_another_inconclusive_fault(trees, monkeypatch):
-    target = "tests/test_label.py"
+    target = spelled("$tests/test_label.py")
     measure = guards.measure
 
     def replay_fault(command, env, tree, paths, xml, timeout):
@@ -219,7 +221,7 @@ def test_a_confirmed_loss_survives_another_inconclusive_fault(trees, monkeypatch
 
 
 def test_target_without_source_calls_has_no_guard(trees):
-    report = guard(trees, FILES["tests/test_plain.py"], target="tests/test_plain.py")
+    report = guard(trees, FILES[spelled("$tests/test_plain.py")], target=spelled("$tests/test_plain.py"))
     assert report["reason"] == "no source function executed" and report["tried"] == 0
 
 
@@ -237,7 +239,7 @@ def test_budget_expiring_after_a_confirmed_loss_keeps_the_loss(trees, monkeypatc
 
     monkeypatch.setattr(guards, "time", SimpleNamespace(monotonic=lambda: monotonic() + elapsed))
     monkeypatch.setattr(guards, "measure", finish_first_fault)
-    report = guard(trees, "def test_label():\n    assert True\n", target="tests/test_label.py")
+    report = guard(trees, "def test_label():\n    assert True\n", target=spelled("$tests/test_label.py"))
     assert len(report["caught_before"]) == 2 and len(report["lost"]) == 1 and report["reason"] is None
 
 
@@ -260,3 +262,7 @@ def test_cache_runs_the_original_side_once(trees, monkeypatch, tmp_path):
     assert edited in runs and original not in runs
     kept = ("tried", "caught_before", "lost", "seconds_before", "reason")
     assert {k: second[k] for k in kept} == {k: first[k] for k in kept} and not first["reason"]
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

@@ -538,3 +538,7 @@ async def test_collector_preserves_closing_transcript_if_grader_times_out(tmp_pa
         saved = json.load(stream)
     assert not saved["scored"] and saved["error_type"] == "TimeoutError"
     assert saved["messages"][-1]["content"] == "done" and saved["info"]["tests"] == {"test_a.py":"pass"}
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

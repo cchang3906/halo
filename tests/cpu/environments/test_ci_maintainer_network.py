@@ -311,3 +311,7 @@ def test_monitored_training_counts_episodes_per_step_in_production_hook(monkeypa
         train.configure_trainer(TestTrainer, SimpleNamespace(environment_type="other"), rollouts, settings)
         is TestTrainer
     )
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

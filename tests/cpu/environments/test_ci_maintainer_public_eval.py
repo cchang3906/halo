@@ -11,8 +11,6 @@ from ci_maintainer import eval_release
 from ci_maintainer.collection.protocol import digest, encoded
 from ci_maintainer.gptoss import serve
 
-pytestmark = pytest.mark.cpu
-
 
 def release_fixture(folder, monkeypatch):
     (folder / "tasks").mkdir()
@@ -99,3 +97,7 @@ def test_server_uses_inference_template_and_recorded_options():
     tools = json.loads((serve.TEMPLATE.parents[2] / "ci_maintainer/gptoss/server-tools.json").read_bytes())
     old = engine.from_string(source.replace("{%- if tools -%}", "{%- if tools is defined -%}", 1))
     assert template.render(messages=messages, tools=tools) == old.render(messages=messages, tools=tools)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

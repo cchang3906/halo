@@ -6,8 +6,6 @@ import yaml
 
 from ci_maintainer import choice_split as split
 
-pytestmark = pytest.mark.cpu
-
 
 def bank():
     labels = {}
@@ -96,3 +94,7 @@ def test_repository_transfer_cannot_cross_the_frozen_groups(monkeypatch):
     }
     with pytest.raises(ValueError, match="CHECK shares a repository"):
         split.validate(labels, {"old": "sft", "new": "check"})
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

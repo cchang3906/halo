@@ -84,3 +84,7 @@ def test_structured_public_reasoning_keeps_only_returned_text_once():
     assert turn_from_chat_completion(wire, RolloutConfig()).reasoning == "First second."
     msg["reasoning_content"] = "Already joined."
     assert turn_from_chat_completion(wire, RolloutConfig()).reasoning == "Already joined."
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

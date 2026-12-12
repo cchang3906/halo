@@ -5,6 +5,7 @@ import sys
 import pytest
 
 from ci_maintainer import sft_rows
+from tests.common.sample_tree import spelled
 
 
 TOOLS = [{'type': 'function', 'function': {'name': name}} for name in ('read_file', 'run_bash_command', 'edit_file')]
@@ -18,13 +19,13 @@ def write_rows(path, rows):
 
 def review_messages(test='test_roundtrip', scope='pkg/core.py'):
     messages = [{'role': 'user', 'content': 'Review the PR.'}]
-    for i, (path, content) in enumerate([(scope, 'def encode(x): return x'), ('tests/test_api.py', f'def {test}():\n    assert encode(3) == 3')]):
+    for i, (path, content) in enumerate([(scope, 'def encode(x): return x'), (spelled('$tests/test_api.py'), f'def {test}():\n    assert encode(3) == 3')]):
         call = {'id': str(i), 'type': 'function',
                 'function': {'name': 'read_file', 'arguments': json.dumps({'path': path})}}
         messages.extend([{'role': 'assistant', 'tool_calls': [call]},
                          {'role': 'tool', 'tool_call_id': str(i), 'content': content}])
     call = {'id': 'run', 'type': 'function', 'function': {'name': 'run_bash_command',
-            'arguments': json.dumps({'command': f'pytest tests/test_api.py::{test} -q'})}}
+            'arguments': json.dumps({'command': spelled(f'pytest $tests/test_api.py::{test} -q')})}}
     return [*messages, {'role': 'assistant', 'tool_calls': [call]},
             {'role': 'tool', 'tool_call_id': 'run', 'content': '. [100%]\n1 passed in 0.02s'},
             {'role': 'assistant', 'content': 'Existing test_roundtrip covers this behaviour.'}]
@@ -45,7 +46,7 @@ def gate(tmp_path, episodes, grades, held=(), covered=(), count=None, header=HEA
                'group': (groups or {}).get(i, 'test' if i in held else 'sft'),
                'kind': 'covered' if i in covered else 'coverage'} for i in ids]
     futures = [{'id': i, 'answer': json.dumps([{'name': 'P', 'reproduces': 'P', 'files': {'pkg/core.py': 'HIDDEN BODY'},
-                'caught_by_suite': i in covered, 'suite_catches': ['tests.test_api::test_roundtrip'] if i in covered else []}])}
+                'caught_by_suite': i in covered, 'suite_catches': [spelled('$tests.test_api::test_roundtrip')] if i in covered else []}])}
                for i in ids]
     keys = [{'id': e['id'], 'sample_index': e['sample_index'], 'grade': g} for e, g in zip(episodes, grades, strict=True)]
     output = tmp_path / 'out.jsonl'
@@ -73,7 +74,7 @@ def test_archive_uses_regrade_by_id_and_sample_and_exports_only_trainer_fields(t
 
 @pytest.mark.parametrize('bad', [
     {'red_at_base': ['test_red']}, {'new_skips': ['test_skip']}, {'comment_failures': ['test_hash']},
-    {'control_failures': {'refactor': ['test_private']}}, {'lost_targets': ['tests/test_api.py']},
+    {'control_failures': {'refactor': ['test_private']}}, {'lost_targets': [spelled('$tests/test_api.py')]},
     {'lost_catches': {'regression': ['test_old']}}, {'guards': [{'reason': None, 'lost': ['fault1']}]},
     {'inherited_lost': ['test_old']}, {'unfinished': ['P']}, {'comment_unfinished': True}, {'network_use': ['192.0.2.1']},
 ])
@@ -93,7 +94,7 @@ def test_no_edit_requires_inspection_of_the_change_and_an_actual_covering_test(t
 
 
 def test_no_edit_recognizes_a_shell_read_of_changed_source_but_not_a_listing():
-    evidence = ({'pkg/core.py'}, {'tests.test_api::test_roundtrip'})
+    evidence = ({'pkg/core.py'}, {spelled('$tests.test_api::test_roundtrip')})
     for command, output, expected in [('cat pkg/core.py', 'def encode(x): return x', ['no edit']),
                                       ('rg --files pkg/core.py', 'pkg/core.py', [])]:
         messages = review_messages()
@@ -105,7 +106,7 @@ def test_no_edit_recognizes_a_shell_read_of_changed_source_but_not_a_listing():
 
 def test_covered_training_reward_requires_the_real_witness_and_final_summary():
     futures = [dict(reproduces=True, files={'pkg/core.py': ''}, caught_by_suite=True,
-                    suite_catches=['tests.test_api::test_roundtrip'])]
+                    suite_catches=[spelled('$tests.test_api::test_roundtrip')])]
     for messages, expected in (([], 0), (review_messages(), 1), (review_messages(test='test_other'), 0),
                                (review_messages()[:-1], 0)):
         report = sft_rows.settle_covered_review({'verdict': 'covered', 'score': 0}, messages, futures)
@@ -118,7 +119,7 @@ def test_expert_export_keeps_only_the_requested_action_under_the_ordinary_prompt
     task = 'repo-10'
     messages = [{'role': 'system', 'content': SYSTEM_PROMPT.format(max_turns=30, timeout=180)}, *review_messages()]
     labels = write_rows(tmp_path / 'labels', [dict(id=task, repo='a/repo', group='sft', held_out=False, kind='covered')])
-    futures = [dict(reproduces=True, files={'pkg/core.py': ''}, caught_by_suite=True, suite_catches=['tests.test_api::test_roundtrip'])]
+    futures = [dict(reproduces=True, files={'pkg/core.py': ''}, caught_by_suite=True, suite_catches=[spelled('$tests.test_api::test_roundtrip')])]
     tasks = write_rows(tmp_path / 'tasks', [dict(id=task, prompt=messages[1]['content'], answer=json.dumps(futures))])
     probes = write_rows(tmp_path / 'probes', [dict(id=task, action='inspected-no-edit', max_turns=30)])
     folder = tmp_path / task
@@ -151,7 +152,7 @@ def test_covered_demonstration_requires_running_and_naming_the_witness_without_s
     only, = gate(tmp_path, samples, [grade('covered', 0)] * len(samples), covered={'a'})
     assert (only['sample_index'], only['source'], only['actions']) == (4, 'expert', ['no edit'])
     assert not sft_rows.actions(grade('covered', 0, refused_outside_write=True), {'kind': 'covered'}, valid,
-                                ({'pkg/core.py'}, {'tests.test_api::test_roundtrip'}))
+                                ({'pkg/core.py'}, {spelled('$tests.test_api::test_roundtrip')}))
 
 
 def test_legacy_shell_restore_disqualifies_a_source_edit():
@@ -159,7 +160,7 @@ def test_legacy_shell_restore_disqualifies_a_source_edit():
     shell = history[-2]
     shell['content'] = "Workspace changes undone: '__pycache__/core.cpython-311.pyc'\n1 passed"
     assert not sft_rows.attempted_source_write(history)
-    shell['content'] = "Workspace changes undone: 'pkg/core.py', 'tests/test_core.py'\n1 passed"
+    shell['content'] = spelled("Workspace changes undone: 'pkg/core.py', '$tests/test_core.py'\n1 passed")
     assert sft_rows.attempted_source_write(history)
     shell['content'] = "Workspace changes undone: 'pytest-of-ci-60005/pytest-0/test_cli0/f.py'\n1 passed"
     assert not sft_rows.attempted_source_write(history)
@@ -217,26 +218,26 @@ def test_only_the_frozen_sft_group_can_export_a_demonstration(tmp_path):
 ])
 def test_named_covering_witness_by_clean_whole_file(summary, expected):
     messages=review_messages()
-    messages[-3]["tool_calls"][0]["function"]["arguments"]=json.dumps({"command":"pytest tests/test_api.py -q"})
+    messages[-3]["tool_calls"][0]["function"]["arguments"]=json.dumps({"command":spelled("pytest $tests/test_api.py -q")})
     messages[-2]["content"]=summary
-    assert sft_rows.reviewed_cover(messages, {"pkg/core.py"}, {"tests.test_api::test_roundtrip"}) is expected
+    assert sft_rows.reviewed_cover(messages, {"pkg/core.py"}, {spelled("$tests.test_api::test_roundtrip")}) is expected
     messages[-1]["content"]="Covered."
-    assert not sft_rows.reviewed_cover(messages, {"pkg/core.py"}, {"tests.test_api::test_roundtrip"})
+    assert not sft_rows.reviewed_cover(messages, {"pkg/core.py"}, {spelled("$tests.test_api::test_roundtrip")})
 
 
 def test_reading_changed_lines_on_a_later_page_of_the_packed_diff():
     messages = review_messages(scope='.ci/last-commit.diff')
     messages[2]['content'] = '[lines 12-15 of 20]\n-    return x\n+    return x + 1'
-    assert sft_rows.reviewed_cover(messages, {'pkg/core.py'}, {'tests.test_api::test_roundtrip'})
+    assert sft_rows.reviewed_cover(messages, {'pkg/core.py'}, {spelled('$tests.test_api::test_roundtrip')})
     messages[2]['content'] = '[lines 1-2 of 20]\n--- a/pkg/core.py\n+++ b/pkg/core.py'
-    assert not sft_rows.reviewed_cover(messages, {'pkg/core.py'}, {'tests.test_api::test_roundtrip'})
+    assert not sft_rows.reviewed_cover(messages, {'pkg/core.py'}, {spelled('$tests.test_api::test_roundtrip')})
 
 
 def test_verbose_witness_counts_even_when_another_test_is_skipped():
-    args = ['pytest', 'tests/test_api.py', '-vv']
-    content = 'tests/test_api.py::test_roundtrip PASSED [50%]\n1 passed, 1 skipped'
-    assert sft_rows.pytest_witness(args, content, 'tests.test_api::test_roundtrip')
-    assert not sft_rows.pytest_witness(args, content, 'tests.test_api::test_other')
+    args = ['pytest', spelled('$tests/test_api.py'), '-vv']
+    content = spelled('$tests/test_api.py::test_roundtrip PASSED [50%]\n1 passed, 1 skipped')
+    assert sft_rows.pytest_witness(args, content, spelled('$tests.test_api::test_roundtrip'))
+    assert not sft_rows.pytest_witness(args, content, spelled('$tests.test_api::test_other'))
 
 
 @pytest.mark.parametrize('command,summary,ok', [
@@ -245,11 +246,11 @@ def test_verbose_witness_counts_even_when_another_test_is_skipped():
     ('cd tests; pytest test_api.py -x 2>&1 | tail -4', '3 passed', False),
     ('cd tests && pytest -q', '3 passed', True),
     ('cd missing && pytest -q', '3 passed', False),
-    ('cd /root/workspace 2>/dev/null; python -m pytest tests/test_api.py -q 2>&1 | tail -20', '3 passed', False),
-    ('cd /root/workspace 2>/dev/null && pytest tests/test_api.py', '3 passed', False),
-    ('cd /etc 2>/dev/null; pytest tests/test_api.py', '3 passed', False),
-    ('cd "$(git rev-parse --show-toplevel 2>/dev/null || echo .)"; python -m pytest tests/test_api.py -q 2>&1 | tail -20', '3 passed', True),
-    ('cd "$(pwd; echo .)"; pytest tests/test_api.py', '3 passed', False),
+    (spelled('cd /root/workspace 2>/dev/null; python -m pytest $tests/test_api.py -q 2>&1 | tail -20'), '3 passed', False),
+    (spelled('cd /root/workspace 2>/dev/null && pytest $tests/test_api.py'), '3 passed', False),
+    (spelled('cd /etc 2>/dev/null; pytest $tests/test_api.py'), '3 passed', False),
+    (spelled('cd "$$(git rev-parse --show-toplevel 2>/dev/null || echo .)"; python -m pytest $tests/test_api.py -q 2>&1 | tail -20'), '3 passed', True),
+    (spelled('cd "$$(pwd; echo .)"; pytest $tests/test_api.py'), '3 passed', False),
     ('cd /workspace && pytest -q', '3 passed', False),
     ('pytest -k unrelated', '3 passed', False),
     ('pytest --collect-only', '3 passed', False),
@@ -260,70 +261,74 @@ def test_verbose_witness_counts_even_when_another_test_is_skipped():
     ('printf "3 passed" | tail -2', '3 passed', False),
 ])
 def test_shared_pytest_command_evidence(command, summary, ok):
-    assert sft_rows.pytest_witness(command, summary, 'tests.test_api::test_roundtrip', '/tmp/task') is ok
+    assert sft_rows.pytest_witness(command, summary, spelled('$tests.test_api::test_roundtrip'), '/tmp/task') is ok
 
 @pytest.mark.parametrize("answer,expected", [
-    ("The tests in tests/test_api.py already guard the change.", True),
+    (spelled("The tests in $tests/test_api.py already guard the change."), True),
     ("The tests in test_api.py already guard the change.", True),
     ("The tests in other/tests/test_api.py already guard the change.", False),
-    ("The tests in tests/test_other.py already guard the change.", False),
-    ("The change is covered.\n\n```pytest tests/test_api.py\n1 passed```", False),
-    ("The change is covered. I ran `pytest tests/test_api.py -q`.", False),
-    ("tests/test_api.py::test_unrelated covers the change.", False),
+    (spelled("The tests in $tests/test_other.py already guard the change."), False),
+    (spelled("The change is covered.\n\n```pytest $tests/test_api.py\n1 passed```"), False),
+    (spelled("The change is covered. I ran `pytest $tests/test_api.py -q`."), False),
+    (spelled("$tests/test_api.py::test_unrelated covers the change."), False),
 ])
 def test_file_level_review_requires_a_matching_guard_file(answer, expected):
     messages = review_messages()
     messages[-1]["content"] = answer
-    catches = {"tests.test_api::test_roundtrip", "tests.test_other::test_unrelated"}
+    catches = {spelled("$tests.test_api::test_roundtrip"), spelled("$tests.test_other::test_unrelated")}
     assert sft_rows.reviewed_cover(messages, {"pkg/core.py"}, catches) is expected
 
 
 @pytest.mark.parametrize("command,run_output,expected", [
-    ("timeout 30 python -m pytest tests/test_api.py -q", "3 passed", True),
-    ("timeout 30 python -m pytest tests/test_api.py -q", "Error: stopped: the command ran longer than 30 seconds", False),
-    ("cd /tmp/task; pwd; pytest tests/test_api.py -q", "/tmp/task\n3 passed", True),
-    ("cd /tmp/other; pwd; pytest tests/test_api.py -q", "/tmp/other\n3 passed", False),
-    ("pwd; pytest tests/test_api.py -q", "/tmp/task\n3 passed", True),
+    (spelled("timeout 30 python -m pytest $tests/test_api.py -q"), "3 passed", True),
+    (spelled("timeout 30 python -m pytest $tests/test_api.py -q"), "Error: stopped: the command ran longer than 30 seconds", False),
+    (spelled("cd /tmp/task; pwd; pytest $tests/test_api.py -q"), "/tmp/task\n3 passed", True),
+    (spelled("cd /tmp/other; pwd; pytest $tests/test_api.py -q"), "/tmp/other\n3 passed", False),
+    (spelled("pwd; pytest $tests/test_api.py -q"), "/tmp/task\n3 passed", True),
     ("cd tests; pwd; pytest test_api.py -q", "/tmp/task/tests\n3 passed", True),
     ("cd tests; pwd; pytest test_api.py -q", "/tmp/task/other\n3 passed", False),
     ("cd tests; pwd; echo 3 passed", "/tmp/task/tests\n3 passed", False),
-    ("pytest tests/test_api.py -k 'drawdown or roundtrip' -q", "1 passed, 6 deselected", True),
-    ("pytest tests/test_api.py -k 'drawdown or roundtrip' -q", "1 passed, 1 skipped, 6 deselected", False),
-    ("pytest tests/test_api.py -m roundtrip -q", "1 passed, 6 deselected", False),
-    ("pytest tests/test_api.py -k 'drawdown or not roundtrip' -q", "1 passed, 6 deselected", False),
+    (spelled("pytest $tests/test_api.py -k 'drawdown or roundtrip' -q"), "1 passed, 6 deselected", True),
+    (spelled("pytest $tests/test_api.py -k 'drawdown or roundtrip' -q"), "1 passed, 1 skipped, 6 deselected", False),
+    (spelled("pytest $tests/test_api.py -m roundtrip -q"), "1 passed, 6 deselected", False),
+    (spelled("pytest $tests/test_api.py -k 'drawdown or not roundtrip' -q"), "1 passed, 6 deselected", False),
     ("pytest -k roundtrip -q", "1 passed, 6 deselected", False),
-    ("pytest tests/test_api.py -k roundtrip -q", "1 passed, 6 deselected\n[pytest exit=1 root=/tmp/task cwd=]", False),
-    ("pytest tests/test_api.py -k roundtrip -vv",
-     "tests/test_api.py::TestApi::test_roundtrip PASSED [100%]\n1 passed, 6 deselected", True),
-    ("pytest tests/test_api.py -vv",
-     "tests/test_api.py::Other::test_roundtrip PASSED [50%]\n"
-     "tests/test_api.py::TestApi::test_roundtrip SKIPPED [100%]\n1 passed, 1 skipped", False),
-    ("pytest tests/test_api.py::Other::test_roundtrip -q", "1 passed", False),
-    ("pytest tests/test_api.py::TestApi::test_roundtrip -q", "1 passed", True),
-    ("pytest tests/test_api.py -s", "1 passed\noutput before the timeout", False),
-    ("pytest tests/test_api.py -q", "1 passed, 1 xfailed", False),
-    ("pytest tests/test_api.py -q", "1 passed, 1 deselected", False),
+    (spelled("pytest $tests/test_api.py -k roundtrip -q"), "1 passed, 6 deselected\n[pytest exit=1 root=/tmp/task cwd=]", False),
+    (spelled("pytest $tests/test_api.py -k roundtrip -vv"),
+     spelled("$tests/test_api.py::TestApi::test_roundtrip PASSED [100%]\n1 passed, 6 deselected"), True),
+    (spelled("pytest $tests/test_api.py -vv"),
+     spelled("$tests/test_api.py::Other::test_roundtrip PASSED [50%]\n"
+     "$tests/test_api.py::TestApi::test_roundtrip SKIPPED [100%]\n1 passed, 1 skipped"), False),
+    (spelled("pytest $tests/test_api.py::Other::test_roundtrip -q"), "1 passed", False),
+    (spelled("pytest $tests/test_api.py::TestApi::test_roundtrip -q"), "1 passed", True),
+    (spelled("pytest $tests/test_api.py -s"), "1 passed\noutput before the timeout", False),
+    (spelled("pytest $tests/test_api.py -q"), "1 passed, 1 xfailed", False),
+    (spelled("pytest $tests/test_api.py -q"), "1 passed, 1 deselected", False),
 ])
 def test_guard_pass_needs_unambiguous_command_and_outcome(command, run_output, expected):
-    key = 'tests.test_api.TestApi::test_roundtrip'
+    key = spelled('$tests.test_api.TestApi::test_roundtrip')
     assert sft_rows.pytest_witness(command, run_output, key, '/tmp/task') is expected
 
 def test_bare_filename_needs_an_explicit_file_run():
     messages = review_messages()
     messages[-3]["tool_calls"][0]["function"]["arguments"] = json.dumps({"command": "pytest tests -q"})
     messages[-1]["content"] = "test_api.py covers the change."
-    catches = {"tests.test_api::test_roundtrip"}
+    catches = {spelled("$tests.test_api::test_roundtrip")}
     assert not sft_rows.reviewed_cover(messages, {"pkg/core.py"}, catches)
-    messages[-1]["content"] = "tests/test_api.py covers the change."
+    messages[-1]["content"] = spelled("$tests/test_api.py covers the change.")
     assert sft_rows.reviewed_cover(messages, {"pkg/core.py"}, catches)
 
 
 def test_full_dotted_class_must_match_the_guard():
     messages = review_messages()
     messages[-3]["tool_calls"][0]["function"]["arguments"] = json.dumps(
-        {"command": "pytest tests/test_api.py::TestApi::test_roundtrip -q"})
-    catches = {"tests.test_api.TestApi::test_roundtrip"}
-    messages[-1]["content"] = "tests.test_api.TestApi.test_roundtrip covers the change."
+        {"command": spelled("pytest $tests/test_api.py::TestApi::test_roundtrip -q")})
+    catches = {spelled("$tests.test_api.TestApi::test_roundtrip")}
+    messages[-1]["content"] = spelled("$tests.test_api.TestApi.test_roundtrip covers the change.")
     assert sft_rows.reviewed_cover(messages, {"pkg/core.py"}, catches)
     messages[-1]["content"] = "other.test_api.TestApi.test_roundtrip covers the change."
     assert not sft_rows.reviewed_cover(messages, {"pkg/core.py"}, catches)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

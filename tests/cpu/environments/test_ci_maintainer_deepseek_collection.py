@@ -18,6 +18,7 @@ import pytest
 from ci_maintainer import deepseek_collection as collection
 from ci_maintainer.collection import baseline, hosts, protocol, receipts
 from ci_maintainer.choice_split import choice_kind
+from tests.common.sample_tree import spelled
 
 
 def save(path, value):
@@ -190,7 +191,7 @@ def test_legacy_trial_migration_uses_the_original_base_without_rewriting_receipt
 
     def rescore(report, transcript, futures, base_files):
         assert report == grade and transcript == messages
-        assert futures == [{}] and base_files == {"tests/test_guard.py"}
+        assert futures == [{}] and base_files == {spelled("$tests/test_guard.py")}
         return {"verdict": "covered", "reviewed_cover": True, "train_reward": 1}
 
     monkeypatch.setattr(sft_rows, "rescore_transcript_grade", rescore)
@@ -207,7 +208,7 @@ def test_legacy_trial_migration_uses_the_original_base_without_rewriting_receipt
 def test_pulled_round_one_review_rescores_prior_credit(tmp_path):
     key = "example"
     calls = [("read_file", {"path": "src/public.py"}, "def public(): pass"),
-             ("run_bash_command", {"command": "python -m pytest tests/test_api.py -q 2>&1 | tail -20"},
+             ("run_bash_command", {"command": spelled("python -m pytest $tests/test_api.py -q 2>&1 | tail -20")},
               "1 passed in 0.1s")]
     messages = []
     for i, (name, args, reply) in enumerate(calls):
@@ -216,7 +217,7 @@ def test_pulled_round_one_review_rescores_prior_credit(tmp_path):
     messages.append(dict(role="assistant", content="test_public covers this change."))
     row = dict(id=key, kind="covered", messages=messages, grade=dict(verdict="covered", train_reward=0),
                E1_sft_training_admitted=True, E2_frozen_harness=True, E4_closed_naturally=True, E5_no_flagged_network=True)
-    futures = [dict(reproduces=True, caught_by_suite=True, suite_catches=["tests.test_api::test_public"], files={"src/public.py": ""})]
+    futures = [dict(reproduces=True, caught_by_suite=True, suite_catches=[spelled("$tests.test_api::test_public")], files={"src/public.py": ""})]
     updated = collection.migrated_trial_session(row, tmp_path, {key: {"answer": json.dumps(futures)}}, {})
     assert updated["own_kind_credit"] and updated["grade"]["train_reward"] == 1
     assert row["grade"]["train_reward"] == 0
@@ -1279,3 +1280,7 @@ def test_worker_archives_the_unreasoned_tool_call_and_closing_reply(tmp_path, mo
     summary = runner.readout([case], [record])
     assert summary["valid"] and summary["missing_no_call_reasoning"] == 1
     assert summary["missing_tool_call_reasoning"] == (0 if correction else 1)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

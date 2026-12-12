@@ -7,6 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.common.sample_tree import spelled
+
 NEEDS_TRACER = pytest.mark.skipif(
     os.geteuid() != 0 or not shutil.which("strace"), reason="baseline replay requires root and strace"
 )
@@ -26,7 +28,7 @@ def test_original():
     assert not Path("main.sh").exists()
     Path("replay-only").touch(exist_ok=False)
 """
-NODE = "tests.test_sample::test_original"
+NODE = spelled("$tests.test_sample::test_original")
 
 
 def make_task(tmp_path, code=TEST, expected=None):
@@ -60,16 +62,16 @@ def test_added_removed_and_changed_outcomes_report_source_path(tmp_path):
     task = make_task(
         tmp_path,
         TEST + "\ndef test_added():\n    pass\n",
-        {NODE: "skipped", "tests.test_sample::test_removed": "passed"},
+        {NODE: "skipped", spelled("$tests.test_sample::test_removed"): "passed"},
     )
     result = baseline.check_case(task, SCOPE, timeout=20)
     assert result["status"] == "mismatch"
     assert not result["exact_archive_match"] and result["network_use"] == []
     changes = {row["test_id"]: (row["path"], row["expected"], row["observed"]) for row in result["mismatches"]}
     assert changes == {
-        "tests.test_sample::test_added": ("tests/test_sample.py", None, "passed"),
-        NODE: ("tests/test_sample.py", "skipped", "passed"),
-        "tests.test_sample::test_removed": ("tests/test_sample.py", "passed", None),
+        spelled("$tests.test_sample::test_added"): (spelled("$tests/test_sample.py"), None, "passed"),
+        NODE: (spelled("$tests/test_sample.py"), "skipped", "passed"),
+        spelled("$tests.test_sample::test_removed"): (spelled("$tests/test_sample.py"), "passed", None),
     }
 
 
@@ -155,3 +157,7 @@ def test_admission_artifact_filters_original_rows_and_binds_actual_dataset(tmp_p
     with pytest.raises(ValueError, match="SHA-256"):
         train.configure_trainer(object, env, rollouts, settings, dataset=[str(dataset)])
     assert installed == [True]
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

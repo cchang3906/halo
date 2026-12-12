@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from ci_maintainer import speed_routes
+from tests.common.sample_tree import spelled
 
 WAIT_TEST = """import threading
 import time
@@ -177,11 +178,11 @@ def test_slow_paths_use_packed_junit_timings(tmp_path):
     test_file.touch()
     timing = tmp_path / "timings"
     timing.write_text(
-        "Visible suite: 16.0 seconds\n4.000s  tests.test_wait.TestWorker::test_first\n"
-        "2.500s  tests.test_wait.TestWorker::test_last\n",
+        spelled("Visible suite: 16.0 seconds\n4.000s  $tests.test_wait.TestWorker::test_first\n"
+        "2.500s  $tests.test_wait.TestWorker::test_last\n"),
         encoding="utf-8",
     )
-    assert speed_routes.timed_paths(tmp_path, timing) == {"tests/test_wait.py": 6.5}
+    assert speed_routes.timed_paths(tmp_path, timing) == {spelled("$tests/test_wait.py"): 6.5}
 
 
 @pytest.mark.cpu
@@ -242,3 +243,7 @@ def test_upstream_projects_only_measured_test_changes_and_prioritizes_in_earlies
     assert choices[0][1]["fixture_scope"] is True
     assert choices[1][1]["fixture_scope"] is False
     assert b"pkg/source.py" not in choices[0][0] and b"test_untimed.py" not in choices[0][0]
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

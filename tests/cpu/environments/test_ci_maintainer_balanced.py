@@ -111,3 +111,7 @@ def test_choice_score_weights_prs_equally_and_exposes_missing_sessions():
     assert scores["needs_test"]["unscored_sessions"] == 1 and "speed" not in scores
     assert scores["covered"]["success"] == 0
     assert scores["macro_success"] == pytest.approx(1 / 4)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

@@ -243,3 +243,7 @@ def test_packer_accepts_archived_prompt_wording_and_refuses_drift(tmp_path, pair
     assert kept["prompt"] == row["prompt"]
     for name in kept_farm.PORTABLE[1:]:
         assert (packed / "tasks" / ordinary.name / name).read_bytes() == (ordinary / name).read_bytes()
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

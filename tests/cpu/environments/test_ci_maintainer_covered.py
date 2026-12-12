@@ -6,6 +6,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.common.sample_tree import spelled
+
 TOOLS = Path(__file__).resolve().parents[3] / "ci_maintainer"
 
 
@@ -37,7 +39,7 @@ def candidate(repo, number, files):
 def test_source_intake_rejects_test_fixture_edits(covered):
     valid = candidate("encode/starlette", 11, ["starlette/responses.py", "README.md"])
     assert covered.source_candidate(valid)["repo"] == "encode/starlette"
-    for path in ("tests/fixtures/input.json", "test/expected.txt", "starlette/test_responses.py", "test.py"):
+    for path in (spelled("$tests/fixtures/input.json"), "test/expected.txt", "starlette/test_responses.py", "test.py"):
         with pytest.raises(ValueError, match="test"):
             covered.source_candidate(candidate("encode/starlette", 11, ["starlette/responses.py", path]))
 
@@ -84,13 +86,13 @@ def test_held_out_candidates_ignore_used_prs_and_input_order(covered):
 
 @pytest.mark.cpu
 def test_hidden_replay_requires_stable_existing_assertion(covered):
-    fixed = {"tests.test_value::test_public": "passed", "tests.test_value::test_other": "skipped"}
-    hidden = {"tests.test_value::test_public": "failed", "tests.test_value::test_other": "skipped"}
-    assert covered.suite_catches(fixed, hidden) == ["tests.test_value::test_public"]
+    fixed = {spelled("$tests.test_value::test_public"): "passed", spelled("$tests.test_value::test_other"): "skipped"}
+    hidden = {spelled("$tests.test_value::test_public"): "failed", spelled("$tests.test_value::test_other"): "skipped"}
+    assert covered.suite_catches(fixed, hidden) == [spelled("$tests.test_value::test_public")]
     with pytest.raises(ValueError, match="same tests"):
-        covered.suite_catches(fixed, {"tests.test_value::test_public": "failed"})
+        covered.suite_catches(fixed, {spelled("$tests.test_value::test_public"): "failed"})
     with pytest.raises(ValueError, match="assertion"):
-        covered.suite_catches(fixed, hidden | {"tests.test_value::test_public": "error"})
+        covered.suite_catches(fixed, hidden | {spelled("$tests.test_value::test_public"): "error"})
 
 
 @pytest.mark.cpu
@@ -102,7 +104,7 @@ def test_generator_uses_pinned_python_test_dependencies_and_build_backend(covere
     workflows.mkdir(parents=True)
     (tmp_path / ".travis.yml").write_text("python: [3.8")
     (workflows / "legacy.yml").write_text("matrix: [")
-    (workflows / "tests.yml").write_text("jobs:\n  test:\n    strategy:\n      matrix:\n        python: [3.10, 3.13]\n")
+    (workflows / spelled("$tests.yml")).write_text("jobs:\n  test:\n    strategy:\n      matrix:\n        python: [3.10, 3.13]\n")
     (tmp_path / "requirements-test.txt").touch()
     config = covered.historical_settings(tmp_path)
     assert config["python"] == "3.10"
@@ -212,8 +214,8 @@ def test_prepare_checkouts_preserves_patch_line_endings(covered, tmp_path, monke
 def test_review_matches_converter_timing_format(covered, tmp_path):
     xml = tmp_path / "base.xml"
     xml.write_text(
-        '<testsuite><testcase classname="tests.test_a" name="test_alpha" time="0.01234"/>'
-        '<testcase classname="tests.test_b" name="test_beta" time="1.2259"/></testsuite>',
+        spelled('<testsuite><testcase classname="$tests.test_a" name="test_alpha" time="0.01234"/>'
+        '<testcase classname="$tests.test_b" name="test_beta" time="1.2259"/></testsuite>'),
         encoding="utf-8",
     )
     tree = tmp_path / "B"
@@ -251,3 +253,7 @@ def test_verify_uses_the_pinned_source_and_config(covered, tmp_path, monkeypatch
     covered.main()
     assert calls == [(row, config, tmp_path / "out")]
     assert json.loads(capsys.readouterr().out)["held_out"] is True
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

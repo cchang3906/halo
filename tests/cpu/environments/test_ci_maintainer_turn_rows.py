@@ -10,8 +10,7 @@ from datasets import Dataset, DatasetDict, load_from_disk
 
 from ci_maintainer import environment, turn_rows
 from ci_maintainer.eval import MAX_TURNS
-
-pytestmark = pytest.mark.cpu
+from tests.common.sample_tree import spelled
 
 
 def sample(seed, kind='needs_test'):
@@ -96,18 +95,18 @@ def test_missing_network_evidence_cannot_select_a_session():
 
 
 COVERED_ANSWER = json.dumps([dict(reproduces=True, files={'src/core.py': ''}, caught_by_suite=True,
-                                  suite_catches=['tests.test_api::test_guard'])])
+                                  suite_catches=[spelled('$tests.test_api::test_guard')])])
 
 
 def add_review_evidence(episode):
     review = [('read_file', {'path': 'src/core.py'}, 'def public(): pass'),
-              ('run_bash_command', {'command': 'timeout 30 pytest tests/test_api.py -q'}, '1 passed')]
+              ('run_bash_command', {'command': spelled('timeout 30 pytest $tests/test_api.py -q')}, '1 passed')]
     calls = [dict(type='function', id=str(i), function=dict(name=name, arguments=json.dumps(args)))
              for i, (name, args, _) in enumerate(review)]
     replies = [dict(role='tool', tool_call_id=str(i), content=reply)
                for i, (_, _, reply) in enumerate(review)]
     episode['messages'][-1:-1] = [dict(role='assistant', tool_calls=calls), *replies]
-    episode['messages'][-1]['content'] = 'tests/test_api.py already guards the change.'
+    episode['messages'][-1]['content'] = spelled('$tests/test_api.py already guards the change.')
     episode['grade'].update(reviewed_cover=False, train_reward=0)
 
 
@@ -390,3 +389,7 @@ def test_selection_starts_where_the_teacher_improves_on_the_student(kind, studen
                                         *call('edit_file', 'Edited'), dict(role='assistant', content='Done', summary_only=forced)])
     student = dict(messages=call('write_file' if student_writes else 'read_file', 'ok'))
     assert first_taught_turn(teacher, student, caught) == expected
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

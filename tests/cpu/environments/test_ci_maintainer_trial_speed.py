@@ -9,6 +9,7 @@ import pytest
 
 from ci_maintainer import trial_speed
 from ci_maintainer.environment import UnprivilegedSandbox
+from tests.common.sample_tree import spelled
 
 
 @pytest.mark.cpu
@@ -24,7 +25,7 @@ def test_archived_scope_resolves_class_suffix_and_doctest(tmp_path):
     }
     assert trial_speed.archived_scope(tmp_path, outcomes) == sorted(paths)
     with pytest.raises(ValueError, match="test_missing"):
-        trial_speed.archived_scope(tmp_path, {"tests.test_missing::test_x": "passed"})
+        trial_speed.archived_scope(tmp_path, {spelled("$tests.test_missing::test_x"): "passed"})
 
 
 @pytest.mark.cpu
@@ -33,14 +34,14 @@ def test_same_test_witnesses_require_matching_target_and_mutation():
         return {"side": side, "target": target, "fault": fault, "failed": list(failed)}
 
     trials = [
-        row("original", "tests/a.py", "M1", "shared", "original-only"),
-        row("edited", "tests/a.py", "M1", "shared", "edited-only"),
-        row("original", "tests/a.py", "M2", "mispaired"),
-        row("edited", "tests/b.py", "M2", "mispaired"),
-        row("original", "tests/a.py", "M3", "old-case"),
-        row("edited", "tests/a.py", "M3", "new-case"),
+        row("original", spelled("$tests/a.py"), "M1", "shared", "original-only"),
+        row("edited", spelled("$tests/a.py"), "M1", "shared", "edited-only"),
+        row("original", spelled("$tests/a.py"), "M2", "mispaired"),
+        row("edited", spelled("$tests/b.py"), "M2", "mispaired"),
+        row("original", spelled("$tests/a.py"), "M3", "old-case"),
+        row("edited", spelled("$tests/a.py"), "M3", "new-case"),
     ]
-    guard_rows = [{"target": "tests/a.py", "caught_before": ["M1", "M2", "M3"]}]
+    guard_rows = [{"target": spelled("$tests/a.py"), "caught_before": ["M1", "M2", "M3"]}]
     assert trial_speed.same_test_witnesses(trials, guard_rows) == {"M1": ["shared"]}
 
 
@@ -78,7 +79,7 @@ def test_cli_replays_a_real_pinned_grader_and_packed_fixture(tmp_path):
         "    assert price(11, 2) == 17\n    time.sleep(2.3)\n"
     )
     target.write_text(original, encoding="utf-8")
-    expected = {"tests.test_orders::test_orders": "passed"}
+    expected = {spelled("$tests.test_orders::test_orders"): "passed"}
     (task / "base-outcomes.json").write_text(json.dumps(expected), encoding="utf-8")
     (task / "task.json").write_text(json.dumps({"package": "pkg", "suite_seconds": 3}), encoding="utf-8")
     hidden = tmp_path / "tasks.jsonl"
@@ -128,7 +129,7 @@ def test_cli_replays_a_real_pinned_grader_and_packed_fixture(tmp_path):
     result = json.loads((out / "receipt.json").read_text())
     assert result["accepted"] and result["grader_commit"] == pin
     assert result["medians"]["original"] - result["medians"]["edited"] >= 2.0
-    assert result["target_scope"] == ["tests/test_orders.py"]
+    assert result["target_scope"] == [spelled("$tests/test_orders.py")]
     assert result["production"]["speed"] > 0 and len(result["same_test_faults"]) == 5
     assert len(result["target_replays"]) == 6 and len(result["full_replays"]) == 4
     assert all(row["exit"] == 0 for row in result["full_replays"])
@@ -138,3 +139,7 @@ def test_cli_replays_a_real_pinned_grader_and_packed_fixture(tmp_path):
         assert result["grader_files"][name] == hashlib.sha256(committed).hexdigest()
     assert target.read_text() == original
     assert json.loads((task / "base-outcomes.json").read_text()) == expected
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

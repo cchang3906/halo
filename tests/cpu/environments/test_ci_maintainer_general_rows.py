@@ -6,8 +6,6 @@ from datasets import Dataset, DatasetDict
 
 from ci_maintainer.gptoss import add_rows, general_data
 
-pytestmark = pytest.mark.cpu
-
 
 def reply(final, **fields):
     return {
@@ -123,3 +121,7 @@ def test_append_round_two_rows_preserves_test_split_and_train_order():
     assert result["test"] is start["test"]
     with pytest.raises(ValueError, match="an added task is already in the rows"):
         add_rows.append_rows(start, [{"id": "validation:2", "task_id": "validation"}], general)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

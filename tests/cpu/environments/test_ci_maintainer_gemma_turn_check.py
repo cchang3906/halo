@@ -42,3 +42,7 @@ def test_real_gemma_masks_only_last_turn():
         tokens = closing['tokens']
         assert tokens and check(dict(id="closing", reasoning_effort="low", messages=json.dumps(msgs),
                                      tools=json.dumps(tools), tokens=tokens))[1] > 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

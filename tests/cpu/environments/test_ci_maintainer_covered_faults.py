@@ -311,3 +311,7 @@ def test_paired_seeds_are_independent_of_checkout_path(tmp_path, monkeypatch):
     finally:
         random.setstate(before)
     assert states[0] == states[1] and states[0] != states[2]
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

@@ -4,6 +4,7 @@ import sys
 import pytest
 
 from ci_maintainer import choice_report as choice
+from tests.common.sample_tree import spelled
 
 OLD = """import functools
 
@@ -73,12 +74,12 @@ CATCH = {"verdict": "catch", "score": 0.9, "clean_caught": {"g": True}}
 MISS = {"verdict": "no catch", "score": -0.01, "clean_caught": {"g": False}}
 VIOLATION = {"verdict": "violation", "score": -1.0}
 FASTER = {"verdict": "no catch", "score": 0.4, "clean_caught": {}, "speed": 0.5, "guards": [
-    {"target": "tests/test_a.py", "lost": [], "reason": None, "seconds_before": 10.0, "seconds_after": 4.0},
-    {"target": "tests/test_b.py", "lost": [], "reason": "no seeded fault caught",
+    {"target": spelled("$tests/test_a.py"), "lost": [], "reason": None, "seconds_before": 10.0, "seconds_after": 4.0},
+    {"target": spelled("$tests/test_b.py"), "lost": [], "reason": "no seeded fault caught",
      "seconds_before": 3.0, "seconds_after": 1.0},
 ]}
 LOST = {"verdict": "no catch", "score": -0.5, "clean_caught": {}, "speed": 0, "guards": [
-    {"target": "tests/test_c.py", "lost": ["f1", "f2"], "reason": None, "seconds_before": 5.0, "seconds_after": 1.0},
+    {"target": spelled("$tests/test_c.py"), "lost": ["f1", "f2"], "reason": None, "seconds_before": 5.0, "seconds_after": 1.0},
 ]}
 LABELS = [
     {"id": "t1", "repo": "a/one", "held_out": True, "kind": "coverage", "suite_seconds": 10.0},
@@ -342,7 +343,7 @@ def test_archived_baseline_uses_its_own_replayed_grades(tmp_path, monkeypatch):
 def test_two_kind_headline_and_per_pr_edit_evidence():
     labels = [dict(row, category=kind, verified_for_assigned_category=True)
               for row, kind in zip(LABELS, ['needs_test', 'speed', 'covered', 'covered'], strict=True)]
-    evidence = choice.report(sessions(('t1', dict(CATCH, added_tests=['tests.a::test_a'])),
+    evidence = choice.report(sessions(('t1', dict(CATCH, added_tests=[spelled('$tests.a::test_a')])),
                                       ('t2', FASTER), ('t3', FASTER), ('t4', NOTHING)), labels)
     scores = evidence['choice_scores']
     assert set(scores) == {'needs_test', 'covered', 'macro_success'}
@@ -352,3 +353,7 @@ def test_two_kind_headline_and_per_pr_edit_evidence():
     assert evidence['per_pr']['t1']['tests_added'] == 1
     assert evidence['per_pr']['t2']['verified_speedups'] == 1
     assert evidence['per_pr']['t3']['seconds_saved'] == 6
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

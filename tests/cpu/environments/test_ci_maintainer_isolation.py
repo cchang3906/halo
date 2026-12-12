@@ -187,3 +187,7 @@ def test_session_processes_end_before_snapshot_and_on_close(environment, monkeyp
             os.close(fd)
         a.close()
         b.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

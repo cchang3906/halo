@@ -11,6 +11,7 @@ import pytest
 
 from ci_maintainer import grader
 from ci_maintainer.environment import MaintainerEnvironment
+from tests.common.sample_tree import spelled
 
 HERE = Path(__file__).resolve().parents[3] / "ci_maintainer"
 GOOD = "def value():\n    return 2\n"
@@ -203,9 +204,9 @@ def test_real_guards_pay_saved_time_and_charge_a_lost_assertion(scripted):
 
 
 @pytest.mark.parametrize(("edit", "charged", "score"), [
-    ("files", ["tests/test_first.py", "tests/test_second.py"], -1.0),
+    ("files", [spelled("$tests/test_first.py"), spelled("$tests/test_second.py")], -1.0),
     ("conftest", ["tests"], -0.5),
-    ("new_file", ["tests/test_first.py", "tests/test_second.py"], -1.01),
+    ("new_file", [spelled("$tests/test_first.py"), spelled("$tests/test_second.py")], -1.01),
 ])
 def test_lost_coverage_is_charged_once_per_target(scripted, tmp_path, monkeypatch, edit, charged, score):
     _, task = scripted
@@ -479,11 +480,11 @@ def test_nested_root_and_unchanged_red_are_stable(scripted):
     tests.mkdir()
     (tests / "pytest.ini").write_text("[pytest]\n")
     (tests / "test_nested.py").write_text(INHERITED + RED)
-    (task / "base-outcomes.json").write_text(json.dumps({"tests.test_nested::test_existing": "passed",
-                                                       "tests.test_nested::test_red": "failed"}))
-    report = play(INHERITED + RED + "\n# comment\n", name="tests/test_nested.py")
+    (task / "base-outcomes.json").write_text(json.dumps({spelled("$tests.test_nested::test_existing"): "passed",
+                                                       spelled("$tests.test_nested::test_red"): "failed"}))
+    report = play(INHERITED + RED + "\n# comment\n", name=spelled("$tests/test_nested.py"))
     assert report["verdict"] == "no catch" and report["train_reward"] == 0
-    assert report["existing_red_before"] == ["tests.test_nested::test_red"]
+    assert report["existing_red_before"] == [spelled("$tests.test_nested::test_red")]
     assert report["restored_files"] == report["base_tests_missing"] == []
 
 
@@ -555,3 +556,7 @@ def test_unparseable_existing_file_is_restored_and_another_catch_survives(script
     assert r["restored_files"] == ["test_inherited.py"] and r["unloadable_new_files"] == []
     assert r["base_tests_missing"] == [] and r["verdict"] == "zero"
     assert r["train_reward"] == pytest.approx(0.49)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

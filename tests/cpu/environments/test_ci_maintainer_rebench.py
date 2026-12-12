@@ -11,6 +11,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.common.sample_tree import spelled
+
 TOOLS = Path(__file__).resolve().parents[3] / "ci_maintainer"
 SOURCE = "def value(n):\n    return n\n"
 FIXED = "def value(n):\n    return abs(n)\n"
@@ -43,20 +45,20 @@ def history(tmp_path, monkeypatch):
     put(repo, "pyproject.toml", '[build-system]\nrequires = ["setuptools"]\nbuild-backend = "setuptools.build_meta"\n'
         '[project]\nname = "example"\nversion = "0.1"\n')
     put(repo, "example/__init__.py", SOURCE)
-    put(repo, "tests/test_public.py", ORIGINAL)
-    put(repo, "tests/test_existing.py", PRESERVED)
-    put(repo, "tests/test_more.py", 'import pytest\n\n\n@pytest.mark.parametrize("n", range(18))\ndef test_more(n):\n    assert n >= 0\n')
+    put(repo, spelled("$tests/test_public.py"), ORIGINAL)
+    put(repo, spelled("$tests/test_existing.py"), PRESERVED)
+    put(repo, spelled("$tests/test_more.py"), 'import pytest\n\n\n@pytest.mark.parametrize("n", range(18))\ndef test_more(n):\n    assert n >= 0\n')
     put(repo, "pytest.ini", "[pytest]\n")
     git(repo, "add", ".")
     git(repo, "commit", "-qm", "original")
     before = git(repo, "rev-parse", "HEAD").strip()
     put(repo, "example/__init__.py", FIXED)
     patch = git(repo, "diff", "--", "example")
-    put(repo, "tests/test_public.py", ORIGINAL + f"\n\ndef test_{SECRET}():\n    assert value(-3) == 3\n")
-    put(repo, "tests/test_added.py", "from pathlib import Path\nfrom helpers import LABEL\n\n\n"
+    put(repo, spelled("$tests/test_public.py"), ORIGINAL + f"\n\ndef test_{SECRET}():\n    assert value(-3) == 3\n")
+    put(repo, spelled("$tests/test_added.py"), "from pathlib import Path\nfrom helpers import LABEL\n\n\n"
         f"def test_{SECRET}_passing():\n    assert Path(__file__).with_name('payload.txt').read_text().strip() == LABEL\n")
-    put(repo, "tests/helpers.py", f'LABEL = "{SECRET}"\n')
-    put(repo, "tests/payload.txt", SECRET + "\n")
+    put(repo, spelled("$tests/helpers.py"), f'LABEL = "{SECRET}"\n')
+    put(repo, spelled("$tests/payload.txt"), SECRET + "\n")
     git(repo, "add", ".")
     test_patch = git(repo, "diff", "--cached", "--", "tests")
     git(repo, "commit", "-qm", "fix")
@@ -73,9 +75,9 @@ def history(tmp_path, monkeypatch):
         "license_name": 'BSD 3-Clause "New" or "Revised" License',
         "requirements": "pytest==8.4.1\n-e .\nlib @ https://example.invalid/lib\npkg>=2\nbad===3\nnumpy==2.1.0rc1",
         "install_config": {"python": "3.11", "pre_install": None, "env_yml_path": None}, "meta": {"num_modified_files": 99},
-        "FAIL_TO_PASS": [f"tests/test_public.py::test_{SECRET}"],
-        "PASS_TO_PASS": ["tests/test_public.py::test_existing", "tests/test_existing.py::test_positive",
-                         *(f"tests/test_more.py::test_more[{i}]" for i in range(18))],
+        "FAIL_TO_PASS": [spelled(f"$tests/test_public.py::test_{SECRET}")],
+        "PASS_TO_PASS": [spelled("$tests/test_public.py::test_existing"), spelled("$tests/test_existing.py::test_positive"),
+                         *(spelled(f"$tests/test_more.py::test_more[{i}]") for i in range(18))],
         "problem_statement": "PRIVATE_ISSUE_BODY", "hints_text": "PRIVATE_HINTS",
     }
     return row, git(repo, "rev-parse", "HEAD").strip()
@@ -102,8 +104,8 @@ def test_writer_filters_and_freeze(tmp_path, history):
     valid = [dict(row, repo=f"group/repo{r}", instance_id=f"group__repo{r}-{i}") for r in range(5) for i in range(5)]
     bad = [
         {"FAIL_TO_PASS": []}, {"FAIL_TO_PASS": row["FAIL_TO_PASS"] + ["a unittest description"]},
-        {"FAIL_TO_PASS": [f"tests/t.py::test_{i}" for i in range(13)]}, {"PASS_TO_PASS": row["PASS_TO_PASS"][:19]},
-        {"PASS_TO_PASS": [f"tests/t.py::test_{i}" for i in range(3001)]}, {"license_name": "GNU General Public License v3.0"},
+        {"FAIL_TO_PASS": [spelled(f"$tests/t.py::test_{i}") for i in range(13)]}, {"PASS_TO_PASS": row["PASS_TO_PASS"][:19]},
+        {"PASS_TO_PASS": [spelled(f"$tests/t.py::test_{i}") for i in range(3001)]}, {"license_name": "GNU General Public License v3.0"},
         {"install_config": dict(row["install_config"], pre_install=["make"])},
         {"install_config": dict(row["install_config"], env_yml_path=["env.yml"])},
         {"patch": row["patch"].replace("__init__.py", "worker.js")},
@@ -119,7 +121,7 @@ def test_writer_filters_and_freeze(tmp_path, history):
     assert selected != write_cases(tmp_path, rows, "--seed", "1", "--limit", "10")
     one = selected[0]
     assert one["broken"] == row["FAIL_TO_PASS"][0] and one["broken_is_test"] is True
-    assert one["preserved"].startswith("tests/test_existing.py::") or one["preserved"].startswith("tests/test_more.py::")
+    assert one["preserved"].startswith(spelled("$tests/test_existing.py::")) or one["preserved"].startswith(spelled("$tests/test_more.py::"))
     assert one["python"] == "3.11" and one["cutoff"].startswith("2024-01-02")
     assert one["pins"] == ["pytest==8.4.1", "numpy==2.1.0rc1"]
     assert all(one[k] == row[k] for k in ("base_commit", "patch", "test_patch", "license_name"))
@@ -173,7 +175,7 @@ def test_patch_case_withholds_entire_pr(tmp_path, history, convert):
     assert diff.read_text() == row["patch"]
     assert timings.read_text().splitlines()[0] == f"Visible suite: {status['suite_seconds']:.1f} seconds"
     assert len(timings.read_text().splitlines()) == 21
-    assert "tests.test_existing::test_positive" in timings.read_text()
+    assert spelled("$tests.test_existing::test_positive") in timings.read_text()
     assert not diff.stat().st_mode & 0o222 and not timings.stat().st_mode & 0o222
     assert all(rel.as_posix() in task["prompt"] for rel in packer.cc.REVIEW_FILES)
     assert "example/__init__.py" not in task["prompt"]
@@ -193,7 +195,7 @@ def test_private_replay_stays_outside_task_directory(tmp_path, history, monkeypa
     converter.fetch(case, out)
     with converter.witness_trees(case, out) as (fixed, before, results):
         assert all(not path.is_relative_to(out) for path in (fixed, before, results))
-        assert (fixed / "tests/payload.txt").read_text() == (before / "tests/payload.txt").read_text()
+        assert (fixed / spelled("$tests/payload.txt")).read_text() == (before / spelled("$tests/payload.txt")).read_text()
         assert not (out / "B/tests/payload.txt").exists()
     assert not fixed.exists() and not before.exists()
 
@@ -201,7 +203,7 @@ def test_private_replay_stays_outside_task_directory(tmp_path, history, monkeypa
 def test_two_commit_case_still_converts(history, convert):
     row, fixed = history
     case = {"id": "historical", "repo": row["repo"], "B": fixed, "P": row["base_commit"], "broken": row["FAIL_TO_PASS"][0],
-            "preserved": "tests/test_existing.py::test_positive", "broken_is_test": True, "python": "3.11"}
+            "preserved": spelled("$tests/test_existing.py::test_positive"), "broken_is_test": True, "python": "3.11"}
     out, status, _ = convert(case)
     assert status["status"] == "task ready", status
     assert f"test_{SECRET}" in {r["name"] for r in json.loads((out / "withheld.json").read_text())}
@@ -229,12 +231,12 @@ def test_pytest_launch_in_collection_replays_and_grading(tmp_path, monkeypatch):
     )
     for tree, value in ((base, 1), (previous, 2)):
         put(tree, "src/demo.py", f"value = {value}\n")
-        put(tree, "tests/test_public.py", assertions + "def test_value():\n    assert value == 1\n")
-    node = "tests/test_public.py::test_value"
+        put(tree, spelled("$tests/test_public.py"), assertions + "def test_value():\n    assert value == 1\n")
+    node = spelled("$tests/test_public.py::test_value")
     targets, count = converter.scope({"broken": node, "preserved": node, "broken_is_test": True}, python, base, "src")
     assert (targets, count) == (["tests"], 1)
     summary, outcomes = converter.rs.main(base, previous, python, tmp_path / "replay", "demo", targets)
-    key = "tests.test_public::test_value"
+    key = spelled("$tests.test_public::test_value")
     assert summary["passed_at_base_not_at_patch"] == {key: ["passed", "failed"]}
     put(task, "task.json", json.dumps({"source_dir": "src"}))
     put(task, "base-outcomes.json", json.dumps(outcomes))
@@ -277,7 +279,7 @@ def test_unusable_patch_has_named_failure(tmp_path, history, convert):
 
 @pytest.mark.parametrize(("change", "reason"), [
     (lambda case: dict(case, test_patch=case["test_patch"].replace("value(-3) == 3", "value(3) == 3")), "did not reproduce"),
-    (lambda case: dict(case, preserved=f"tests/test_added.py::test_{SECRET}_passing"), "preserved test"),
+    (lambda case: dict(case, preserved=spelled(f"$tests/test_added.py::test_{SECRET}_passing")), "preserved test"),
 ])
 def test_failed_witness_is_not_packable(tmp_path, history, convert, change, reason):
     row, _ = history
@@ -290,16 +292,16 @@ def test_failed_witness_is_not_packable(tmp_path, history, convert, change, reas
 def test_any_pr_test_may_reproduce_the_break(tmp_path, history, convert):
     row, _ = history
     case, = write_cases(tmp_path, [row])
-    out, status, _ = convert(dict(case, broken="tests/test_public.py::test_existing", preserved="tests/test_more.py::test_more[99]"))
+    out, status, _ = convert(dict(case, broken=spelled("$tests/test_public.py::test_existing"), preserved=spelled("$tests/test_more.py::test_more[99]")))
     assert status["status"] == "task ready", status
 
 
 def visible_test_at_base(tmp_path, row, body, extra_checks=()):
     origin = tmp_path / "origin"
     git(origin, "checkout", "-q", "--detach", row["base_commit"])
-    put(origin, "tests/test_visible.py", f"from example import value\n\n\ndef test_visible():\n    assert {body}\n"
+    put(origin, spelled("$tests/test_visible.py"), f"from example import value\n\n\ndef test_visible():\n    assert {body}\n"
         + "".join(f"\n\ndef test_extra_{i}():\n    assert {check}\n" for i, check in enumerate(extra_checks)))
-    git(origin, "add", "tests/test_visible.py")
+    git(origin, "add", spelled("$tests/test_visible.py"))
     git(origin, "commit", "-qm", "visible test")
     row["base_commit"] = git(origin, "rev-parse", "HEAD").strip()
     case, = write_cases(tmp_path, [row])
@@ -368,7 +370,7 @@ def test_cut_patch_keeps_fixed_metadata_on_both_revisions(tmp_path, history, con
     put(origin, "README.md", "old\n")
     put(origin, "example/_version.py", '__version__: str = "0.1"\n')
     put(origin, "example/version.py", '__version__ = "0.1"; mode = "old"\n')
-    put(origin, "tests/test_metadata.py", "from pathlib import Path\nfrom example._version import __version__\n\n"
+    put(origin, spelled("$tests/test_metadata.py"), "from pathlib import Path\nfrom example._version import __version__\n\n"
         "def test_metadata():\n    assert Path('README.md').read_text().strip() == 'new'\n    assert __version__ == '0.2'\n")
     git(origin, "add", ".")
     git(origin, "commit", "-qm", "metadata at base")
@@ -458,7 +460,7 @@ def test_packer_skips_reserved_root_and_keeps_valid_case(tmp_path, history, conv
 def test_validate_runs_real_grader_without_exporting_pr_tests(tmp_path, history, convert, covered, redundant):
     row, fixed = history
     origin = tmp_path / "origin"
-    row["test_patch"] = git(origin, "diff", row["base_commit"], fixed, "--", "tests/test_public.py")
+    row["test_patch"] = git(origin, "diff", row["base_commit"], fixed, "--", spelled("$tests/test_public.py"))
     if redundant:
         row["test_patch"] = row["test_patch"].replace("value(-3) == 3", "value(3) == 3")
     if covered:
@@ -473,7 +475,7 @@ def test_validate_runs_real_grader_without_exporting_pr_tests(tmp_path, history,
     assert bool(future.get("caught_by_suite")) == covered
     assert ("fault_bank" in future) == covered
     if covered:
-        assert future["suite_catches"] == ["tests.test_visible::test_visible"]
+        assert future["suite_catches"] == [spelled("$tests.test_visible::test_visible")]
         assert future["fault_bank"] == packer.covered_faults.manifest(out / "B", future["files"])
     assert "fault_bank" not in task["prompt"] and "fault_bank" not in (packed / "tasks" / case["id"] / "task.json").read_text()
     assert "covered" not in task["prompt"].lower() and "test_visible" not in task["prompt"]
@@ -533,7 +535,7 @@ def test_batch_splits_repos_and_keeps_a_status_for_failures(tmp_path, history, m
     monkeypatch.syspath_prepend(str(TOOLS))
     batch = importlib.import_module("rebench_batch")
     repo = tmp_path / "origin"
-    row["test_patch"] = git(repo, "diff", row["base_commit"], fixed, "--", "tests/test_public.py")
+    row["test_patch"] = git(repo, "diff", row["base_commit"], fixed, "--", spelled("$tests/test_public.py"))
     first = row["repo"]
     second = next(f"fixture/repo{i}" for i in range(20) if batch.rc.held_out(f"fixture/repo{i}") != batch.rc.held_out(first))
     assert batch.rc.held_out(first.upper()) == batch.rc.held_out(first)
@@ -647,3 +649,7 @@ def test_review_files_survive_restore_comment_and_harmless_overlay(tmp_path, his
     monkeypatch.chdir(checkout)
     report = importlib.import_module("grader").grade({"task_dir": str(out), "futures": futures, "run_timeout": 5})
     assert report["verdict"] == "no catch" and report["comment_failures"] == [] and report["false_alarms"] == {"H": []}
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

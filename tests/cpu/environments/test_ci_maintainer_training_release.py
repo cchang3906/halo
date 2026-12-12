@@ -121,3 +121,7 @@ def test_both_datasets_must_match_before_training(snapshot, tmp_path, monkeypatc
     with pytest.raises(ValueError, match="round2 dataset .* differs"):
         train.train(output_dir, "both", None)
     assert not output_dir.exists()
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

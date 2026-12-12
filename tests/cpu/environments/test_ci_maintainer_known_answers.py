@@ -3,6 +3,7 @@ import json
 import pytest
 
 from ci_maintainer import known_answers, sweep_admission
+from tests.common.sample_tree import spelled
 
 
 def test_pr_test_and_speed_patch_compose_without_exporting_reference_source(tmp_path):
@@ -13,7 +14,7 @@ def test_pr_test_and_speed_patch_compose_without_exporting_reference_source(tmp_
     assert found == {'test_fix.py':'def test_fix():\n    assert value() == 3\n','test_a.py':'def test_speed():\n    pause(3)\n'}
     assert (tmp_path/'test_a.py').read_text().endswith('pause(20)\n')
     assert not (tmp_path/'test_fix.py').exists()
-    assert known_answers.test_node(tmp_path,'tests.test_module.TestA::test_input[2]', {'tests.test_module.TestA::test_input[2]':'tests/test_module.py'}) == 'tests/test_module.py::TestA::test_input[2]'
+    assert known_answers.test_node(tmp_path,spelled('$tests.test_module.TestA::test_input[2]'), {spelled('$tests.test_module.TestA::test_input[2]'):spelled('$tests/test_module.py')}) == spelled('$tests/test_module.py::TestA::test_input[2]')
 
 
 def test_frozen_launcher_accepts_only_passed_tasks_and_a_second_failure_is_required(tmp_path):
@@ -143,3 +144,7 @@ def test_comment_and_red_results_survive_a_failed_review(tmp_path, monkeypatch):
     assert not out['passed'] and out['reason'] == 'review reward or write flag'
     assert out['comment_controls']['test_a.py']['passed']
     assert out['existing_red_before'] == ['test_a::test_red']
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
