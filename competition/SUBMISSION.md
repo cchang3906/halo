@@ -43,7 +43,7 @@ python ci_maintainer/gptoss/train.py --output-dir /scratch/ci-agent
 I served each model on one H200 with `public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0`. Set `MODEL` to `openai/gpt-oss-20b` or `cchang3906/gptoss-20b-ci-maintainer-stage3-round2-selective`. The launcher pins both revisions and uses the same template.
 
 ```bash
-python ci_maintainer/gptoss/serve.py --model "$MODEL"
+python3 ci_maintainer/gptoss/serve.py --model "$MODEL"
 ```
 
 Run evaluation as root in the Halo 1.3.0 training image with the checkout at a root-owned, writable `/workspace`. Set `VLLM_SERVER_URL` to the endpoint including `/v1`, `MODEL` to the same name and `SEED` to the evaluation seed. The command downloads the 126 packets, checks their hashes and rebuilds the locked environments with `uv`. The host must allow `setpriv` and `strace` on child processes.
@@ -62,11 +62,14 @@ The checkout takes precedence over the image's installed Halo. Before contacting
 
 <!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
 
-- [SWE-rebench](https://huggingface.co/datasets/nebius/SWE-rebench) (Nebius, CC BY 4.0): the source of most of our pull requests.
-- [BugSwarm](https://github.com/BugSwarm/bugswarm) (Tomassi et al., ICSE 2019): the source of a few of our pull requests.
-- [CI-Repair-Bench](https://huggingface.co/datasets/ci-benchmark-user/ci-repair-bench) for PR discovery.
-- [gpt-oss-20b](https://huggingface.co/openai/gpt-oss-20b) and Halo's Harmony templates.
-- [Dolly](https://huggingface.co/datasets/databricks/databricks-dolly-15k), [AQuA-RAT](https://huggingface.co/datasets/deepmind/aqua_rat) and [MBPP](https://huggingface.co/datasets/google-research-datasets/mbpp) for general examples. I used GSM8K, IFEval and MMLU-Pro for a separate screen.
+- [SWE-rebench](https://huggingface.co/datasets/nebius/SWE-rebench/tree/89cdfbab4ab1bd8f5a658bb212d1b63624f4f881) (Nebius, CC BY 4.0): the source of most of our pull requests.
+- [BugSwarm 1.3.1](https://github.com/BugSwarm/bugswarm) (Tomassi et al., ICSE 2019): the source of a few of our pull requests.
+- [CI-Repair-Bench](https://huggingface.co/datasets/ci-benchmark-user/ci-repair-bench/tree/7ea7828bd13d098015e88cd9b8f6470df5b38595) for PR discovery.
+- [gpt-oss-20b](https://huggingface.co/openai/gpt-oss-20b/tree/6cee5e81ee83917806bbde320786a8fb61efebee) and Halo's Harmony templates. I trained on [Modal](https://github.com/cchang3906/halo/blob/work/ci_maintainer/gptoss/launch_sft.py#L120-L146).
+- [DeepSeek-V4-Pro-0813](https://huggingface.co/deepseek-ai/DeepSeek-V4-Pro-0813) via [Nebius Token Factory](https://github.com/cchang3906/halo/blob/e2bced27b22dfd1283fbdfe1a131f0202e7c4a3f/ci_maintainer/collection/runner.py#L479-L496) in Round 1 and [Baseten](https://github.com/cchang3906/halo/blob/work/ci_maintainer/collection/runner.py#L495-L512) in Round 2. I tested the environment with [Gemma 4](https://huggingface.co/google/gemma-4-26B-A4B-it) via [OpenRouter](https://github.com/cchang3906/halo/blob/work/ci_maintainer/openrouter_sessions.py#L404-L468).
+- [Dolly](https://huggingface.co/datasets/databricks/databricks-dolly-15k/tree/bdd27f4d94b9c1f951818a7da7fd7aeea5dbff1a), [AQuA-RAT](https://huggingface.co/datasets/deepmind/aqua_rat/tree/33301c6a050c96af81f63cad5562cb5363e88971) and [MBPP](https://huggingface.co/datasets/google-research-datasets/mbpp/tree/4bb6404fdc6cacfda99d4ac4205087b89d32030c) for general examples. I used [GSM8K](https://huggingface.co/datasets/openai/gsm8k/tree/740312add88f781978c0658806c59bc2815b9866), [IFEval](https://huggingface.co/datasets/google/IFEval/tree/966cd89545d6b6acfd7638bc708b98261ca58e84) and [MMLU-Pro](https://huggingface.co/datasets/TIGER-Lab/MMLU-Pro/tree/b189ec765aa7ed75c8acfea42df31fdae71f97be) with lm-evaluation-harness 0.4.13 for a separate screen.
+
+I release my independent code under [Apache 2.0](../APACHE-2.0.txt). Changes to Halo follow the [Halo licence](../LICENSE). Third-party material retains its own terms.
 
 ## Limits
 
