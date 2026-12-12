@@ -231,7 +231,7 @@ def export_merged(step: int = 0):
     if missing or "adapter_config.json" in names or not any(n.endswith(".safetensors") for n in names):
         raise ValueError(f"{source} is not a servable merged checkpoint: missing {sorted(missing)}")
     api = HfApi(token=os.environ["HF_TOKEN"])
-    repo = api.whoami()["name"] + f"/gptoss-20b-ci-maintainer-{name}"
+    repo = api.whoami()["name"] + f"/gptoss-20b-ci-maintainer-{name}-{round_name}"
     api.create_repo(repo, private=True, repo_type="model", exist_ok=True)
     assert api.model_info(repo).private
     revision = api.upload_folder(repo_id=repo, folder_path=source, allow_patterns=names,
