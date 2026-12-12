@@ -3,23 +3,29 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 import stat
 import sys
 import tempfile
 import time
+from contextlib import ExitStack
 from contextvars import ContextVar
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
+from huggingface_hub import snapshot_download
 from openai import AsyncOpenAI
 
 from ci_maintainer.choice_report import choice_scores, outcome_counts, rows
 from ci_maintainer.choice_split import CATEGORIES, CHOICE_KINDS, choice_kind
+from ci_maintainer.collection.practice import practice_groups
+from ci_maintainer.collection.prepare import prepare_visible
 from ci_maintainer.collection.protocol import RECIPE, SESSION_SECONDS
 from ci_maintainer.covered_judge import check_closed
 from ci_maintainer.environment import MaintainerEnvironment, UnprivilegedSandbox, preserve_grading_input
+from ci_maintainer.eval_release import DATA, verify_release
 from ci_maintainer.network import install_strace
 from ci_maintainer.sweep_admission import verify_dataset, verify_evaluation_roster
 from halo.entrypoints.eval_contract import TrainingContract
@@ -53,7 +59,7 @@ def require_checkout_runner():
 
     tools = [{"type": "function", "function": {"name": "probe", "parameters": {"type": "object", "properties": {}}}}]
     env = SimpleNamespace(
-        max_turns=30,
+        max_turns=MAX_TURNS,
         summary_only_final_turn=MaintainerEnvironment.summary_only_final_turn,
         get_tools_schema=lambda: tools,
     )
@@ -83,14 +89,14 @@ def require_checkout_runner():
         ) as client:
             rollout = RolloutConfig(model_name="probe", max_tokens=1)
             effort = EpisodeEffort(level=None, thinking_cap=None, max_tokens=1)
-            for prior_turns in (28, 29):
+            for prior_turns in (MAX_TURNS - 2, MAX_TURNS - 1):
                 messages = [{"role": "assistant", "content": "ok"}] * prior_turns
                 await eval_runner._request_turn(client, env, {}, messages, rollout, effort)
 
     asyncio.run(probe())
     if offered != [tools, "absent"]:
-        raise SystemExit("Halo eval preflight failed: turn 29 must offer tools and turn 30 must omit them.")
-    print(f"Halo eval preflight passed (turns 29 and 30): {path}", file=sys.stderr)
+        raise SystemExit(f"Halo eval preflight failed: turn {MAX_TURNS - 1} must offer tools and turn {MAX_TURNS} must omit them.")
+    sys.stderr.write(f"Halo eval preflight passed (turns {MAX_TURNS - 1} and {MAX_TURNS}): {path}\n")
 
 
 def require_private_answers(path):
@@ -208,30 +214,14 @@ async def score_sessions(dataset, labels, seed, env, rollout, client):
 
 
 def exam_scores(by_pr, labels):
-    scores = choice_scores(by_pr, labels)
-    for kind in CHOICE_KINDS:
-        counts = scores[kind]
-        credited = round((counts["success"] or 0) * counts["scored_prs"])
-        counts["credited_prs"] = credited
-        counts["success"] = credited / counts["prs"] if counts["prs"] else None
-    rates = [scores[kind]["success"] for kind in CHOICE_KINDS]
-    scores["macro_success"] = sum(rates) / len(rates) if None not in rates else None
-    return scores
+    return choice_scores(by_pr, labels, count_unscored=True)
 
 
-def score(argv):
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--seed", type=int, required=True)
-    parser.add_argument("--dataset", type=Path, default=Path("/tasks/final-tasks.jsonl"))
-    parser.add_argument("--tasks-root", type=Path, default=Path("/tasks/tasks"))
-    parser.add_argument("--receipts-dir", type=Path, default=Path("eval-receipts"))
-    add_openai_endpoint_args(parser, model_help="Served model name.")
-    args = parser.parse_args(argv)
-    require_checkout_runner()
-    require_private_answers(args.dataset)
-    ids = verify_dataset(args.dataset, {"grpo", "final"}, network="monitored")
-    manifest = json.loads(args.dataset.with_suffix(".sweep.json").read_bytes())
-    dataset = rows(args.dataset)
+def evaluation_data(path, stages):
+    require_private_answers(path)
+    ids = verify_dataset(path, stages, network="monitored")
+    manifest = json.loads(path.with_suffix(".sweep.json").read_bytes())
+    dataset = rows(path)
     labels = {row["id"]: row for row in rows(LABELS) if row["id"] in ids}
     if (
         len(ids) != len(dataset)
@@ -242,6 +232,62 @@ def score(argv):
     ):
         raise ValueError("Evaluation requires a distinct verified category label for each admitted PR")
     verify_evaluation_roster(manifest, (label["category"] for label in labels.values()))
+    return dataset, labels, manifest["dataset_sha256"]
+
+
+def load_test_roster(path, include_exam_from):
+    if not include_exam_from:
+        return evaluation_data(path, {"grpo", "final"})
+    dataset, labels, _ = evaluation_data(path, {"final"})
+    source, source_labels, _ = evaluation_data(include_exam_from, {"grpo"})
+    exam = set(practice_groups(source_labels)["exam"])
+    if exam.intersection(labels):
+        raise ValueError("Duplicate PR in the combined Test roster")
+    dataset.extend(row for row in source if row["id"] in exam)
+    labels.update({key: source_labels[key] for key in exam})
+    digest = hashlib.sha256()
+    for row in dataset:
+        digest.update((json.dumps(row, sort_keys=True) + "\n").encode())
+    return dataset, labels, digest.hexdigest()
+
+
+def prepare_release(repo, private, public):
+    snapshot_download(repo, repo_type="dataset", token=False, local_dir=private,
+                      allow_patterns=[DATA, "tasks/*.tgz"], max_workers=4)
+    (private / DATA).chmod(0o600)
+    require_private_answers(private / DATA)
+    dataset, labels, checksum = verify_release(private, {row["id"]: row for row in rows(LABELS)})
+    tasks = prepare_visible({"tasks": dataset}, ROOT, mount=private, output=private, public=public)
+    return dataset, labels, checksum, tasks
+
+
+def score(argv):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--seed", type=int, required=True)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--dataset", type=Path, default=Path("/tasks/final-tasks.jsonl"))
+    source.add_argument("--release", help="Fetch the pinned evaluation dataset and build its environments.")
+    parser.add_argument("--include-exam-from", type=Path, help="Add only the frozen exam PRs from the monitored release.")
+    parser.add_argument("--tasks-root", type=Path, default=Path("/tasks/tasks"))
+    parser.add_argument("--receipts-dir", type=Path, default=Path("eval-receipts"))
+    add_openai_endpoint_args(parser, model_help="Served model name.")
+    args = parser.parse_args(argv)
+    require_checkout_runner()
+    with ExitStack() as stack:
+        if args.release:
+            if args.include_exam_from:
+                parser.error("--release already includes the complete Test roster")
+            if os.geteuid() != 0:
+                parser.error("--release needs root to build and isolate test environments")
+            private = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="ci-eval-", dir="/root")))
+            public = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="ci-eval-", dir="/var/tmp")))
+            dataset, labels, dataset_sha256, args.tasks_root = prepare_release(args.release, private, public)
+        else:
+            dataset, labels, dataset_sha256 = load_test_roster(args.dataset, args.include_exam_from)
+        return run_score(args, dataset, labels, dataset_sha256)
+
+
+def run_score(args, dataset, labels, dataset_sha256):
     contract, config = scoring_contract()
     install_strace()
     sandbox = EvaluationSandbox(network="monitored", **config["sandbox_options"])
@@ -250,7 +296,7 @@ def score(argv):
         env.verify_backend()
         args.receipts_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         env.grade_inputs = Path(tempfile.mkdtemp(prefix=f"seed-{args.seed}-", dir=args.receipts_dir)).resolve()
-        print(f"Private pre-grading transcripts and test snapshots: {env.grade_inputs}", file=sys.stderr)
+        sys.stderr.write(f"Private pre-grading transcripts and test snapshots: {env.grade_inputs}\n")
         rollout = scoring_rollout(contract, env, args.model)
 
         async def run():
@@ -274,8 +320,8 @@ def score(argv):
             {
                 "model": args.model,
                 "seed": args.seed,
-                "dataset_sha256": manifest["dataset_sha256"],
-                "sessions": len(ids),
+                "dataset_sha256": dataset_sha256,
+                "sessions": len(dataset),
                 "workers": WORKERS,
                 "session_seconds": SESSION_SECONDS,
                 "complete": complete,

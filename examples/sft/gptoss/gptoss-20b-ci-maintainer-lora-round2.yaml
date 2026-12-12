@@ -1,12 +1,13 @@
-model_name_or_path: /tasks/checkpoints/gptoss-20b-ci-maintainer-stage3-fix/checkpoint-529
+model_name_or_path: cchang3906/gptoss-20b-ci-maintainer-stage3
+model_revision: 6167cf8b637e5228b35c7690224f4ea43a1024a8
 moe_balancing: none
-chat_template: /tasks/recipes-round2-selective/gpt-oss-harmony-train.jinja
+chat_template: jinja-templates/gpt-oss/gpt-oss-harmony-train.jinja
 force_chat_template: true
 attn_implementation: flash_attention_4
 reset_sinks: false
 
 dataset:
-- /tasks/sft-harmony-round2-selective
+- ./round2
 conversation_field: messages
 tools_field: tools
 reasoning_effort_field: reasoning_effort
@@ -42,7 +43,7 @@ save_steps: 76
 eval_strategy: steps
 eval_steps: 10
 save_total_limit: 2
-output_dir: checkpoints/sft-gptoss-20b-ci-maintainer-lora
+output_dir: checkpoints/sft-gptoss-20b-ci-maintainer-lora-round2
 
 logging_steps: 1
 logging_first_step: true

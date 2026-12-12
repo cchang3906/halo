@@ -9,32 +9,52 @@ update this file in the same commit as the manifest, and state no number here th
 - Model: openai/gpt-oss-20b
 - Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
 - Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
-- Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
+- Best-use tracks: Modal, Nebius Token Factory, Baseten and OpenRouter
 - Team lead: @cchang3906
-- Branch of the public fork that holds the final code: <!-- for example work -->
+- Branch of the public fork that holds the final code: `work`
 
 ## What changed and why
 
 <!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
 
-gpt-oss-20b is post-trained with Halo to maintain a Python repository's test suite when a pull request arrives. The agent writes tests only, never source. The request does not say what to do, so the agent has to choose. The change may need a new test. Or the suite already covers the change and should be left alone.
-
-`ci_maintainer/` holds the Halo environment, the grader, the data pipeline and the eval. Every score comes from running code on real merged pull requests. New tests are scored against hidden faulty versions of the source. On a pull request the suite already covers, an edited test earns credit only if it catches a small fault, built from the source diff, that the old suite missed. Leaving the suite alone is scored against the test that already guards the change.
+I trained CI-Agent with Halo to review Python pull requests (PRs) and maintain their tests. I first trained gpt-oss-20b on successful reviews, then on expert corrections and general questions. On Missing Tests PRs, a test must catch the historical regression. On Covered PRs, the agent must identify and run an existing test that caught the regression or catch an additional fault the existing suite missed. The environment, grader and data pipeline are in `ci_maintainer/`.
 
 ## Result
 
 <!-- The headline number without and with your change, the unit, and the conditions that fix it: GPU type and
 count, model, sequence length, batch size, seed, repeats. Then one line per measured point, slowdowns included. -->
 
+| PRs earning credit | Base | CI-Agent |
+|---|---:|---:|
+| Missing Tests | 16/97 | 36/97 |
+| Covered | 0/29 | 5/29 |
+| **Overall** | **16/126 (12.7%)** | **41/126 (32.5%)** |
+
+I ran one session per PR at seed 0, temperature 1, top-p 0.95 and low reasoning effort. I ran 16 sessions at once, allowing 48 turns and 25 minutes per session plus grading. I pooled the [recorded counts](measurements.json) from 96 PRs and 30 PRs used during development after the runs. Each PR has one vote. Timeouts and infrastructure failures earn zero.
+
 ## How to reproduce
 
-Run the evaluation as root from the submission checkout inside the Halo image. A checkout mounted at `/workspace` must be owned by root. Set `VLLM_SERVER_URL` to the OpenAI-compatible endpoint including `/v1`, `MODEL` to the served model name, and `SEED` to the evaluation seed. Mount the frozen evaluation dataset, its sweep receipt and task directories under `/tasks`. Make the dataset JSONL root-owned with mode `0600` or `0400` before mounting it. Use the same command and seeds for both models. A session-level infrastructure failure earns zero and appears in the unscored count for its category.
+Run from the submission checkout. I trained for one epoch per round at seed 42 on one B200 with `public.ecr.aws/whitecircle/halo:blackwell-1.3.0`. The two training processes took 69.65 minutes combined, excluding setup and export. Use an empty output directory on a large scratch disk.
 
 ```bash
-PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" python -P -m ci_maintainer.eval score --base_url "$VLLM_SERVER_URL" --model "$MODEL" --seed "$SEED"
+python ci_maintainer/gptoss/train.py --output-dir /scratch/ci-agent
 ```
 
-The checkout takes precedence over the image's installed Halo. Before opening the dataset or contacting the model, the command prints the loaded runner path and checks that turn 29 offers tools and turn 30 reserves the reply for a summary. A failed check stops evaluation. For edited covered PRs, a separate CPU check replays the saved tests against faults derived from the PR. A repeated catch earns credit if the archived suite misses it and the harmless controls pass. The report distinguishes a repository-wide check from one confirmed only within the archived benchmark scope. The model receives no more turns during grading. Private pre-grading transcripts and test snapshots go under `eval-receipts/` by default.
+I served each model on one H200 with `public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0`. Set `MODEL` to `openai/gpt-oss-20b` or `cchang3906/gptoss-20b-ci-maintainer-stage3-round2-selective`. The launcher pins both revisions and uses the same template.
+
+```bash
+python ci_maintainer/gptoss/serve.py --model "$MODEL"
+```
+
+Run evaluation as root in the Halo 1.3.0 training image with the checkout at a root-owned, writable `/workspace`. Set `VLLM_SERVER_URL` to the endpoint including `/v1`, `MODEL` to the same name and `SEED` to the evaluation seed. The command downloads the 126 packets, checks their hashes and rebuilds the locked environments with `uv`. The host must allow `setpriv` and `strace` on child processes.
+
+```bash
+PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" python -P -m ci_maintainer.eval score \
+  --release cchang3906/ci-agent-eval --receipts-dir /root/ci-agent-receipts \
+  --base_url "$VLLM_SERVER_URL" --model "$MODEL" --seed "$SEED"
+```
+
+The checkout takes precedence over the image's installed Halo. Before contacting the model, the command checks that turn 47 offers tools and turn 48 reserves the reply for a summary. The grader checks edits on Covered PRs against faults the original suite missed. It keeps the test snapshots and transcripts under `/root/ci-agent-receipts/`.
 
 <!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
 
@@ -44,16 +64,15 @@ The checkout takes precedence over the image's installed Halo. Before opening th
 
 - [SWE-rebench](https://huggingface.co/datasets/nebius/SWE-rebench) (Nebius, CC BY 4.0): the source of most of our pull requests.
 - [BugSwarm](https://github.com/BugSwarm/bugswarm) (Tomassi et al., ICSE 2019): the source of a few of our pull requests.
+- [CI-Repair-Bench](https://huggingface.co/datasets/ci-benchmark-user/ci-repair-bench) for PR discovery.
+- [gpt-oss-20b](https://huggingface.co/openai/gpt-oss-20b) and Halo's Harmony templates.
+- [Dolly](https://huggingface.co/datasets/databricks/databricks-dolly-15k), [AQuA-RAT](https://huggingface.co/datasets/deepmind/aqua_rat) and [MBPP](https://huggingface.co/datasets/google-research-datasets/mbpp) for general examples. I used GSM8K, IFEval and MMLU-Pro for a separate screen.
 
 ## Limits
 
 <!-- Where it does not help, what it costs, what you did not test. -->
 
-- Python repositories with pytest suites only.
-- The agent never edits source.
-- Pull requests whose suites reach the public internet, or give different results on the grading host than when they were recorded, are left out and listed in the writeup.
-- Speed-ups add nothing to the headline. They are reported beside it, and the time they save varies with machine load.
-- The steps from a new pull request to an admitted task exist as separate commands, not yet as one documented command.
+I tested Python projects using pytest. Four repositories contributed different PRs to training and evaluation. I selected the per-PR average after the runs. One seed cannot establish stability, and the score does not measure CI runtime. CI-Agent still trailed the base model on my separate general capability screen.
 
 ## Acknowledgment
 

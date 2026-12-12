@@ -23,7 +23,7 @@ from halo.environments.tools.definitions import NativeTool, NativeToolRegistry
 def test_eval_preflight_checks_the_loaded_request_path(monkeypatch, tmp_path):
     evaluation.require_checkout_runner()
     monkeypatch.setattr(evaluation.eval_runner, "tools_for_turn", lambda env, messages, tools: tools)
-    with pytest.raises(SystemExit, match="turn 30"):
+    with pytest.raises(SystemExit, match="turn 48"):
         evaluation.require_checkout_runner()
     monkeypatch.setattr(evaluation.eval_runner, "__file__", str(tmp_path / "eval_runner.py"))
     with pytest.raises(SystemExit, match="submission checkout first"):
@@ -133,7 +133,7 @@ async def test_model_http_body_pairs_every_turn_by_seed_and_pr():
     assert received["base", "0"] != received["base", "1"]
 
 
-async def test_sixteen_slots_and_equal_kind_headline(monkeypatch):
+async def test_sixteen_slots_and_equal_pr_headline(monkeypatch):
     rows, labels = cohort(["needs_test"] * 16 + ["speed", "covered"])
     active = peak = 0
     saturated = asyncio.Event()
@@ -162,7 +162,7 @@ async def test_sixteen_slots_and_equal_kind_headline(monkeypatch):
     scores = await asyncio.wait_for(evaluation.score_sessions(rows, labels, 1, None, None, None), timeout=3)
     assert peak == evaluation.WORKERS == 16
     assert [scores[k]["credited_prs"] for k in ("needs_test", "covered")] == [1, 0]
-    assert scores["macro_success"] == pytest.approx(1 / 34)
+    assert scores["macro_success"] == pytest.approx(1 / 18)
     assert scores["per_pr"]["16"]["verified_speedups"] == 1
 
 
@@ -196,7 +196,7 @@ async def test_session_timeout_counts_as_zero_only_at_deadline(monkeypatch, host
     assert scores["needs_test"]["unscored_sessions"] == int(host_error)
     assert scores["needs_test"]["success"] == 0
     assert scores["covered"]["credited_prs"] == 1
-    assert scores["macro_success"] == 0.5
+    assert scores["macro_success"] == pytest.approx(1 / 3)
 
 
 def test_deadline_ends_blocking_subprocess_even_before_start_marker(tmp_path):
@@ -228,7 +228,36 @@ def test_infrastructure_failure_counts_in_the_exam_denominator():
     assert scores["needs_test"]["success"] == 0.5
     assert scores["covered"]["unscored_sessions"] == 1
     assert scores["covered"]["success"] == 0
-    assert scores["macro_success"] == 0.25
+    assert scores["macro_success"] == pytest.approx(1 / 3)
+
+
+def test_repeated_attempts_share_the_pr_weight():
+    _, labels = cohort(["needs_test", "needs_test", "covered"])
+    catch = {"verdict": "catch", "clean_caught": {"P": True}}
+    miss = {"verdict": "no catch"}
+    scores = evaluation.exam_scores({"0": [catch, catch, miss], "1": [None], "2": [miss]}, labels)
+    assert scores["needs_test"]["success"] == pytest.approx(1 / 3)
+    assert scores["needs_test"]["credited_prs"] == pytest.approx(2 / 3)
+    assert scores["macro_success"] == pytest.approx(2 / 9)
+
+
+def test_combined_roster_only_adds_frozen_exam_prs(monkeypatch):
+    first, labels = cohort(["needs_test", "covered", "covered"])
+    parts = {"final": (first[:1], {"0": labels["0"]}, "first"),
+             "grpo": (first[1:], {"1": labels["1"], "2": labels["2"]}, "second")}
+
+    def load(path, stages):
+        assert path in stages
+        return parts[path]
+
+    monkeypatch.setattr(evaluation, "evaluation_data", load)
+    monkeypatch.setattr(evaluation, "practice_groups", lambda ids: {"train": ["1"], "exam": ["2"]})
+    data, selected, digest = evaluation.load_test_roster("final", "grpo")
+    assert [r["id"] for r in data] == ["0", "2"]
+    assert set(selected) == {"0", "2"} and digest not in {"first", "second"}
+    parts["final"] = (first[2:], {"2": labels["2"]}, "third")
+    with pytest.raises(ValueError, match="Duplicate PR"):
+        evaluation.load_test_roster("final", "grpo")
 
 
 @pytest.mark.skipif(os.geteuid() != 0, reason="requires dropped UID")

@@ -32,8 +32,10 @@ def recorded_bundle(plan, work):
     return checkout
 
 
-def prepare_visible(plan, code, *, require_all=True):
-    public = Path(tempfile.mkdtemp(prefix="ci-trial-visible-", dir="/var/tmp"))
+def prepare_visible(plan, code, *, require_all=True, mount=None, output=None, public=None):
+    mount = mount or MOUNT
+    output = output or OUTPUT
+    public = public or Path(tempfile.mkdtemp(prefix="ci-trial-visible-", dir="/var/tmp"))
     public.chmod(0o755)
     os.umask(0o022)
     tools = public / "build-tools"
@@ -65,8 +67,8 @@ def prepare_visible(plan, code, *, require_all=True):
     def build(key):
         task = tasks / key
         task.mkdir()
-        tar = MOUNT / f"tasks/{key}.tgz"
-        with (OUTPUT / "build" / (key + ".log")).open("wb") as log:
+        tar = mount / f"tasks/{key}.tgz"
+        with (output / "build" / (key + ".log")).open("wb") as log:
             subprocess.run(["tar", "--no-same-owner", "-xzf", str(tar), "-C", str(task)], check=True,
                            stdout=log, stderr=subprocess.STDOUT)
             subprocess.run(["chmod", "-R", "a+rX", str(task)], check=True)
@@ -84,7 +86,7 @@ def prepare_visible(plan, code, *, require_all=True):
             subprocess.run(["chmod", "-R", "a+rX", str(runtime)], check=True)
             (task / "env").symlink_to(runtime, target_is_directory=True)
 
-    (OUTPUT / "build").mkdir(exist_ok=True)
+    (output / "build").mkdir(exist_ok=True)
     keys = list(dict.fromkeys(task["id"] for task in plan["tasks"]))
     failures = {}
     with ThreadPoolExecutor(6) as pool:
@@ -95,10 +97,10 @@ def prepare_visible(plan, code, *, require_all=True):
             except Exception as error:
                 failures[pending[task]] = type(error).__name__
     os.umask(0o077)
-    write_json(OUTPUT / "setup.json", {"expected": len(keys), "built": len(keys) - len(failures), "failed": failures})
+    write_json(output / "setup.json", {"expected": len(keys), "built": len(keys) - len(failures), "failed": failures})
     if failures and require_all:
         raise RuntimeError(f"{len(failures)} frozen project environments failed to build")
-    print(f"Prepared {len(keys) - len(failures)} of {len(keys)} frozen project environments", flush=True)
+    sys.stderr.write(f"Prepared {len(keys) - len(failures)} of {len(keys)} frozen project environments\n")
     return tasks
 
 

@@ -1,0 +1,270 @@
+{
+  "track": "ft-gpt-oss",
+  "training_seed": 42,
+  "training": {
+    "round1": {
+      "dataset_sha256": "cd77a63655dec0e76e8cfbd543828acfe5373beaf539d041bc02b003a2b7c699",
+      "input_rows": {
+        "train": 4232,
+        "test": 113
+      },
+      "trainer_started_utc": "2026-12-11T04:36:16.572258+00:00",
+      "finished_utc": "2026-12-11T05:23:15.552830+00:00",
+      "trainer_exit": 0,
+      "steps": 529,
+      "label_check": {
+        "passed": true,
+        "rows": 4345,
+        "tokens_total": 44913350,
+        "failed": 0,
+        "over_max_length": [],
+        "trained_share": 0.03682196941443914
+      },
+      "model": "cchang3906/gptoss-20b-ci-maintainer-stage3",
+      "revision": "6167cf8b637e5228b35c7690224f4ea43a1024a8",
+      "source_log_sha256": "5954feae2aa20c312ca89b220ad4e9b073765448ad75a607405e5aa5ffef649e",
+      "trainer_wall_seconds": 2818.980572
+    },
+    "round2": {
+      "dataset_sha256": "73bb385fd5e769e7889bab9ec94d72e5ad4196a498a0516f1da0d004cc9f125c",
+      "input_rows": {
+        "train": 1209,
+        "test": 35
+      },
+      "trainer_started_utc": "2026-12-12T02:12:54.908039+00:00",
+      "finished_utc": "2026-12-12T02:35:34.878438+00:00",
+      "trainer_exit": 0,
+      "steps": 152,
+      "label_check": {
+        "passed": true,
+        "rows": 1244,
+        "tokens_total": 17815894,
+        "failed": 0,
+        "over_max_length": [],
+        "trained_share": 0.030016849000111923
+      },
+      "model": "cchang3906/gptoss-20b-ci-maintainer-stage3-round2-selective",
+      "revision": "c6664d0338bd75c338f0667da1733dc2b82aaab8",
+      "source_log_sha256": "f283917509fb314cc63725f82612345f6158d59e1247239f71130e0b7abcc7b1",
+      "trainer_wall_seconds": 1359.970399
+    }
+  },
+  "evaluation_seed": 0,
+  "evaluation_release_sha256": "3261ed8b416716a8fb6f5c8a9aa87efeae45b270185741bcd8dfbeffdb493001",
+  "measurement": "One session per PR. The 30 development PRs and 96 remaining PRs ran separately. I pooled the recorded per-kind credit counts after the runs. Each PR has one vote, including timeouts and unscored sessions.",
+  "results": {
+    "base": {
+      "logs": {
+        "hf_development_30": {
+          "file": "score-seed0.json",
+          "sha256": "0a4be46b9874e5b5c398943d255bc6be75b898c125f7bc94eb94824bf7b9b78b",
+          "sessions": 30,
+          "complete": true,
+          "by_kind": {
+            "needs_test": {
+              "prs": 23,
+              "scored_prs": 23,
+              "unscored_sessions": 0,
+              "success": 0.21739130434782608,
+              "credited_prs": 5,
+              "timed_out": 0
+            },
+            "covered": {
+              "prs": 7,
+              "scored_prs": 7,
+              "unscored_sessions": 0,
+              "success": 0.0,
+              "credited_prs": 0,
+              "timed_out": 0
+            }
+          }
+        },
+        "modal_96": {
+          "file": "run-base-seed-0.log",
+          "sha256": "d16b37eee7c1abb910a8e18946c7c9ea0a1ef4fcf35dfe72b8a2ca4c73293799",
+          "sessions": 96,
+          "complete": true,
+          "by_kind": {
+            "needs_test": {
+              "prs": 74,
+              "scored_prs": 74,
+              "credited_prs": 11,
+              "success": 0.14864864864864866,
+              "unscored_sessions": 0,
+              "timed_out": 0
+            },
+            "covered": {
+              "prs": 22,
+              "scored_prs": 22,
+              "credited_prs": 0,
+              "success": 0.0,
+              "unscored_sessions": 0,
+              "timed_out": 0
+            }
+          }
+        }
+      },
+      "combined": {
+        "by_kind": {
+          "needs_test": {
+            "prs": 97,
+            "credited_prs": 16,
+            "unscored_sessions": 0,
+            "timed_out": 0
+          },
+          "covered": {
+            "prs": 29,
+            "credited_prs": 0,
+            "unscored_sessions": 0,
+            "timed_out": 0
+          }
+        },
+        "prs": 126,
+        "credited_prs": 16,
+        "headline": 0.12698412698412698
+      }
+    },
+    "warm_start": {
+      "logs": {
+        "hf_development_30": {
+          "file": "score-seed0.json",
+          "sha256": "49e762773de7b926d9523bd7df3a2c43167f9614550dc9f861b38fa01abcd742",
+          "sessions": 30,
+          "complete": true,
+          "by_kind": {
+            "needs_test": {
+              "prs": 23,
+              "scored_prs": 23,
+              "unscored_sessions": 0,
+              "success": 0.43478260869565216,
+              "credited_prs": 10,
+              "timed_out": 0
+            },
+            "covered": {
+              "prs": 7,
+              "scored_prs": 7,
+              "unscored_sessions": 0,
+              "success": 0.0,
+              "credited_prs": 0,
+              "timed_out": 0
+            }
+          }
+        },
+        "modal_96": {
+          "file": "fetch-sft-seed-0.json",
+          "sha256": "93ee5ae77ae48a3cf8b0a3bd9b1a4b465bca0cd24d59ccd0339345926484e443",
+          "sessions": 96,
+          "complete": false,
+          "by_kind": {
+            "needs_test": {
+              "prs": 74,
+              "scored_prs": 73,
+              "credited_prs": 21,
+              "success": 0.28378378378378377,
+              "unscored_sessions": 1,
+              "timed_out": 0
+            },
+            "covered": {
+              "prs": 22,
+              "scored_prs": 22,
+              "credited_prs": 9,
+              "success": 0.4090909090909091,
+              "unscored_sessions": 0,
+              "timed_out": 0
+            }
+          }
+        }
+      },
+      "combined": {
+        "by_kind": {
+          "needs_test": {
+            "prs": 97,
+            "credited_prs": 31,
+            "unscored_sessions": 1,
+            "timed_out": 0
+          },
+          "covered": {
+            "prs": 29,
+            "credited_prs": 9,
+            "unscored_sessions": 0,
+            "timed_out": 0
+          }
+        },
+        "prs": 126,
+        "credited_prs": 40,
+        "headline": 0.31746031746031744
+      }
+    },
+    "ci_agent": {
+      "logs": {
+        "hf_development_30": {
+          "file": "score-seed0.json",
+          "sha256": "49cdf2589bcf4f092243cebb515cd4a4734e47319db3ad618fc27de64acac5c2",
+          "sessions": 30,
+          "complete": true,
+          "by_kind": {
+            "needs_test": {
+              "prs": 23,
+              "scored_prs": 23,
+              "unscored_sessions": 0,
+              "success": 0.391304347826087,
+              "credited_prs": 9,
+              "timed_out": 0
+            },
+            "covered": {
+              "prs": 7,
+              "scored_prs": 7,
+              "unscored_sessions": 0,
+              "success": 0.14285714285714285,
+              "credited_prs": 1,
+              "timed_out": 1
+            }
+          }
+        },
+        "modal_96": {
+          "file": "run-step152-seed-0.log",
+          "sha256": "5a94376125fe515e3ea70d53d3a5119fe6daa60ecbb2dddd62ac558e3eb20b3e",
+          "sessions": 96,
+          "complete": true,
+          "by_kind": {
+            "needs_test": {
+              "prs": 74,
+              "scored_prs": 74,
+              "credited_prs": 27,
+              "success": 0.36486486486486486,
+              "unscored_sessions": 0,
+              "timed_out": 1
+            },
+            "covered": {
+              "prs": 22,
+              "scored_prs": 22,
+              "credited_prs": 4,
+              "success": 0.18181818181818182,
+              "unscored_sessions": 0,
+              "timed_out": 0
+            }
+          }
+        }
+      },
+      "combined": {
+        "by_kind": {
+          "needs_test": {
+            "prs": 97,
+            "credited_prs": 36,
+            "unscored_sessions": 0,
+            "timed_out": 1
+          },
+          "covered": {
+            "prs": 29,
+            "credited_prs": 5,
+            "unscored_sessions": 0,
+            "timed_out": 1
+          }
+        },
+        "prs": 126,
+        "credited_prs": 41,
+        "headline": 0.3253968253968254
+      }
+    }
+  }
+}

@@ -119,11 +119,12 @@ def label_kind(label):
     return choice_kind(label.get('category', label.get('kind')))
 
 
-def choice_scores(by_pr, labels):
+def choice_scores(by_pr, labels, *, count_unscored=False):
     result = {}
+    all_prs = []
     for category in CHOICE_KINDS:
         per_pr = []
-        n = missing = 0
+        n = missing = scored = 0
         for task, grades in by_pr.items():
             label = labels[task]
             if label_kind(label) != category or not label.get('verified_for_assigned_category', 'category' not in label):
@@ -131,12 +132,16 @@ def choice_scores(by_pr, labels):
             n += 1
             valid = [g for g in grades if g is not None]
             missing += len(grades) - len(valid)
-            if not valid:
-                continue
-            per_pr.append(mean([paid(category, g) for g in valid]))
-        result[category] = dict(prs=n, scored_prs=len(per_pr), unscored_sessions=missing, success=mean(per_pr))
-    scores = [v['success'] for v in result.values()]
-    result['macro_success'] = mean(scores) if all(s is not None for s in scores) else None
+            scored += bool(valid)
+            attempts = grades if count_unscored else valid
+            if attempts:
+                per_pr.append(mean([paid(category, g) for g in attempts]))
+        result[category] = {'prs': n, 'scored_prs': scored, 'unscored_sessions': missing, 'success': mean(per_pr)}
+        if count_unscored:
+            credit = sum(per_pr)
+            result[category]['credited_prs'] = int(credit) if credit == int(credit) else credit
+        all_prs.extend(per_pr)
+    result['macro_success'] = mean(all_prs)
     return result
 
 

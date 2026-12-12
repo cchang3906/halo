@@ -99,7 +99,7 @@ def test_blind_stop_is_unpaid_and_sealed_speed_is_unavailable_for_development():
         assert not choice_split.runnable_in_group(task, "check")
 
 
-def test_choice_score_weights_prs_then_categories_and_exposes_missing_sessions():
+def test_choice_score_weights_prs_equally_and_exposes_missing_sessions():
     labels = {t: {"category": k, "verified_for_assigned_category": True}
               for t, k in (("a", "needs_test"), ("b", "needs_test"), ("c", "covered"), ("d", "speed"))}
     catch = {"verdict": "catch", "clean_caught": {"P": True}}
@@ -110,4 +110,4 @@ def test_choice_score_weights_prs_then_categories_and_exposes_missing_sessions()
     assert scores["needs_test"]["success"] == pytest.approx(1 / 3)
     assert scores["needs_test"]["unscored_sessions"] == 1 and "speed" not in scores
     assert scores["covered"]["success"] == 0
-    assert scores["macro_success"] == pytest.approx(1 / 6)
+    assert scores["macro_success"] == pytest.approx(1 / 4)
