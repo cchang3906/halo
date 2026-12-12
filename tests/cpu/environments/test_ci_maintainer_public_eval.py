@@ -1,6 +1,9 @@
+import gzip
 import hashlib
+import io
 import json
 import os
+import tarfile
 from pathlib import Path
 
 import jinja2
@@ -10,6 +13,33 @@ from ci_maintainer import eval as evaluation
 from ci_maintainer import eval_release
 from ci_maintainer.collection.protocol import digest, encoded
 from ci_maintainer.gptoss import serve
+
+
+def test_release_redacts_only_known_config_values_without_changing_tar_metadata(tmp_path, monkeypatch):
+    value = b"fixture-test-value"
+    monkeypatch.setattr(eval_release, "REDACTIONS", {"ci.yaml": hashlib.sha256(value).hexdigest()})
+    source = tmp_path / "in.tgz"
+    content = b"setting: unchanged-setting\nkey: " + value + b"\n"
+    with tarfile.open(source, "w:gz") as archive:
+        for name in ("B/app.py", "B/.github/workflows/ci.yaml", "B/test_app.py"):
+            member = tarfile.TarInfo(name)
+            member.size = len(content)
+            archive.addfile(member, io.BytesIO(content))
+    original = source.read_bytes()
+    target = tmp_path / "out.tgz"
+    eval_release.copy_packet(source, target)
+    assert source.read_bytes() == original
+    with tarfile.open(source) as archive:
+        offset = archive.getmember("B/.github/workflows/ci.yaml").offset_data + content.index(value)
+    expected = bytearray(gzip.decompress(original))
+    expected[offset : offset + len(value)] = b"REDACTED__________"
+    assert gzip.decompress(target.read_bytes()) == expected
+    repeat = tmp_path / "repeat.tgz"
+    eval_release.copy_packet(source, repeat)
+    assert repeat.read_bytes() == target.read_bytes()
+    untouched = tmp_path / "untouched.tgz"
+    eval_release.copy_packet(target, untouched)
+    assert untouched.read_bytes() == target.read_bytes()
 
 
 def release_fixture(folder, monkeypatch):

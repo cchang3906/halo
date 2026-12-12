@@ -1,9 +1,13 @@
 import argparse
+import gzip
 import hashlib
+import io
 import json
 import os
+import re
 import shutil
 import sys
+import tarfile
 from pathlib import Path
 
 from ci_maintainer.collection.practice import practice_groups
@@ -12,7 +16,37 @@ from ci_maintainer.sweep_admission import verify_dataset, verify_evaluation_rost
 
 DATA = "test-tasks.jsonl"
 DATA_SHA256 = "3261ed8b416716a8fb6f5c8a9aa87efeae45b270185741bcd8dfbeffdb493001"
-TASKS_SHA256 = "fe622692bfef471b86f73fc7b538770e8a3e20f8048757234add4cfcc57f5c4a"
+TASKS_SHA256 = "6a795a82aa456a7d5b90bf4d020438146f4702872b13c76dd33aae5c355d7294"
+REDACTIONS = {
+    ".stats.yml": "46a983b1f48e49fa6dd8740ce09a6c7ce8759abdcf5bca8aa31626ca13bdc164",
+    "ci.yaml": "71a1aae39eac5e1df56bccddb05fab5358cde8446e39c667038f82daf22b1c29",
+    "codecov.yml": "3e2d0bf3712bcc2fa9811ad38429382e63ec4187f351156b9ad0a16cbb88fb2a",
+}
+
+
+def copy_packet(source, destination):
+    with io.BytesIO(gzip.decompress(source.read_bytes())) as data:
+        changed = False
+        with tarfile.open(fileobj=data, mode="r:") as archive:
+            for member in archive:
+                expected = REDACTIONS.get(Path(member.name).name)
+                if not expected or not member.isfile():
+                    continue
+                content = archive.extractfile(member).read()
+                for match in re.finditer(rb"[A-Za-z0-9._/+:\-]{12,65}", content):
+                    if hashlib.sha256(match.group()).hexdigest() == expected:
+                        start = member.offset_data + match.start()
+                        size = len(match.group())
+                        data.getbuffer()[start : start + size] = b"REDACTED".ljust(size, b"_")
+                        changed = True
+        if changed:
+            with (
+                destination.open("xb") as file,
+                gzip.GzipFile(filename="", mode="wb", fileobj=file, mtime=0, compresslevel=9) as stream,
+            ):
+                stream.write(data.getbuffer())
+        else:
+            shutil.copyfile(source, destination)
 
 
 def verify_release(folder, labels):
@@ -51,7 +85,7 @@ def pack(source, destination):
         stream.writelines(map(encoded, dataset))
     for row in dataset:
         archive = Path("tasks") / (row["id"] + ".tgz")
-        shutil.copyfile(source / "packets" / archive, destination / archive)
+        copy_packet(source / "packets" / archive, destination / archive)
     verify_release(destination, labels)
     sys.stdout.write(f"Verified {len(dataset)} evaluation rows and archives\n")
 
