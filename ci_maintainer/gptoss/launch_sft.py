@@ -12,7 +12,7 @@ from huggingface_hub import HfApi
 
 plan = json.loads((Path(__file__).parent / "plan.json").read_bytes()) if modal.is_local() else None
 name = plan["name"] if plan else os.environ["STAGE3_NAME"]
-minutes = plan["compute"]["train_sft"] if plan else int(os.environ["STAGE3_TRAIN_MINUTES"])
+minutes = int(os.environ.get("STAGE3_TRAIN_MINUTES") or plan["compute"]["train_sft"]) if plan else int(os.environ["STAGE3_TRAIN_MINUTES"])
 round_name = os.environ.get("STAGE3_ROUND", "fix")
 app = modal.App("ci-maintainer-gptoss20b-stage3", tags={"experiment": "sft-gptoss20b-stage3"})
 volume = modal.Volume.from_name(f"halo-ci-maintainer-gptoss-{name}", create_if_missing=True, version=2)
@@ -130,7 +130,7 @@ def check_labels():
     max_containers=1,
     single_use_containers=True,
 )
-def train_sft():
+def train_sft(extra: str = ""):
     os.chdir("/workspace")
     run.mkdir(parents=True, exist_ok=False)
     receipt = {"started_utc": utc_now(), "output_dir": str(output)}
@@ -160,7 +160,7 @@ def train_sft():
         receipt["input_rows"] = counts
         print("Input rows:", counts, flush=True)
         command = [
-            "halo", "launch", "sft", str(recipe), "--num_train_epochs=1", f"--output_dir={output}",
+            "halo", "launch", "sft", str(recipe), "--num_train_epochs=1", f"--output_dir={output}", *extra.split(),
         ]
         receipt["command"] = command
         receipt["trainer_started_utc"] = utc_now()
