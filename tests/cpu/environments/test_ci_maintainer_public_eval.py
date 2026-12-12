@@ -120,13 +120,17 @@ def test_server_uses_inference_template_and_recorded_options():
     engine = jinja2.Environment(trim_blocks=True, lstrip_blocks=True)
     engine.globals["strftime_now"] = lambda _: "2026-12-11"
     source = serve.TEMPLATE.read_text(encoding="utf-8")
+    assert (
+        hashlib.sha256(source.encode()).hexdigest()
+        == "0f25235effdfdcd0e6ee1fd5d7e24abbe30a3dce5e3210616cc5fc22ae00f7fc"
+    )
     template = engine.from_string(source)
     messages = [{"role": "user", "content": "Review this change."}]
     for tools in (None, []):
-        assert "Calls to these tools" not in template.render(messages=messages, tools=tools)
+        assert "# Tools" not in template.render(messages=messages, tools=tools)
     tools = json.loads((serve.TEMPLATE.parents[2] / "ci_maintainer/gptoss/server-tools.json").read_bytes())
-    old = engine.from_string(source.replace("{%- if tools -%}", "{%- if tools is defined -%}", 1))
-    assert template.render(messages=messages, tools=tools) == old.render(messages=messages, tools=tools)
+    rendered = template.render(messages=messages, tools=tools)
+    assert "# Tools" in rendered and "read_file" in rendered
 
 
 if __name__ == "__main__":

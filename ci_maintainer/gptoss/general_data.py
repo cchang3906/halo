@@ -116,7 +116,9 @@ def renderer(template_path):
     env.globals["strftime_now"] = lambda form: PROMPT_DATE
     text = template_path.read_text(encoding="utf-8")
     template = env.from_string(text)
-    return lambda messages, tools=None: template.render(messages=messages, tools=tools, add_generation_prompt=True)
+    return lambda messages, tools=None: template.render(
+        messages=messages, add_generation_prompt=True, **({"tools": tools} if tools else {})
+    )
 
 
 def general_questions():
