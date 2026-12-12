@@ -71,7 +71,7 @@ def test_refused_edit_is_history_for_the_next_target():
 def test_capped_or_unrenderable_turn_is_never_a_training_target():
     from ci_maintainer.turn_rows import session_turns
     session = sample(1)
-    for extra, measured in [({'truncated':True},12), ({'finish_reason':'length'},12), ({},32769), ({},None)]:
+    for extra, measured in [({'truncated':True},12), ({'finish_reason':'length'},12), ({},65537), ({},None)]:
         session['messages'][-1] = dict(role='assistant',content='Done',reasoning_content='Reviewed.',**extra)
         assert not list(session_turns(session, lambda messages, tools: measured))
 
@@ -264,7 +264,7 @@ def test_long_closing_keeps_request_and_recent_complete_exchange():
     for key in ('latest', 'oldest'):
         call = dict(id=key, function=dict(name='read_file', arguments='{"path":"a.py"}'))
         s['messages'][1:1] = [dict(role='assistant', tool_calls=[call]), dict(role='tool', tool_call_id=key, content=key)]
-    rows = list(turn_rows.session_turns(s, lambda ms, tools: 33000 if len(ms) > 4 else 1000))
+    rows = list(turn_rows.session_turns(s, lambda ms, tools: 66000 if len(ms) > 4 else 1000))
     closing = rows[-1]['messages']
     assert [m['role'] for m in closing] == ['user', 'assistant', 'tool', 'assistant']
     assert closing[2]['tool_call_id'] == 'latest' and closing[-1]['content'] == s['messages'][-1]['content']

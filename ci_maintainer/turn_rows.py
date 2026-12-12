@@ -84,7 +84,7 @@ def session_turns(session, measure):
                                                 {k: v for k, v in prior.items() if k != 'content'}]
                 offered = None if message.get('summary_only') else session['tools']
                 tokens = measure(candidate, offered)
-                while closing and tokens is not None and tokens > 32768:
+                while closing and tokens is not None and tokens > 65536:
                     first = next((n for n, m in enumerate(candidate) if m['role'] == 'assistant'), None)
                     if first is None:
                         break
@@ -97,7 +97,7 @@ def session_turns(session, measure):
                         break
                     candidate = candidate[:first] + candidate[end:]
                     tokens = measure(candidate, offered)
-                if tokens is not None and tokens <= 32768:
+                if tokens is not None and tokens <= 65536:
                     yield dict(id=f"{session['id']}:{session['seed']}:{i}", task_id=session['id'], seed=session['seed'],
                                turn=i, source=session['source'], reasoning_effort='low', messages=candidate,
                                tools=offered, tokens=tokens)

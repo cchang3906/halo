@@ -14,7 +14,7 @@ train_on_last_assistant_only: true
 test_size: null
 
 expert_parallel_size: 1
-max_length: 32768
+max_length: 65536
 
 use_peft: true
 lora_r: 64
