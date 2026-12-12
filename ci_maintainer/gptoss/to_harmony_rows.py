@@ -121,7 +121,8 @@ for split, rows in data.items():
     results = {}
     for row in rows:
         results.setdefault(session(row), {}).update(results_by_call(parsed(row['messages'])))
-    made = [list(harmony_rows(server_prompt(server_tools(row, tools), prompts), results[session(row)])) for row in rows]
+    made = [[row] if row['category'].startswith('general_') else
+            list(harmony_rows(server_prompt(server_tools(row, tools), prompts), results[session(row)])) for row in rows]
     later = list(map(later_calls, rows))
     counts[split] = {'rows': len(rows), 'rows_written': sum(map(len, made)),
                      'reasoning_and_visible_text_merged': sum(map(merges_text, rows)),

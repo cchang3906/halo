@@ -362,11 +362,31 @@ def test_show_once_writes_every_training_session_once(tmp_path, monkeypatch):
 
 def test_converter_keeps_the_scoring_turn_prompt_and_rewrites_the_teacher_prompt(tmp_path):
     folder = Path(turn_rows.__file__).parent / 'gptoss'
-    rows = [dict(id=f'p:{turns}:2', tools='null', messages=json.dumps([
+    rows = [dict(id=f'p:{turns}:2', category='covered', tools='null', messages=json.dumps([
         dict(role='system', content=environment.maintainer_prompt('monitored', turns, 180)),
         dict(role='user', content='review'), dict(role='assistant', content='Done')])) for turns in (30, MAX_TURNS)]
+    general = dict(id='general:1:1', category='general_math', tools='null', messages=json.dumps([
+        dict(role='user', content='2+2?'), dict(role='assistant', content='4', thinking='Add.')]))
+    rows.append(general)
     DatasetDict({'train': Dataset.from_list(rows)}).save_to_disk(str(tmp_path / 'rows'))
     subprocess.run([sys.executable, str(folder / 'to_harmony_rows.py'), str(tmp_path / 'rows'), str(tmp_path / 'out'),
                     str(folder / 'server-tools.json'), str(folder / 'server-prompt.json')], check=True)
-    teacher, served = (json.loads(row['messages']) for row in load_from_disk(str(tmp_path / 'out'))['train'])
+    converted = list(load_from_disk(str(tmp_path / 'out'))['train'])
+    assert converted.pop() == general
+    teacher, served = (json.loads(row['messages']) for row in converted)
     assert teacher == served and served[0]['content'] == environment.maintainer_prompt('monitored', MAX_TURNS, 180)
+
+
+@pytest.mark.parametrize('kind, student_writes, caught, forced, expected', [
+    ('needs_test', True, 1, False, 5), ('needs_test', True, 0, False, 4), ('needs_test', False, 0, False, 0),
+    ('covered', True, 0, False, 0), ('covered', False, 0, True, None)])
+def test_selection_starts_where_the_teacher_improves_on_the_student(kind, student_writes, caught, forced, expected):
+    from ci_maintainer.gptoss.select_rows import first_taught_turn
+
+    def call(name, reply):
+        return [dict(role='assistant', tool_calls=[dict(id=reply, function=dict(name=name))]),
+                dict(role='tool', tool_call_id=reply, content=reply)]
+    teacher = dict(kind=kind, messages=[*call('read_file', 'x'), *call('edit_file', 'Error: no match'),
+                                        *call('edit_file', 'Edited'), dict(role='assistant', content='Done', summary_only=forced)])
+    student = dict(messages=call('write_file' if student_writes else 'read_file', 'ok'))
+    assert first_taught_turn(teacher, student, caught) == expected

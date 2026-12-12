@@ -218,9 +218,9 @@ def train_sft(extra: str = ""):
     max_containers=1,
     single_use_containers=True,
 )
-def export_merged():
+def export_merged(step: int = 0):
     source = max(
-        (p.parent for p in output.glob("checkpoint-*/resume_adapter.json") if (p.parent / "trainer_state.json").is_file()),
+        (p.parent for p in output.glob(f"checkpoint-{step or '*'}/resume_adapter.json") if (p.parent / "trainer_state.json").is_file()),
         key=lambda p: int(p.name.rsplit("-", 1)[1]),
     )
     names = sorted(
@@ -241,6 +241,6 @@ def export_merged():
     assert card.private and all(sizes.get(n) == (source / n).stat().st_size for n in names)
     receipt = {"repo": repo, "revision": revision, "private": card.private, "source": str(source),
                "files": {n: sizes[n] for n in names}}
-    (run / "merged-receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
+    (run / f"merged-receipt-{source.name}.json").write_text(json.dumps(receipt, indent=2) + "\n")
     volume.commit()
     return receipt
