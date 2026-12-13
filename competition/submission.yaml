@@ -129,10 +129,29 @@ finetune:
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
   used: >-
-    I used Modal for both B200 training runs, general capability checks and 96 evaluation PRs.
-    I collected 511 scored Round 1 teacher sessions through Nebius Token Factory and 188 Round 2
-    teacher continuations through Baseten. I used OpenRouter for early Gemma experiments,
-    including a 212-session batch that helped me test the environment.
+    I used Nebius Token Factory to generate the entire Round 1 training
+    dataset through 9,916 DeepSeek requests and 145.9M tokens. Prefix
+    caching reused computation for 88.7% of input tokens, reducing the
+    estimated inference cost by 74% from $212.08 at uncached rates to
+    $54.91, or $0.11 per scored review. A single training pass over the
+    resulting 4,232 examples improved the successful review rate by 150%.
+
+    I used Baseten for DAgger-style on-policy expert correction, generating
+    188 DeepSeek continuations across 155 PRs through 2,773 requests
+    and 63.8M tokens. DeepSeek caught the regression on 72 of the 83
+    Missing Tests training PRs (86.7%) where the warm-start model failed
+    to earn credit. I used selected responses to produce 784 correction
+    examples.
+
+    I used Modal for both rounds of Halo post-training on a single B200,
+    training 881M parameters with sequences up to 65,536 tokens in
+    69 minutes and 39 seconds combined. I also ran general capability
+    checks and evaluated 96 Test PRs on Modal.
+
+    I used OpenRouter to test the agent environment with Gemma 4,
+    recording 4,874 model responses and 4,598 tool calls across
+    211 scored sessions. All 60 regression catches reproduced
+    under independent regrading.
   url: "https://huggingface.co/cchang3906/gptoss-20b-ci-maintainer-stage3-round2-selective"
   video: ""
 
