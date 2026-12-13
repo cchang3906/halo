@@ -12,6 +12,7 @@ update this file in the same commit as the manifest, and state no number here th
 - Best-use tracks: Modal, Nebius Token Factory, Baseten and OpenRouter
 - Team lead: @cchang3906
 - Branch of the public fork that holds the final code: `work`
+- [Write-up](https://huggingface.co/spaces/cchang3906/ci-agent) and [X post](https://x.com/cchang_3906/status/2131929341739356217)
 
 ## What changed and why
 

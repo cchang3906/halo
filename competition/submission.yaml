@@ -119,7 +119,7 @@ finetune:
     --release cchang3906/ci-agent-eval --receipts-dir /root/ci-agent-receipts
     --base_url "$VLLM_SERVER_URL" --model "$MODEL" --seed "$SEED"
   eval_data: "https://huggingface.co/datasets/cchang3906/ci-agent-eval"
-  post: ""              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
+  post: "https://x.com/cchang_3906/status/2131929341739356217"              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
                         # about what you fine-tuned with Halo, with a link to your writeup
 
 # ------------------------------------------------------------------------------------------------------------
@@ -150,7 +150,7 @@ partner:
 #   - Before the cutoff, for the judged submission: publish your writeup (below), post on X for a
 #     post-training track (finetune.post), push your final code to your public fork, and make your HuggingFace
 #     model and datasets public. Push nothing after the cutoff, to GitHub or to HuggingFace.
-final_review: false
+final_review: true
 # TRAJECTORIES. Some tracks judge how you worked with coding agents and models. If you used agents and don't
 # submit your trajectories, you're not in those tracks. A submission without trajectories is still judged.
 # Trajectories are the session logs your agents saved while you worked, from your own harness too. Send only
@@ -169,7 +169,7 @@ builds_on:
   - "nebius/SWE-rebench@89cdfbab4ab1 (CC BY 4.0), BugSwarm dataset 1.3.1 (Tomassi et al., ICSE 2019) and ci-benchmark-user/ci-repair-bench@7ea7828bd13d for PR discovery"
   - "deepmind/aqua_rat@33301c6a050c, databricks/databricks-dolly-15k@bdd27f4d94b9, google-research-datasets/mbpp@4bb6404fdc6c for general training prompts and checks"
   - "openai/gsm8k@740312add88f, google/IFEval@966cd89545d6, TIGER-Lab/MMLU-Pro@b189ec765aa7 with lm-evaluation-harness 0.4.13 for a separate general capability screen"
-writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
+writeup: "https://huggingface.co/spaces/cchang3906/ci-agent"         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
